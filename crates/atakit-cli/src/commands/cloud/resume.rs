@@ -32,6 +32,8 @@ pub(crate) fn saved_verification(
         .chain(verification.measurements.iter_mut())
         .chain(verification.amd_snp_security_policy.iter_mut())
         .chain(verification.tdx_dcap_collateral.iter_mut())
+        .chain(verification.trust_pack.collateral_trust_pack.iter_mut())
+        .chain(verification.trust_pack.workload_trust_pack.iter_mut())
     {
         if path.is_relative() {
             *path = cwd.join(&*path);

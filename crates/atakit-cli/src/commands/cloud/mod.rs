@@ -16,6 +16,7 @@ pub mod session;
 mod session_access;
 pub mod ssh;
 pub mod status;
+mod trust_pack;
 mod unmeasured;
 pub mod unmeasured_data;
 pub mod verify_session;

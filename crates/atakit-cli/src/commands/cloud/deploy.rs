@@ -534,6 +534,17 @@ async fn run_one(
         target.registration.clone()
     };
     let registration_off = registration_is_off(effective_registration.as_deref());
+    let pack_verification: atakit_cloud::cli::SessionVerificationArgs =
+        serde_json::from_value(serde_json::to_value(&args)?)?;
+    let pack_source = super::trust_pack::load(&pack_verification, !init_env.chain.is_empty())?;
+    if pack_source.is_some() {
+        if !registration_off {
+            bail!("trust-pack deployment requires registration = \"off\"; registration defaults are unchanged");
+        }
+        if image_only || args.skip_init || args.unsafe_skip_tls_attestation {
+            bail!("trust-pack deployment cannot skip workload initialization or TLS attestation");
+        }
+    }
     if registration_off
         && !is_qemu
         && args.unsafe_skip_tls_attestation
@@ -604,6 +615,24 @@ async fn run_one(
     // 8b. Validate image against workload's base-image policy.
     if !image_only {
         validate_base_image(base_image_ref, &base_image_mode, &base_image_list)?;
+    }
+
+    // Check signed pack policies before any cloud resources are created.
+    if let Some(source) = &pack_source {
+        let workload = workload_app_ref
+            .as_ref()
+            .context("trust packs require a workload")?;
+        let workload = atakit_cvm_types::AppRef::new(
+            workload.publisher.into(),
+            workload.name.clone(),
+            workload.version.clone(),
+        );
+        atakit_attestation_client::validate_workload_trust_pack(
+            source.workload_pack()?,
+            &workload,
+        )?;
+        let mode = super::trust_pack::tls_mode(source.clone(), Some(base_image_ref), None)?;
+        mode.measurement_policy().await?;
     }
 
     // 8c. Resolve CC types for image registration.
@@ -1297,59 +1326,65 @@ async fn run_one(
                     super::warn_unsafe_skip_tls_attestation();
                     None
                 } else {
-                    let untrusted_portal_base_image_id = if args.measurements.is_none() {
-                        Some(
-                            init::read_untrusted_portal_base_image_id(&ip, status_port)
-                                .await
-                                .map_err(|error| anyhow::anyhow!("{error}"))?,
-                        )
+                    let tls_mode = if let Some(source) = &pack_source {
+                        super::trust_pack::tls_mode(source.clone(), Some(base_image_ref), None)?
                     } else {
-                        None
-                    };
-                    let measurement_policy = resolve_explicit_tls_measurement_policy(
-                        args.measurements.as_deref(),
-                        args.base_image.as_deref(),
-                        untrusted_portal_base_image_id,
-                        &args.measurement_publisher_key,
-                        &env.data_dir,
-                        &init_config.chain,
-                    )
-                    .await?;
-                    let tls_verification_trust =
-                        init::load_tls_verification_trust(init::TlsVerificationTrustFiles {
-                            gcp_ak_root_certs: &args.gcp_ak_root_cert,
-                            azure_maa_certs: &args.azure_maa_cert,
-                            aws_nitro_root_certs: &args.aws_nitro_root_cert,
-                            amd_ark_root_certs: &args.amd_ark_root_cert,
-                            amd_snp_crls: &args.amd_snp_crl,
-                            amd_snp_security_policy: args.amd_snp_security_policy.as_deref(),
-                            aws_document_maximum_age_seconds: args.aws_document_maximum_age_seconds,
-                            aws_document_allowed_future_clock_difference_seconds: args
-                                .aws_document_allowed_future_clock_difference_seconds,
-                        })
+                        let untrusted_portal_base_image_id = if args.measurements.is_none() {
+                            Some(
+                                init::read_untrusted_portal_base_image_id(&ip, status_port)
+                                    .await
+                                    .map_err(|error| anyhow::anyhow!("{error}"))?,
+                            )
+                        } else {
+                            None
+                        };
+                        let measurement_policy = resolve_explicit_tls_measurement_policy(
+                            args.measurements.as_deref(),
+                            args.base_image.as_deref(),
+                            untrusted_portal_base_image_id,
+                            &args.measurement_publisher_key,
+                            &env.data_dir,
+                            &init_config.chain,
+                        )
+                        .await?;
+                        let tls_verification_trust =
+                            init::load_tls_verification_trust(init::TlsVerificationTrustFiles {
+                                gcp_ak_root_certs: &args.gcp_ak_root_cert,
+                                azure_maa_certs: &args.azure_maa_cert,
+                                aws_nitro_root_certs: &args.aws_nitro_root_cert,
+                                amd_ark_root_certs: &args.amd_ark_root_cert,
+                                amd_snp_crls: &args.amd_snp_crl,
+                                amd_snp_security_policy: args.amd_snp_security_policy.as_deref(),
+                                aws_document_maximum_age_seconds: args
+                                    .aws_document_maximum_age_seconds,
+                                aws_document_allowed_future_clock_difference_seconds: args
+                                    .aws_document_allowed_future_clock_difference_seconds,
+                            })
+                            .map_err(|e| anyhow::anyhow!("{e}"))?;
+                        let automata_read_strategy = init::tdx_dcap_automata_read_strategy(
+                            &args.tdx_dcap_automata_read_strategy,
+                            args.tdx_dcap_automata_multicall3_address.clone(),
+                        )
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    let automata_read_strategy = init::tdx_dcap_automata_read_strategy(
-                        &args.tdx_dcap_automata_read_strategy,
-                        args.tdx_dcap_automata_multicall3_address.clone(),
-                    )
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    let tdx_dcap_collateral = init::tdx_dcap_collateral_config_with_read_strategy(
-                        args.tdx_dcap_collateral.clone(),
-                        args.tdx_dcap_pccs_url.clone(),
-                        args.tdx_dcap_automata_collateral_rpc_url.clone(),
-                        args.tdx_dcap_automata_pcs_dao.clone(),
-                        automata_read_strategy,
-                    )
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    let tls_mode = init::portal_tls_mode_for_init_chain(
-                        &init_config.chain,
-                        tls_verification_trust,
-                        tdx_dcap_collateral,
-                        measurement_policy,
-                        untrusted_portal_base_image_id,
-                    )
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                        let tdx_dcap_collateral =
+                            init::tdx_dcap_collateral_config_with_read_strategy(
+                                args.tdx_dcap_collateral.clone(),
+                                args.tdx_dcap_pccs_url.clone(),
+                                args.tdx_dcap_automata_collateral_rpc_url.clone(),
+                                args.tdx_dcap_automata_pcs_dao.clone(),
+                                automata_read_strategy,
+                            )
+                            .map_err(|e| anyhow::anyhow!("{e}"))?;
+                        init::portal_tls_mode_for_init_chain(
+                            &init_config.chain,
+                            tls_verification_trust,
+                            tdx_dcap_collateral,
+                            measurement_policy,
+                            untrusted_portal_base_image_id,
+                        )
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))?
+                    };
                     let verified_tls = init::bootstrap_portal_tls(
                         &ip,
                         status_port,

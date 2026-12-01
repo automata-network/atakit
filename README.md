@@ -13,20 +13,20 @@ All-in-one CLI for creation, provisioning, and management of Confidential Virtua
 
 ## Install
 
-Use **Atakit CLI 0.7.8** with **Automata Linux v0.3.8** or
-**v0.3.8-debug**. Both images require workload manifest **format 16** at initial
+Use **Atakit CLI 0.7.9** with **Automata Linux v0.3.9** or
+**v0.3.9-debug**. Both images require workload manifest **format 16** at initial
 startup and after reboot. New workload templates use format 16. The workload
-library also reads older formats; that does not make them deployable on v0.3.8.
+library also reads older formats; that does not make them deployable on v0.3.9.
 
-Download `atakit-v0.7.8-linux-amd64` or `atakit-v0.7.8-macos-arm64` from the
-[v0.7.8 release](https://github.com/automata-network/atakit/releases/tag/v0.7.8).
+Download `atakit-v0.7.9-linux-amd64` or `atakit-v0.7.9-macos-arm64` from the
+[v0.7.9 release](https://github.com/automata-network/atakit/releases/tag/v0.7.9).
 Verify the matching `.sha256` file before putting
-the binary on your `PATH`. `atakit --version` must print `atakit 0.7.8`.
+the binary on your `PATH`. `atakit --version` must print `atakit 0.7.9`.
 
 To build from the signed release tag:
 
 ```sh
-git checkout v0.7.8
+git checkout v0.7.9
 cargo install --locked --path crates/atakit-cli
 ```
 
@@ -191,14 +191,14 @@ atakit image ls --remote
 atakit image ls --remote --repo automata-network/debug-linux
 
 # Pull an image for a specific platform
-atakit image pull automata-linux:v0.3.8-debug gcp
+atakit image pull automata-linux:v0.3.9-debug gcp
 
 # Remove a local image
-atakit image rm automata-linux:v0.3.8-debug
+atakit image rm automata-linux:v0.3.9-debug
 
 # Export/import portable .atabi archives
-atakit image export automata-linux:v0.3.8-debug
-atakit image import automata-linux-v0.3.8-debug-gcp.atabi
+atakit image export automata-linux:v0.3.9-debug
+atakit image import automata-linux-v0.3.9-debug-gcp.atabi
 ```
 
 ### Workload management
@@ -237,23 +237,23 @@ Requires a configured target in `config.toml` (see [Configuration](#configuratio
 
 ```sh
 # Deploy a workload to a cloud CVM
-atakit cloud deploy my-service:v0.0.1 --target my-gcp --image automata-linux:v0.3.8-debug
+atakit cloud deploy my-service:v0.0.1 --target my-gcp --image automata-linux:v0.3.9-debug
 
 # Check the same deployment without creating cloud resources or initialization credentials
-atakit cloud deploy my-service:v0.0.1 --target my-gcp --image automata-linux:v0.3.8-debug --check-only
+atakit cloud deploy my-service:v0.0.1 --target my-gcp --image automata-linux:v0.3.9-debug --check-only
 
 # Deploy with a custom instance name
-atakit cloud deploy my-service:v0.0.1 --target my-gcp --image automata-linux:v0.3.8-debug --name my-instance
+atakit cloud deploy my-service:v0.0.1 --target my-gcp --image automata-linux:v0.3.9-debug --name my-instance
 
 # Upload a base image to the cloud without deploying
-atakit cloud image upload automata-linux:v0.3.8-debug --provider gcp
+atakit cloud image upload automata-linux:v0.3.9-debug --provider gcp
 
 # Initialize an already-deployed instance with a workload
 atakit cloud init my-instance my-service:v0.0.1 --target my-gcp
 
 # Supply unmeasured data at deploy/init time when the workload declares it.
 atakit cloud deploy my-service:v0.0.1 --target my-gcp \
-  --image automata-linux:v0.3.8-debug \
+  --image automata-linux:v0.3.9-debug \
   --unmeasured-data-root ./unmeasured-data
 atakit cloud init my-instance my-service:v0.0.1 --target my-gcp \
   --unmeasured-data-root ./unmeasured-data
@@ -395,7 +395,7 @@ uefi     = "~/.local/share/atakit/firmware/ovmf.fd"
 
 [cloud.targets.qemu-local]
 provider  = "qemu"
-image     = "automata-linux:v0.3.8-debug"   # uses qemu_disk.qcow2 from the image store
+image     = "automata-linux:v0.3.9-debug"   # uses qemu_disk.qcow2 from the image store
 owner_key = "qemu-owner"
 ```
 
@@ -407,7 +407,7 @@ path.
 Then:
 
 ```sh
-atakit image pull automata-linux:v0.3.8-debug qemu
+atakit image pull automata-linux:v0.3.9-debug qemu
 atakit cloud deploy my-service:v0.0.1 --target qemu-local
 
 atakit cloud ls                              # qemu deployments listed alongside cloud
@@ -531,12 +531,12 @@ gas_wallet   = "gas"
 [cloud.targets.gcp-tdx]
 provider = "gcp"
 vmtype   = "c3-standard-4"          # c3-standard-* → TDX, n2d-standard-* → SEV-SNP
-image    = "automata-linux:v0.3.8-debug"
+image    = "automata-linux:v0.3.9-debug"
 
 [cloud.targets.azure-snp]
 provider = "azure"
 vmtype   = "Standard_DC2as_v5"      # *as_v5/v6 → SEV-SNP, *es_v6 → TDX
-image    = "automata-linux:v0.3.8-debug"
+image    = "automata-linux:v0.3.9-debug"
 ```
 
 ### CPU choices and open-file limits
@@ -563,7 +563,7 @@ for permissions and status fields.
 A workload developer can set `nofile` on the main workload, a dependency or a
 baby slot. This sets both the soft and hard per-process open-file limit; sockets
 count toward it. Omission emits JSON `null` and uses the base-image default.
-For v0.3.8, both the default and ceiling are 1,048,576. These are signed workload
+For v0.3.9, both the default and ceiling are 1,048,576. These are signed workload
 settings, not operator overrides. See the
 [workload specification](docs/atakit-workload-toml-spec.md).
 

@@ -105,6 +105,7 @@ sol! {
     enum TEEType {
         IntelTDX,
         AmdSevSnp,
+        AmdSev,
     }
 
     #[derive(Debug)]

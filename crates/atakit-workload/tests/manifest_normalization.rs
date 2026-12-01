@@ -168,6 +168,41 @@ fn equivalent_settings_have_identical_bytes_and_hashes() {
 }
 
 #[test]
+fn omitted_empty_and_explicit_platform_defaults_build_identically() {
+    use atakit_core::tee_attributes::PLATFORM_PROFILES_ALLOWED;
+
+    let mut config = config();
+    config
+        .workload
+        .attributes
+        .insert("example.environment".into(), vec![]);
+    let omitted = bytes(&config).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&omitted).unwrap();
+    let defaults = serde_json::json!([
+        "aws-sev-snp",
+        "azure-sev-snp",
+        "azure-tdx",
+        "gcp-sev-snp",
+        "gcp-tdx"
+    ]);
+    assert_eq!(
+        manifest["config"]["attributes"][PLATFORM_PROFILES_ALLOWED],
+        defaults
+    );
+    assert_eq!(
+        manifest["config"]["attributes"]["example.environment"],
+        serde_json::json!([])
+    );
+    for list in [serde_json::json!([]), defaults] {
+        config.workload.attributes.insert(
+            PLATFORM_PROFILES_ALLOWED.into(),
+            serde_json::from_value(list).unwrap(),
+        );
+        assert_eq!(bytes(&config).unwrap(), omitted);
+    }
+}
+
+#[test]
 fn cpusets_normalize_in_every_container_scope() {
     for scope in 0..3 {
         check("cpuset scope", |c, b| {

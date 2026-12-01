@@ -2009,7 +2009,10 @@ image = "my-app:latest"
         // The publisher is measured: it is part of the canonical bytes PCR23
         // covers, not metadata carried alongside them.
         assert!(output.contains(&format!("\"publisher\":\"{TEST_PUBLISHER}\"")));
-        assert!(output.contains("\"attributes\":{}"));
+        assert!(manifest
+            .config
+            .attributes
+            .contains_key(atakit_core::tee_attributes::PLATFORM_PROFILES_ALLOWED));
         assert!(output.contains("\"name\":\"my-app\""));
         assert!(output.contains("\"version\":\"v0.0.1\""));
         assert!(output.contains("\"image\":\"my-app:latest\""));
@@ -2151,9 +2154,9 @@ image = "my-app:latest"
         let false_only = serialize_canonical_json(&build(&config("[false]"))).unwrap();
         let false_or_true = serialize_canonical_json(&build(&config("[false, true]"))).unwrap();
 
-        assert!(false_only.contains(
-            "\"attributes\":{\"atakit.attestation.v1.tee.intel-tdx.debug.enabled\":[false]}"
-        ));
+        assert!(
+            false_only.contains("\"atakit.attestation.v1.tee.intel-tdx.debug.enabled\":[false]")
+        );
         assert_ne!(false_only, false_or_true);
         assert_eq!(
             false_only,

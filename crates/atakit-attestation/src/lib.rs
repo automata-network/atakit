@@ -2655,7 +2655,8 @@ fn parse_measurement_attributes(
         let (key, value) = if let Some(name) = value.get("name").and_then(serde_json::Value::as_str)
         {
             use atakit_core::tee_attributes::{
-                ReservedAttributeValueKind, VerifiedTeeAttribute, TEE_ATTRIBUTE_NAMESPACE,
+                ReservedAttributeValueKind, VerifiedTeeAttribute, PLATFORM_PROFILES_ALLOWED,
+                TEE_ATTRIBUTE_NAMESPACE,
             };
             if atakit_core::tee_attributes::amd_sev_snp_tcb_minimum_cpuid(name).is_some() {
                 let packed = value
@@ -2742,7 +2743,9 @@ fn parse_measurement_attributes(
                         }
                         (attribute.key(), packed)
                     }
-                    None if name.starts_with(TEE_ATTRIBUTE_NAMESPACE) => {
+                    None if name.starts_with(TEE_ATTRIBUTE_NAMESPACE)
+                        && name != PLATFORM_PROFILES_ALLOWED =>
+                    {
                         return Err(format!(
                             "{owner} attribute has unknown reserved name {name}"
                         ));
@@ -4554,8 +4557,7 @@ mod tests {
         assert!(error.contains("missing required test extension"), "{error}");
     }
 
-    #[test]
-    fn verifier_accepts_gcp_snp_fixture_with_ff_report_id_ma_absence_sentinel() {
+    fn gcp_snp_verification_inputs() -> VerificationInputs {
         let nonce = [1u8; 32];
         let cert = b"cert";
         let pcr = format!("0x{}", "aa".repeat(32));
@@ -4575,35 +4577,104 @@ mod tests {
         )
         .expect("AMD SNP verification collateral");
 
-        verify_tls_attestation_at(
-            VerificationInputs {
-                nonce,
-                live_peer_cert_der: cert.to_vec(),
-                response,
-                intel_tdx_dcap_collateral: None,
-                amd_snp_collateral: Some(amd_snp_collateral),
-                measurement_policy: Some(measurement_policy_for_platform(
-                    &pcr,
-                    "gcp",
-                    "sev-snp",
-                    "n2d-standard-4",
-                )),
-                trust_anchors: TrustAnchors {
-                    gcp_roots,
-                    amd_ark_roots: vec![amd_ark],
-                    amd_snp_security_policies: vec![AmdSnpSecurityPolicy {
-                        cpuid: 0x190101,
-                        minimum_tcb: [0; 32],
-                        platform_info_policy: [0; 32],
-                        required_launch_mitigation_vector: 0,
-                        required_current_mitigation_vector: 0,
-                    }],
-                    ..TrustAnchors::default()
-                },
+        VerificationInputs {
+            nonce,
+            live_peer_cert_der: cert.to_vec(),
+            response,
+            intel_tdx_dcap_collateral: None,
+            amd_snp_collateral: Some(amd_snp_collateral),
+            measurement_policy: Some(measurement_policy_for_platform(
+                &pcr,
+                "gcp",
+                "sev-snp",
+                "n2d-standard-4",
+            )),
+            trust_anchors: TrustAnchors {
+                gcp_roots,
+                amd_ark_roots: vec![amd_ark],
+                amd_snp_security_policies: vec![AmdSnpSecurityPolicy {
+                    cpuid: 0x190101,
+                    minimum_tcb: [0; 32],
+                    platform_info_policy: [0; 32],
+                    required_launch_mitigation_vector: 0,
+                    required_current_mitigation_vector: 0,
+                }],
+                ..TrustAnchors::default()
             },
-            snp_fixture_time(),
-        )
-        .expect("all-0xff SNP REPORT_ID_MA must mean no migration-agent association");
+        }
+    }
+
+    #[test]
+    fn verifier_accepts_gcp_snp_fixture_with_ff_report_id_ma_absence_sentinel() {
+        verify_tls_attestation_at(gcp_snp_verification_inputs(), snp_fixture_time())
+            .expect("all-0xff SNP REPORT_ID_MA must mean no migration-agent association");
+    }
+
+    #[test]
+    fn workload_matches_signed_profile_attribute_independently_of_profile_name() {
+        use atakit_core::tee_attributes::{AttributeValue, PLATFORM_PROFILES_ALLOWED};
+
+        let fixture = gcp_snp_verification_inputs();
+        let signing_key = K256SigningKey::from_slice(&[9; 32]).unwrap();
+        for (name, tagged) in [
+            ("gcp-sev-snp", false),
+            ("gcp-sev-snp", true),
+            ("production", true),
+        ] {
+            let mut inputs = fixture.clone();
+            let pack = &mut inputs.measurement_policy.as_mut().unwrap().pack;
+            let base_id = decode_hex_32("base image id", &pack.subject.id).unwrap();
+            {
+                let profile = &mut pack.profiles_mut()[0];
+                profile.name = name.into();
+                if tagged {
+                    profile.attributes.push(serde_json::json!({"name": PLATFORM_PROFILES_ALLOWED, "value": "gcp-sev-snp"}));
+                }
+                let profile_id = compute_platform_profile_id(&base_id, name);
+                profile.id = hex0x(&profile_id);
+                for variant in &mut profile.variants {
+                    variant.id = hex0x(&compute_variant_id(&profile_id, &variant.name));
+                }
+            }
+            *pack = MeasurementPackArtifact::sign(pack, &signing_key)
+                .unwrap()
+                .verify()
+                .unwrap();
+            for (list, accepted) in [
+                (None, true),
+                (Some(vec![]), tagged),
+                (Some(vec!["gcp-sev-snp"]), tagged),
+                (Some(vec!["gcp-tdx"]), false),
+                (Some(vec!["gcp-sev-snp", "production"]), tagged),
+            ] {
+                let requirements = list
+                    .map(|names| {
+                        BTreeMap::from([(
+                            PLATFORM_PROFILES_ALLOWED.into(),
+                            names
+                                .into_iter()
+                                .map(|n| AttributeValue::String(n.into()))
+                                .collect(),
+                        )])
+                    })
+                    .unwrap_or_default();
+                let result = verify_tls_attestation_with_workload_attributes_at(
+                    inputs.clone(),
+                    &requirements,
+                    snp_fixture_time(),
+                );
+                if accepted {
+                    result.expect("valid signed profile for this workload must pass");
+                } else {
+                    let failure =
+                        result.expect_err("explicit platform restriction must be enforced");
+                    assert_eq!(failure.errors.len(), 1, "{:?}", failure.errors);
+                    assert!(failure.errors[0].check.starts_with("workload-attribute"));
+                }
+            }
+            verify_tls_attestation_at(inputs, snp_fixture_time())
+                .expect("valid signed profile must pass without workload settings");
+        }
     }
 
     #[test]

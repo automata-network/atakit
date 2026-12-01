@@ -417,6 +417,17 @@ pub fn readable_reserved_value(
     }
 }
 
+pub const PLATFORM_PROFILES_ALLOWED: &str = "atakit.attestation.v1.tee.platform-profiles.allowed";
+
+/// An omitted or empty list allows the existing CPU-report platforms.
+pub fn workload_allows_platform_profile(tee: &str, name: &str, allowed: &[[u8; 32]]) -> bool {
+    if allowed.is_empty() {
+        matches!(tee, "tdx" | "sev-snp")
+    } else {
+        allowed.contains(&attribute_string_value(name))
+    }
+}
+
 pub fn encode_requirement(
     name: &str,
     values: &[AttributeValue],
@@ -430,7 +441,7 @@ pub fn encode_requirement(
     }
     let key = attribute_key(name);
     let Some(reserved) = VerifiedTeeAttribute::from_name(name) else {
-        if name.starts_with(TEE_ATTRIBUTE_NAMESPACE) {
+        if name.starts_with(TEE_ATTRIBUTE_NAMESPACE) && name != PLATFORM_PROFILES_ALLOWED {
             return Err(format!(
                 "unknown attribute name `{name}` in the reserved namespace"
             ));
@@ -541,6 +552,29 @@ mod tests {
             attribute_key(AMD_SEV_SNP_TCB_MINIMUM_BY_CPUID_NAME),
             AMD_SEV_SNP_TCB_MINIMUM_BY_CPUID_KEY
         );
+    }
+
+    #[test]
+    fn explicit_profiles_replace_the_cpu_report_default() {
+        let (_, allowed) = encode_requirement(
+            PLATFORM_PROFILES_ALLOWED,
+            &[
+                AttributeValue::String("gcp-sev".into()),
+                AttributeValue::String("gcp-tdx".into()),
+            ],
+        )
+        .unwrap();
+        for (tee, name, default, explicit) in [
+            ("tdx", "gcp-tdx", true, true),
+            ("sev-snp", "gcp-sev-snp", true, false),
+            ("sev", "gcp-sev", false, true),
+        ] {
+            assert_eq!(workload_allows_platform_profile(tee, name, &[]), default);
+            assert_eq!(
+                workload_allows_platform_profile(tee, name, &allowed),
+                explicit
+            );
+        }
     }
 
     #[test]

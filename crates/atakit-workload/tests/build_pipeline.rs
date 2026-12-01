@@ -235,7 +235,13 @@ async fn build_produces_valid_archive() {
     assert_eq!(manifest["meta"]["format"], atakit_workload::FORMAT_VERSION);
     assert_eq!(manifest["config"]["depends_on"], serde_json::json!([]));
     assert_eq!(manifest["meta"]["publisher"], TEST_PUBLISHER);
-    assert_eq!(manifest["config"]["attributes"], serde_json::json!({}));
+    assert_eq!(
+        manifest["config"]["attributes"],
+        serde_json::json!({
+            "atakit.attestation.v1.tee.platform-profiles.allowed":
+                ["aws-sev-snp", "azure-sev-snp", "azure-tdx", "gcp-sev-snp", "gcp-tdx"]
+        })
+    );
 
     // Verify archive contents
     let file = std::fs::File::open(&result.archive_path).unwrap();
