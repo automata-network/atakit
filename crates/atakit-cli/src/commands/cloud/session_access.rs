@@ -239,6 +239,23 @@ pub(crate) async fn verify_portal_tls_with_report(
     init_chain: &InitChainConfig,
     report: Option<&Path>,
 ) -> Result<VerifiedPortalTls> {
+    if let Some(source) = super::trust_pack::load(
+        verification,
+        atakit_attestation_client::chain_coordinates_configured(
+            &init_chain.rpc_url,
+            &init_chain.session_registry,
+        ),
+    )? {
+        let reported = init::read_untrusted_portal_base_image_id(host, status_port).await?;
+        let mode = super::trust_pack::tls_mode(
+            source,
+            verification.base_image.as_deref(),
+            Some(reported),
+        )?;
+        return init::bootstrap_portal_tls(host, status_port, &mode, None, None, report)
+            .await
+            .map_err(anyhow::Error::from);
+    }
     let untrusted_portal_base_image_id = if verification.measurements.is_none() {
         Some(
             init::read_untrusted_portal_base_image_id(host, status_port)

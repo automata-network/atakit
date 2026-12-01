@@ -3596,6 +3596,13 @@ mod tests {
     }
 
     fn aws_rotation_checks(bundle: &SessionEvidenceBundle) -> Vec<SessionVerificationCheck> {
+        aws_rotation_checks_at(bundle, 1_700_000_000)
+    }
+
+    fn aws_rotation_checks_at(
+        bundle: &SessionEvidenceBundle,
+        verification_seconds: u64,
+    ) -> Vec<SessionVerificationCheck> {
         // Trust comes from the fixed original fixture, never the mutated input.
         let binding = aws_nitro_binding_from_session_bundle(&aws_rotation_fixture()).unwrap();
         let roots = CertificateTrust {
@@ -3615,11 +3622,30 @@ mod tests {
             60,
             &CertificateTrust::default(),
             &snp,
-            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1700000000),
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(verification_seconds),
             &mut checks,
             &mut errors,
         );
         checks
+    }
+
+    #[test]
+    fn aws_saved_document_expires_while_quote_signatures_still_verify() {
+        let bundle = aws_rotation_fixture();
+        // Whole seconds from the signed timestamp in this fixed document.
+        let issued_at = 1_700_000_000;
+        for (age, expected_valid) in [(3600, true), (3601, false)] {
+            let checks = aws_rotation_checks_at(&bundle, issued_at + age);
+            let document = checks
+                .iter()
+                .find(|c| c.name == "aws-nitrotpm-binding")
+                .unwrap();
+            assert_eq!(document.valid, expected_valid, "{checks:?}");
+            let valid_quotes = checks
+                .iter()
+                .filter(|c| c.name == "tpm-quote-signature" && c.valid);
+            assert_eq!(valid_quotes.count(), 2, "{checks:?}");
+        }
     }
 
     #[test]
@@ -4384,6 +4410,7 @@ mod tests {
 
     #[test]
     fn trusted_policy_must_match_bundle_projection_and_drives_evaluation() {
+        let profile_id = crate::compute_platform_profile_id(&[2; 32], "qemu-emulation");
         let pcr = SessionPcrPolicy {
             pcr_index: 7,
             comparison: format!("0x{}", hex::encode(encode_static256([0x11; 32]))),
@@ -4391,7 +4418,7 @@ mod tests {
         let policy = SessionPolicy {
             workload_id: format!("0x{}", "01".repeat(32)),
             base_image_id: format!("0x{}", "02".repeat(32)),
-            platform_profile_id: format!("0x{}", "03".repeat(32)),
+            platform_profile_id: crate::hex0x(&profile_id),
             measurement_variant_id: format!("0x{}", "04".repeat(32)),
             pcr_bank_selection: PcrBankSelection::Sha256,
             invariant_pcr_policy: SessionPcrPolicyBlock {
@@ -4406,7 +4433,7 @@ mod tests {
         let trusted = TrustedSessionPolicy {
             workload_id: [1; 32],
             base_image_id: [2; 32],
-            platform_profile_id: [3; 32],
+            platform_profile_id: profile_id,
             measurement_variant_id: [4; 32],
             pcr_bank_selection: PcrBankSelection::Sha256,
             invariant_pcr_policy: SessionPcrPolicyBlock {
@@ -4430,6 +4457,45 @@ mod tests {
         let mut errors = Vec::new();
         verify_policies(&bundle, &trusted, Some(1), &mut checks, &mut errors);
         assert!(errors.is_empty(), "{errors:?}");
+
+        let custom_id = crate::compute_platform_profile_id(&trusted.base_image_id, "custom-name");
+        let mut custom_bundle = bundle.clone();
+        custom_bundle.policy.platform_profile_id = crate::hex0x(&custom_id);
+        let mut custom_policy = trusted.clone();
+        custom_policy.platform_profile_id = custom_id;
+        for allowed in [
+            None,
+            Some(vec![]),
+            Some(vec![atakit_core::tee_attributes::attribute_string_value(
+                "qemu-emulation",
+            )]),
+        ] {
+            let requires_missing_attribute = allowed.is_some();
+            let mut policy = custom_policy.clone();
+            if let Some(allowed_values) = allowed {
+                use atakit_core::tee_attributes::{attribute_key, PLATFORM_PROFILES_ALLOWED};
+                policy
+                    .attribute_requirements
+                    .push(SessionAttributeRequirement {
+                        key: attribute_key(PLATFORM_PROFILES_ALLOWED),
+                        allowed_values,
+                    });
+            }
+            let mut errors = Vec::new();
+            verify_policies(
+                &custom_bundle,
+                &policy,
+                Some(1),
+                &mut Vec::new(),
+                &mut errors,
+            );
+            if requires_missing_attribute {
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert!(errors[0].contains("is absent"));
+            } else {
+                assert!(errors.is_empty(), "{errors:?}");
+            }
+        }
 
         let untrusted = TrustedSessionPolicy {
             workload_id: [9; 32],
@@ -4490,6 +4556,7 @@ mod tests {
 
     #[test]
     fn trusted_policy_projection_preserves_named_azure_blocks() {
+        let profile_id = crate::compute_platform_profile_id(&[2; 32], "qemu-emulation");
         let rule = |pcr_index| SessionPcrPolicy {
             pcr_index,
             comparison: format!("0x{}", hex::encode(encode_static256([pcr_index; 32]))),
@@ -4509,7 +4576,7 @@ mod tests {
         let bundle = bundle_for_policy(SessionPolicy {
             workload_id: format!("0x{}", "01".repeat(32)),
             base_image_id: format!("0x{}", "02".repeat(32)),
-            platform_profile_id: format!("0x{}", "03".repeat(32)),
+            platform_profile_id: crate::hex0x(&profile_id),
             measurement_variant_id: format!("0x{}", "04".repeat(32)),
             pcr_bank_selection: PcrBankSelection::Sha256,
             invariant_pcr_policy: invariant_pcr_policy.clone(),
@@ -4520,7 +4587,7 @@ mod tests {
         let trusted = TrustedSessionPolicy {
             workload_id: [1; 32],
             base_image_id: [2; 32],
-            platform_profile_id: [3; 32],
+            platform_profile_id: profile_id,
             measurement_variant_id: [4; 32],
             pcr_bank_selection: PcrBankSelection::Sha256,
             invariant_pcr_policy,
@@ -4542,7 +4609,7 @@ mod tests {
         let empty_projection = bundle_for_policy(SessionPolicy {
             workload_id: format!("0x{}", "01".repeat(32)),
             base_image_id: format!("0x{}", "02".repeat(32)),
-            platform_profile_id: format!("0x{}", "03".repeat(32)),
+            platform_profile_id: crate::hex0x(&profile_id),
             measurement_variant_id: format!("0x{}", "04".repeat(32)),
             // An empty projection supplies no policy. Its bank selection is
             // only the shape of the Quote the portal collected, so it is not
@@ -4591,6 +4658,7 @@ mod tests {
 
     #[test]
     fn sha384_session_does_not_evaluate_committed_sha256_rules() {
+        let profile_id = crate::compute_platform_profile_id(&[2; 32], "qemu-emulation");
         let pcr256 = SessionPcrPolicy {
             pcr_index: 7,
             comparison: format!("0x{}", hex::encode(encode_static256([0x11; 32]))),
@@ -4602,7 +4670,7 @@ mod tests {
         let mut bundle = bundle_for_policy(SessionPolicy {
             workload_id: format!("0x{}", "01".repeat(32)),
             base_image_id: format!("0x{}", "02".repeat(32)),
-            platform_profile_id: format!("0x{}", "03".repeat(32)),
+            platform_profile_id: crate::hex0x(&profile_id),
             measurement_variant_id: format!("0x{}", "04".repeat(32)),
             pcr_bank_selection: PcrBankSelection::Sha384,
             invariant_pcr_policy: SessionPcrPolicyBlock {
@@ -4618,7 +4686,7 @@ mod tests {
         let trusted = TrustedSessionPolicy {
             workload_id: [1; 32],
             base_image_id: [2; 32],
-            platform_profile_id: [3; 32],
+            platform_profile_id: profile_id,
             measurement_variant_id: [4; 32],
             pcr_bank_selection: PcrBankSelection::Sha384,
             invariant_pcr_policy: SessionPcrPolicyBlock {

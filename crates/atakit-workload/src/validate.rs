@@ -19,13 +19,13 @@ pub fn normalize_attributes(
         bytes32_hex, parse_bytes32_hex, tdx_tcb_status_mask, tdx_tcb_status_names,
         valid_amd_sev_snp_platform_info_policy, valid_amd_sev_snp_tcb,
         validate_boolean_allowed_values, ReservedAttributeValueKind, VerifiedTeeAttribute,
-        TEE_ATTRIBUTE_NAMESPACE,
+        PLATFORM_PROFILES_ALLOWED, TEE_ATTRIBUTE_NAMESPACE,
     };
 
     let mut normalized = attributes.clone();
     for (name, values) in attributes {
         let Some(reserved) = VerifiedTeeAttribute::from_name(name) else {
-            if name.starts_with(TEE_ATTRIBUTE_NAMESPACE) {
+            if name.starts_with(TEE_ATTRIBUTE_NAMESPACE) && name != PLATFORM_PROFILES_ALLOWED {
                 return Err(WorkloadError::Validation(format!(
                     "unknown workload.attributes name `{name}` in the reserved namespace"
                 )));
@@ -2091,6 +2091,7 @@ image = "my-app:latest"
 
 [workload.attributes]
 "atakit.attestation.v1.tee.intel-tdx.debug.enabled" = {values}
+"atakit.attestation.v1.tee.platform-profiles.allowed" = ["gcp-sev"]
 "#
             );
             let cfg = crate::config::WorkloadConfig::load_from_str(&toml).unwrap();
@@ -2103,6 +2104,10 @@ image = "my-app:latest"
     fn rejects_unknown_or_noncanonical_tee_attribute_requirements() {
         for (name, values) in [
             ("atakit.attestation.v1.tee.unknown", "[false]"),
+            (
+                "atakit.attestation.v1.tee.platform-profiles.allowed",
+                "[true]",
+            ),
             ("atakit.attestation.v1.tee.intel-tdx.debug.enabled", "[]"),
             (
                 "atakit.attestation.v1.tee.intel-tdx.debug.enabled",

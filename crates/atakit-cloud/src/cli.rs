@@ -143,6 +143,9 @@ pub enum CloudProviderCommand {
 #[derive(Args, Clone, serde::Serialize)]
 pub struct DeployArgs {
     #[command(flatten)]
+    #[serde(flatten)]
+    pub trust_pack: TrustPackArgs,
+    #[command(flatten)]
     pub runtime: RuntimeCpuArgs,
     /// Check deployment inputs, cloud access, registry records and supported CPU quotas, then exit
     #[arg(long)]
@@ -783,10 +786,39 @@ pub struct DiagnoseArgs {
     pub verification: SessionVerificationArgs,
 }
 
+/// Signed packs selected by cloud deploy and retained for initialization resume.
+#[derive(Args, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TrustPackArgs {
+    /// Signed collateral-trust .atatp containing platform certificates and policies.
+    #[arg(long, value_name = "PATH", requires_all = ["collateral_publisher_key", "workload_trust_pack", "workload_publisher_key"])]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collateral_trust_pack: Option<PathBuf>,
+
+    /// Trusted collateral-trust publisher public key, as SEC1 ES256K hex.
+    #[arg(long, value_name = "HEX", requires = "collateral_trust_pack")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collateral_publisher_key: Option<String>,
+
+    /// Signed workload-trust .atatp containing workload and base-image policies.
+    #[arg(long, value_name = "PATH", requires = "collateral_trust_pack")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workload_trust_pack: Option<PathBuf>,
+
+    /// Trusted workload-trust publisher public key, as SEC1 ES256K hex.
+    #[arg(long, value_name = "HEX", requires = "collateral_trust_pack")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workload_publisher_key: Option<String>,
+}
+
 /// Trust inputs shared by session verification and lifecycle commands.
 #[derive(Args, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SessionVerificationArgs {
+    // Deployment saves these inputs for resume; other command flags are unchanged.
+    #[arg(skip)]
+    #[serde(flatten)]
+    pub trust_pack: TrustPackArgs,
     /// Chain config used only for read-only trust, collateral, and session-state checks.
     #[arg(long)]
     pub chain: Option<String>,

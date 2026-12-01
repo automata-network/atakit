@@ -1132,7 +1132,8 @@ fn parse_attributes(
     for value in values {
         let item = if let Some(name) = value.get("name").and_then(serde_json::Value::as_str) {
             use atakit_core::tee_attributes::{
-                ReservedAttributeValueKind, VerifiedTeeAttribute, TEE_ATTRIBUTE_NAMESPACE,
+                ReservedAttributeValueKind, VerifiedTeeAttribute, PLATFORM_PROFILES_ALLOWED,
+                TEE_ATTRIBUTE_NAMESPACE,
             };
             if atakit_core::tee_attributes::amd_sev_snp_tcb_minimum_cpuid(name).is_some() {
                 let packed = value
@@ -1227,7 +1228,9 @@ fn parse_attributes(
                             value: packed,
                         }
                     }
-                    None if name.starts_with(TEE_ATTRIBUTE_NAMESPACE) => {
+                    None if name.starts_with(TEE_ATTRIBUTE_NAMESPACE)
+                        && name != PLATFORM_PROFILES_ALLOWED =>
+                    {
                         return Err(session_error(format!(
                             "{owner} attribute has unknown reserved name {name}"
                         )));

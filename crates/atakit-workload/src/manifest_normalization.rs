@@ -3,7 +3,7 @@
 
 use atakit_core::{
     cpu::canonical_cpuset,
-    tee_attributes::{AttributeValue, VerifiedTeeAttribute},
+    tee_attributes::{AttributeValue, VerifiedTeeAttribute, PLATFORM_PROFILES_ALLOWED},
 };
 
 use crate::{
@@ -112,6 +112,21 @@ pub(crate) fn normalize(manifest: &mut Manifest) -> Result<(), WorkloadError> {
     normalize_logging(&mut config.logging)?;
     if let Some(value) = &mut config.boot_disk_size {
         normalize_disk_size(value)?;
+    }
+    let platforms = config
+        .attributes
+        .entry(PLATFORM_PROFILES_ALLOWED.into())
+        .or_default();
+    if platforms.is_empty() {
+        *platforms = [
+            "aws-sev-snp",
+            "azure-sev-snp",
+            "azure-tdx",
+            "gcp-sev-snp",
+            "gcp-tdx",
+        ]
+        .map(|name| AttributeValue::String(name.into()))
+        .into();
     }
     for (name, values) in &mut config.attributes {
         // Reserved attributes have their own validation and normalization.
