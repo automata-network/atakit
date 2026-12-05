@@ -179,7 +179,7 @@ pub struct SessionEvidenceBundle {
     pub session_id: String,
     pub policy: SessionPolicy,
     pub owner: SessionOwner,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_attestation: Option<atakit_core::gpu::GpuAttestation>,
     pub provider_binding: Option<SessionProviderBindingEvidence>,
 }
 
@@ -223,7 +223,9 @@ struct SessionEvidenceBundleWire {
     session_id: String,
     policy: SessionPolicy,
     owner: SessionOwner,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    gpu_attestation: Option<atakit_core::gpu::GpuAttestation>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     provider_binding: Option<SessionProviderBindingEvidence>,
 }
 
@@ -262,6 +264,7 @@ impl<'de> Deserialize<'de> for SessionEvidenceBundle {
             session_id: wire.session_id,
             policy: wire.policy,
             owner: wire.owner,
+            gpu_attestation: wire.gpu_attestation,
             provider_binding: wire.provider_binding,
         })
     }
@@ -576,6 +579,12 @@ pub struct CertificateTrust {
 /// values; the verifier never fetches or silently substitutes trust material.
 #[derive(Debug, Clone)]
 pub enum SessionPlatformTrust {
+    GcpSev {
+        gcp_ak_roots: CertificateTrust,
+        expected_instance: Option<super::GcpInstanceIdentity>,
+        /// Supplied when the caller has already verified the live TLS connection.
+        tls_ak_leaf_sha256: Option<[u8; 32]>,
+    },
     GcpTdx {
         gcp_ak_roots: CertificateTrust,
         dcap_collateral: IntelTdxDcapCollateral,
@@ -694,6 +703,9 @@ pub struct SessionAttributeRequirement {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifiedSession {
+    /// Evidence and expected nonce retained from the authenticated live request or supplied bundle.
+    #[serde(skip)]
+    pub gpu_evidence: Option<(atakit_core::gpu::GpuAttestation, [u8; 32])>,
     pub session_id: [u8; 32],
     pub session_key_fingerprint: [u8; 32],
     /// Algorithm identifier of the verified session public key. `verify_key_types`
@@ -761,8 +773,8 @@ pub fn verify_session_bundle_at(
         &mut checks,
         &mut errors,
         "format",
-        bundle.format == 2,
-        "expected format 2",
+        bundle.format == 3,
+        "expected format 3",
     );
     verify_production_evidence_kind(bundle, &mut checks, &mut errors);
     verify_key_types(bundle, &mut checks, &mut errors);
@@ -793,14 +805,13 @@ pub fn verify_session_bundle_at(
         "tpm_quote.tpm_signature",
         &mut errors,
     );
-    let tee_report = decode_b64(
-        &bundle.tee_evidence.report,
-        "tee_evidence.report",
+    let (tee_hash, verified_tdx_tcb_status_bit) = verify_platform_attestation(
+        bundle,
+        &inputs.trust.platform,
+        verification_time,
+        &mut checks,
         &mut errors,
     );
-    let tee_hash = tee_report
-        .as_ref()
-        .map(|report| <[u8; 32]>::from(Keccak256::digest(report)));
     if let (Some(signature), Some(tee_hash), Some(expected_id)) =
         (tpm_signature.as_ref(), tee_hash, session_id)
     {
@@ -815,16 +826,10 @@ pub fn verify_session_bundle_at(
         );
     }
 
-    let verified_tdx_tcb_status_bit = verify_platform_attestation(
-        bundle,
-        &inputs.trust.platform,
-        verification_time,
-        &mut checks,
-        &mut errors,
-    );
     verify_provider_binding_evidence(
         bundle,
         &inputs.trust,
+        tee_hash,
         verified_tdx_tcb_status_bit,
         &mut checks,
         &mut errors,
@@ -876,6 +881,15 @@ pub fn verify_session_bundle_at(
 
     if errors.is_empty() {
         Ok(VerifiedSession {
+            gpu_evidence: bundle.gpu_attestation.clone().map(|e| {
+                (
+                    e,
+                    atakit_core::gpu::report_nonce(
+                        &inputs.expected_challenge,
+                        &session_key_fingerprint.expect("validated session key"),
+                    ),
+                )
+            }),
             session_id: session_id.expect("validated session id"),
             session_key_fingerprint: session_key_fingerprint.expect("validated session key"),
             session_key_type_id: bundle.session_key.type_id,
@@ -916,6 +930,7 @@ fn provider_attestation_bundle(
 fn verify_provider_binding_evidence(
     bundle: &SessionEvidenceBundle,
     trust: &SessionTrust,
+    tee_hash: Option<[u8; 32]>,
     verified_tdx_tcb_status_bit: Option<u16>,
     checks: &mut Vec<SessionVerificationCheck>,
     errors: &mut Vec<String>,
@@ -973,16 +988,49 @@ fn verify_provider_binding_evidence(
         "provider_binding.tpm_quote.tpm_signature",
         &mut binding_errors,
     );
-    let tee_report = decode_b64(
-        &projected.tee_evidence.report,
-        "tee_evidence.report",
-        &mut binding_errors,
-    );
-    if let (Some(signature), Some(report), Some(expected_id)) =
-        (tpm_signature.as_ref(), tee_report.as_ref(), session_id)
+    match &trust.platform {
+        SessionPlatformTrust::GcpSev { .. }
+        | SessionPlatformTrust::GcpSnp { .. }
+        | SessionPlatformTrust::GcpTdx { .. } => {
+            verify_ecc_p256_ak_quote_signature(
+                &projected,
+                &mut binding_checks,
+                &mut binding_errors,
+            );
+        }
+        SessionPlatformTrust::AzureTdx { .. } | SessionPlatformTrust::AzureSnp { .. } => {
+            let binding = azure_ak_binding(&projected, &mut binding_errors);
+            let quote = decode_b64(
+                &projected.tpm_quote.tpms_attest,
+                "provider_binding.tpm_quote.tpms_attest",
+                &mut binding_errors,
+            );
+            if let (Some(binding), Some(quote), Some(signature)) =
+                (binding, quote, tpm_signature.as_ref())
+            {
+                let mut report = super::VerificationReport {
+                    checks: Vec::new(),
+                    evidence: super::EvidenceSummary::default(),
+                };
+                super::verification_core::verify_azure_hclak_quote_signature(
+                    &mut report,
+                    &mut Vec::new(),
+                    &binding,
+                    &quote,
+                    signature,
+                );
+                import_core_checks(report, &mut binding_checks, &mut binding_errors);
+            }
+        }
+        SessionPlatformTrust::AwsSnp { .. } => {
+            // verify_aws_platform checks both quote signatures with the same
+            // ECC P-256 AK when it verifies the retained NitroTPM document.
+        }
+    }
+    if let (Some(signature), Some(tee_hash), Some(expected_id)) =
+        (tpm_signature.as_ref(), tee_hash, session_id)
     {
         let signature_hash: [u8; 32] = Keccak256::digest(signature).into();
-        let tee_hash: [u8; 32] = Keccak256::digest(report).into();
         record(
             &mut binding_checks,
             &mut binding_errors,
@@ -1085,14 +1133,59 @@ fn verify_platform_attestation(
     current_time: SystemTime,
     checks: &mut Vec<SessionVerificationCheck>,
     errors: &mut Vec<String>,
-) -> Option<u16> {
-    match trust {
+) -> (Option<[u8; 32]>, Option<u16>) {
+    let tcb = match trust {
+        SessionPlatformTrust::GcpSev {
+            gcp_ak_roots,
+            expected_instance,
+            tls_ak_leaf_sha256,
+        } => {
+            if !require_platform(bundle, "gcp", "sev", checks, errors) {
+                return (None, None);
+            }
+            record(
+                checks,
+                errors,
+                "gcp-sev-evidence",
+                bundle.tee_evidence.kind == "gcp_sev"
+                    && bundle.tee_evidence.report.is_empty()
+                    && bundle.tee_evidence.auxiliary.is_none(),
+                "plain SEV requires gcp_sev evidence with no CPU report or auxiliary bytes",
+            );
+            let leaf = verify_gcp_ak(bundle, gcp_ak_roots, current_time, checks, errors);
+            let commitment = leaf.and_then(|leaf| {
+                match super::gcp_sev::certified_instance(&leaf) {
+                    Ok(certified) => {
+                        record(checks, errors, "gcp-sev-certified-instance", true, "");
+                        if let Some(expected) = expected_instance {
+                            record(checks, errors, "gcp-sev-instance", expected == &certified.instance,
+                                "Google-certified VM differs from the requested project, zone or instance ID");
+                        }
+                        if let Some(expected) = tls_ak_leaf_sha256 {
+                            record(
+                                checks,
+                                errors,
+                                "gcp-sev-tls-ak",
+                                *expected == certified.ak_leaf_sha256,
+                                "session AK leaf differs from the TLS-attested leaf",
+                            );
+                        }
+                        Some(atakit_core::gcp_sev_ak_leaf_commitment(&leaf))
+                    }
+                    Err(detail) => {
+                        record(checks, errors, "gcp-sev-certified-instance", false, &detail);
+                        None
+                    }
+                }
+            });
+            return (commitment, None);
+        }
         SessionPlatformTrust::GcpTdx {
             gcp_ak_roots,
             dcap_collateral,
         } => {
             if !require_platform(bundle, "gcp", "tdx", checks, errors) {
-                return None;
+                return (None, None);
             }
             verify_gcp_platform(
                 bundle,
@@ -1110,7 +1203,7 @@ fn verify_platform_attestation(
             amd_snp_collateral,
         } => {
             if !require_platform(bundle, "gcp", "sev-snp", checks, errors) {
-                return None;
+                return (None, None);
             }
             verify_gcp_platform(
                 bundle,
@@ -1127,7 +1220,7 @@ fn verify_platform_attestation(
             dcap_collateral,
         } => {
             if !require_platform(bundle, "azure", "tdx", checks, errors) {
-                return None;
+                return (None, None);
             }
             verify_azure_platform(
                 bundle,
@@ -1145,7 +1238,7 @@ fn verify_platform_attestation(
             amd_snp_collateral,
         } => {
             if !require_platform(bundle, "azure", "sev-snp", checks, errors) {
-                return None;
+                return (None, None);
             }
             verify_azure_platform(
                 bundle,
@@ -1168,7 +1261,7 @@ fn verify_platform_attestation(
             amd_snp_collateral,
         } => {
             if !require_platform(bundle, "aws", "sev-snp", checks, errors) {
-                return None;
+                return (None, None);
             }
             verify_aws_platform(
                 bundle,
@@ -1183,7 +1276,10 @@ fn verify_platform_attestation(
             );
             None
         }
-    }
+    };
+    let hash = decode_b64(&bundle.tee_evidence.report, "tee_evidence.report", errors)
+        .map(|report| keccak(&report));
+    (hash, tcb)
 }
 
 fn require_platform(
@@ -1207,15 +1303,13 @@ fn require_platform(
     valid
 }
 
-fn verify_gcp_platform(
+fn verify_gcp_ak(
     bundle: &SessionEvidenceBundle,
     gcp_ak_roots: &CertificateTrust,
-    amd_snp_trust: Option<(&CertificateTrust, &AmdSnpVerificationCollateral)>,
-    dcap_collateral: Option<&IntelTdxDcapCollateral>,
     current_time: SystemTime,
     checks: &mut Vec<SessionVerificationCheck>,
     errors: &mut Vec<String>,
-) -> Option<u16> {
+) -> Option<Vec<u8>> {
     if bundle.ak_evidence.kind != "gcp_cert_chain" {
         record(
             checks,
@@ -1273,7 +1367,7 @@ fn verify_gcp_platform(
         &gcp_ak_roots.hashes,
         current_time,
     );
-    super::verification_core::verify_tpm_quote_signature(
+    super::verification_core::verify_tpm_ecc_p256_quote_signature(
         &mut report,
         &mut core_errors,
         &ak_public,
@@ -1281,6 +1375,30 @@ fn verify_gcp_platform(
         &quote_signature,
     );
 
+    let verified = core_errors.is_empty();
+    import_core_checks(report, checks, errors);
+    if verified {
+        chain.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn verify_gcp_platform(
+    bundle: &SessionEvidenceBundle,
+    gcp_ak_roots: &CertificateTrust,
+    amd_snp_trust: Option<(&CertificateTrust, &AmdSnpVerificationCollateral)>,
+    dcap_collateral: Option<&IntelTdxDcapCollateral>,
+    current_time: SystemTime,
+    checks: &mut Vec<SessionVerificationCheck>,
+    errors: &mut Vec<String>,
+) -> Option<u16> {
+    verify_gcp_ak(bundle, gcp_ak_roots, current_time, checks, errors);
+    let mut report = super::VerificationReport {
+        checks: Vec::new(),
+        evidence: super::EvidenceSummary::default(),
+    };
+    let mut core_errors = Vec::new();
     let tee_evidence = super::TeeEvidence {
         kind: bundle.tee_evidence.kind.clone(),
         report: bundle.tee_evidence.report.clone(),
@@ -1339,10 +1457,10 @@ fn verify_aws_platform(
     // binding, not rotation's fresh nonce/PCR snapshot. Verify both original
     // and current quotes under the same AK; never substitute the old quote for
     // the new session's signature/challenge/policy checks.
-    verify_aws_quote_signature(bundle, checks, errors);
+    verify_ecc_p256_ak_quote_signature(bundle, checks, errors);
     let provider_bundle = provider_attestation_bundle(bundle);
     if bundle.provider_binding.is_some() {
-        verify_aws_quote_signature(&provider_bundle, checks, errors);
+        verify_ecc_p256_ak_quote_signature(&provider_bundle, checks, errors);
     }
     let bundle = provider_bundle.as_ref();
     if bundle.tee_evidence.kind != "configfs_tsm" {
@@ -1452,7 +1570,7 @@ struct AzureSnpTrust<'a> {
     amd_snp_collateral: &'a AmdSnpVerificationCollateral,
 }
 
-fn verify_aws_quote_signature(
+fn verify_ecc_p256_ak_quote_signature(
     bundle: &SessionEvidenceBundle,
     checks: &mut Vec<SessionVerificationCheck>,
     errors: &mut Vec<String>,
@@ -1478,7 +1596,7 @@ fn verify_aws_quote_signature(
             evidence: super::EvidenceSummary::default(),
         };
         let mut core_errors = Vec::new();
-        super::verification_core::verify_tpm_quote_signature(
+        super::verification_core::verify_tpm_ecc_p256_quote_signature(
             &mut report,
             &mut core_errors,
             &ak,
@@ -1983,7 +2101,16 @@ fn verify_raw_certify(
             return;
         }
     };
-    let certified_name = match parse_certified_name(body) {
+    let expected_extra_data = if bundle.platform.cloud == "gcp" && bundle.platform.tee == "sev" {
+        decode_hex_32(
+            &bundle.binding.qualifying_data,
+            "binding.qualifying_data",
+            errors,
+        )
+    } else {
+        None
+    };
+    let certified_name = match parse_certified_name(body, expected_extra_data.as_ref()) {
         Ok(name) => {
             record(checks, errors, "tpm-certify-structure", true, "");
             name
@@ -2125,7 +2252,10 @@ fn verify_tpmt_public_attributes(
     );
 }
 
-fn parse_certified_name(body: &[u8]) -> std::result::Result<Vec<u8>, String> {
+fn parse_certified_name(
+    body: &[u8],
+    expected_extra_data: Option<&[u8; 32]>,
+) -> std::result::Result<Vec<u8>, String> {
     let mut reader = super::verification_core::ByteReader::new(body);
     if reader.read_u32("certify.magic")? != 0xff54_4347 {
         return Err("TPM Certify magic is invalid".into());
@@ -2134,7 +2264,10 @@ fn parse_certified_name(body: &[u8]) -> std::result::Result<Vec<u8>, String> {
         return Err("TPMS_ATTEST is not a Certify attestation".into());
     }
     reader.read_tpm2b("certify.qualifiedSigner")?;
-    reader.read_tpm2b("certify.extraData")?;
+    let extra_data = reader.read_tpm2b("certify.extraData")?;
+    if expected_extra_data.is_some_and(|expected| extra_data != expected) {
+        return Err("TPM Certify extraData differs from the session qualifying data".into());
+    }
     reader.read_exact("certify.clockInfo", 17)?;
     reader.read_exact("certify.firmwareVersion", 8)?;
     let name = reader.read_tpm2b("certify.name")?.to_vec();
@@ -2677,6 +2810,40 @@ fn resolve_provider_pcr_rules(
         .ok_or_else(|| decode_errors.join("; "))?;
 
         match platform {
+            SessionPlatformTrust::GcpSev { .. } => {
+                use atakit_cvm_encoding::pcr_comparison::{decode256, PcrComparison256};
+                let pinned = [&trusted.invariant_pcr_policy, &trusted.variant_pcr_policy]
+                    .into_iter()
+                    .flat_map(|block| &block.pcr_specs256)
+                    .filter(|pcr| pcr.pcr_index == 0)
+                    .any(|pcr| {
+                        hex::decode(pcr.comparison.trim_start_matches("0x"))
+                            .ok()
+                            .and_then(|rule| decode256(&rule).ok())
+                            .is_some_and(|v| matches!(v, PcrComparison256::Static(_)))
+                    });
+                if !pinned || matches!(trusted.pcr_bank_selection, PcrBankSelection::Sha384) {
+                    return Err(
+                        "GCP plain SEV requires a static SHA-256 PCR0 from the trusted base image"
+                            .into(),
+                    );
+                }
+                if !trusted.workload_pcr_policy.pcr_specs256.iter().any(|p| {
+                    p.pcr_index == 23
+                        && hex::decode(p.comparison.trim_start_matches("0x"))
+                            .ok()
+                            .and_then(|b| decode256(&b).ok())
+                            .is_some_and(|r| match r {
+                                PcrComparison256::Static(value) => value != [0; 32],
+                                PcrComparison256::ExtendFromZero(_) => true,
+                                _ => false,
+                            })
+                }) {
+                    return Err(
+                        "GCP plain SEV requires a nonzero static or extend-from-zero workload SHA-256 PCR23 rule".into(),
+                    );
+                }
+            }
             SessionPlatformTrust::AzureTdx { .. } | SessionPlatformTrust::AzureSnp { .. } => {}
             SessionPlatformTrust::GcpTdx { .. } => {
                 if matches!(trusted.pcr_bank_selection, PcrBankSelection::Sha384) {
@@ -2995,7 +3162,47 @@ fn verify_attribute_policy(
         "caller-supplied attribute requirements contain duplicate keys",
     );
 
-    let verified_states = verified_tee_attribute_states(bundle);
+    use atakit_core::tee_attributes::{
+        attribute_key, attribute_string_value, workload_allows_platform_profile,
+        PLATFORM_PROFILES_ALLOWED,
+    };
+    let profile_key = attribute_key(PLATFORM_PROFILES_ALLOWED);
+    if let Some(published) = trusted
+        .effective_attributes
+        .iter()
+        .find(|a| a.key == profile_key)
+    {
+        let name = format!("{}-{}", bundle.platform.cloud, bundle.platform.tee);
+        record(
+            checks,
+            errors,
+            "base-image-platform-profile",
+            published.value == attribute_string_value(&name),
+            &format!("published platform profile does not match authenticated {name}"),
+        );
+    }
+    let allowed = trusted
+        .attribute_requirements
+        .iter()
+        .find(|r| r.key == profile_key)
+        .map(|r| r.allowed_values.as_slice())
+        .unwrap_or_default();
+    let plain_sev = bundle.platform.cloud == "gcp" && bundle.platform.tee == "sev";
+    if plain_sev {
+        record(
+            checks,
+            errors,
+            "workload-platform-profile",
+            workload_allows_platform_profile(&bundle.platform.tee, "gcp-sev", allowed),
+            "the workload must allow the authenticated base image platform profile",
+        );
+    }
+    // Plain SEV supplies no CPU-report fields. No TDX or SNP attribute is fabricated.
+    let verified_states = if plain_sev {
+        Ok(None)
+    } else {
+        verified_tee_attribute_states(bundle).map(Some)
+    };
     record(
         checks,
         errors,
@@ -3003,7 +3210,7 @@ fn verify_attribute_policy(
         verified_states.is_ok(),
         &verified_states.as_ref().err().cloned().unwrap_or_default(),
     );
-    if let Ok(verified_states) = verified_states {
+    if let Ok(Some(verified_states)) = verified_states {
         let tee_platform = match bundle.platform.tee.as_str() {
             "tdx" => Some(atakit_core::tee_attributes::TeePlatform::IntelTdx),
             "sev-snp" => Some(atakit_core::tee_attributes::TeePlatform::AmdSevSnp),
@@ -3592,7 +3799,11 @@ mod tests {
     fn aws_rotation_fixture() -> SessionEvidenceBundle {
         let response: serde_json::Value =
             serde_json::from_str(include_str!("../testdata/aws-rotation/evidence.json")).unwrap();
-        serde_json::from_value(response["evidence_bundle"].clone()).unwrap()
+        // Exercise the archived signed TPM and Nitro documents inside the current envelope.
+        let mut bundle = response["evidence_bundle"].clone();
+        bundle["format"] = 3.into();
+        bundle["gpu_attestation"] = serde_json::Value::Null;
+        serde_json::from_value(bundle).unwrap()
     }
 
     fn aws_rotation_checks(bundle: &SessionEvidenceBundle) -> Vec<SessionVerificationCheck> {
@@ -3722,6 +3933,293 @@ mod tests {
                     .any(|c| c.name == "aws-nitrotpm-binding" && !c.valid),
                 "{checks:?}"
             );
+        }
+    }
+
+    #[test]
+    fn gcp_rotation_checks_the_retained_quote_under_the_shared_ak() {
+        let quote = crate::tests::fake_tpm_quote(&[0x11; 32], &[(0, [0x22; 32])]);
+        let (ak_public, signature, chain, roots) =
+            crate::tests::fake_gcp_ak_chain_and_signature(&quote);
+        let ak_evidence = AkEvidence {
+            kind: "gcp_cert_chain".into(),
+            ak_public: URL_SAFE_NO_PAD.encode(ak_public),
+            collateral: URL_SAFE_NO_PAD.encode(encode_bytes_array(
+                &chain.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            )),
+        };
+        let gcp_ak_roots = CertificateTrust {
+            certificates: roots,
+            hashes: vec![],
+        };
+        for (tee, platform) in [
+            (
+                "sev",
+                SessionPlatformTrust::GcpSev {
+                    gcp_ak_roots: gcp_ak_roots.clone(),
+                    expected_instance: None,
+                    tls_ak_leaf_sha256: None,
+                },
+            ),
+            (
+                "tdx",
+                SessionPlatformTrust::GcpTdx {
+                    gcp_ak_roots: gcp_ak_roots.clone(),
+                    dcap_collateral: intel_tdx_test_collateral(),
+                },
+            ),
+            (
+                "sev-snp",
+                SessionPlatformTrust::GcpSnp {
+                    gcp_ak_roots,
+                    amd_ark_roots: Default::default(),
+                    amd_snp_collateral: AmdSnpVerificationCollateral::from_vcek_chain(
+                        vec![],
+                        vec![],
+                        vec![],
+                        vec![],
+                    ),
+                },
+            ),
+        ] {
+            let mut bundle = retained_quote_bundle(&quote, &signature);
+            bundle.platform.cloud = "gcp".into();
+            bundle.platform.cloud_provenance =
+                test_session_cloud_provenance(SessionCloudProvider::Gcp);
+            bundle.platform.tee = tee.into();
+            bundle.ak_evidence = ak_evidence.clone();
+            let trust = rotation_test_trust(platform);
+            assert_retained_quote_signature(&bundle, &trust, true);
+
+            let mut tampered = signature.clone();
+            *tampered.last_mut().unwrap() ^= 1;
+            bundle
+                .provider_binding
+                .as_mut()
+                .unwrap()
+                .tpm_quote
+                .tpm_signature = URL_SAFE_NO_PAD.encode(tampered);
+            assert_retained_quote_signature(&bundle, &trust, false);
+        }
+    }
+
+    fn intel_tdx_test_collateral() -> IntelTdxDcapCollateral {
+        use rcgen::{
+            date_time_ymd, BasicConstraints, CertificateParams, CertificateRevocationListParams,
+            DistinguishedName, DnType, IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose, SerialNumber,
+        };
+        // TDX trust requires Intel collateral. The retained TPM signature check
+        // does not consume the TDX report or its collateral on either cloud.
+        let mut quote = hex::decode(
+            include_str!("../../atakit-attestation-client/testdata/automata-dcap/quotev4.hex")
+                .trim(),
+        )
+        .unwrap();
+        let mut unread = quote.as_slice();
+        dcap_rs::types::quote::Quote::read(&mut unread).unwrap();
+        let exact_length = quote.len() - unread.len();
+        quote.truncate(exact_length);
+        let identity = crate::intel_tdx_quote_collateral_identity(&quote).unwrap();
+        let pck_ca_common_name = match identity.pck_ca {
+            crate::IntelTdxPckCa::Processor => "Intel SGX PCK Processor CA",
+            crate::IntelTdxPckCa::Platform => "Intel SGX PCK Platform CA",
+        };
+        let mut distinguished_name = DistinguishedName::new();
+        distinguished_name.push(DnType::CommonName, pck_ca_common_name);
+        let mut certificate_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        certificate_params.distinguished_name = distinguished_name;
+        certificate_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        certificate_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::CrlSign,
+        ];
+        let key_pair = KeyPair::generate().unwrap();
+        let certificate = certificate_params.self_signed(&key_pair).unwrap();
+        let crl = CertificateRevocationListParams {
+            this_update: date_time_ymd(2026, 1, 1),
+            next_update: date_time_ymd(2027, 1, 1),
+            crl_number: SerialNumber::from(1),
+            issuing_distribution_point: None,
+            revoked_certs: Vec::new(),
+            key_identifier_method: KeyIdMethod::Sha256,
+        }
+        .signed_by(&certificate, &key_pair)
+        .unwrap();
+        let tcb_info = serde_json::json!({
+            "tcbInfo": {
+                "id": "TDX",
+                "version": 3,
+                "issueDate": "2026-01-01T00:00:00Z",
+                "nextUpdate": "2027-01-01T00:00:00Z",
+                "fmspc": hex::encode_upper(identity.fmspc),
+                "pceId": hex::encode_upper(identity.pce_id),
+                "tcbType": 0,
+                "tcbEvaluationDataNumber": 7,
+                "tcbLevels": []
+            },
+            "signature": ""
+        })
+        .to_string();
+        let qe_identity = serde_json::json!({
+            "enclaveIdentity": {
+                "id": "TD_QE",
+                "version": 2,
+                "issueDate": "2026-01-01T00:00:00Z",
+                "nextUpdate": "2027-01-01T00:00:00Z",
+                "tcbEvaluationDataNumber": 7,
+                "miscselect": "00000000",
+                "miscselectMask": "FFFFFFFF",
+                "attributes": "00000000000000000000000000000000",
+                "attributesMask": "00000000000000000000000000000000",
+                "mrsigner": "0000000000000000000000000000000000000000000000000000000000000000",
+                "isvprodid": 0,
+                "tcbLevels": []
+            },
+            "signature": ""
+        })
+        .to_string();
+        IntelTdxDcapCollateral::from_source_material(
+            &quote,
+            crate::IntelTdxCollateralSelection::Standard,
+            crl.der().to_vec(),
+            crl.der().to_vec(),
+            certificate.pem(),
+            tcb_info,
+            qe_identity,
+        )
+        .unwrap()
+    }
+
+    fn rotation_test_trust(platform: SessionPlatformTrust) -> SessionTrust {
+        SessionTrust {
+            platform,
+            binding: None,
+            policy: TrustedSessionPolicy {
+                workload_id: [0; 32],
+                base_image_id: [0; 32],
+                platform_profile_id: [0; 32],
+                measurement_variant_id: [0; 32],
+                pcr_bank_selection: PcrBankSelection::Sha256,
+                invariant_pcr_policy: Default::default(),
+                variant_pcr_policy: Default::default(),
+                workload_pcr_policy: Default::default(),
+                provider_pcr_policy: Default::default(),
+                effective_attributes: vec![],
+                attribute_requirements: vec![],
+                amd_snp_security_policies: vec![],
+            },
+        }
+    }
+
+    // Only the retained TPM signature is under test. Leave the current quote empty
+    // so that verifying it in place of the retained quote fails the positive case.
+    fn retained_quote_bundle(quote: &[u8], signature: &[u8]) -> SessionEvidenceBundle {
+        let mut bundle = bundle_for_policy(SessionPolicy {
+            workload_id: format!("0x{}", "00".repeat(32)),
+            base_image_id: format!("0x{}", "00".repeat(32)),
+            platform_profile_id: format!("0x{}", "00".repeat(32)),
+            measurement_variant_id: format!("0x{}", "00".repeat(32)),
+            pcr_bank_selection: PcrBankSelection::Sha256,
+            invariant_pcr_policy: Default::default(),
+            variant_pcr_policy: Default::default(),
+            workload_pcr_policy: Default::default(),
+            provider_pcr_policy: Default::default(),
+        });
+        bundle.platform.attestation_mode = SessionAttestationMode::Hardware;
+        bundle.binding.mode = BindingMode::Chain;
+        bundle.provider_binding = Some(SessionProviderBindingEvidence {
+            binding: bundle.binding.clone(),
+            tpm_quote: TpmQuoteEvidence {
+                tpms_attest: URL_SAFE_NO_PAD.encode(quote),
+                tpm_signature: URL_SAFE_NO_PAD.encode(signature),
+                signature_hash: format!("0x{}", hex::encode(keccak(signature))),
+                pcr0_startup_locality: 0,
+            },
+            tpm_certify: bundle.tpm_certify.clone(),
+            pcr_values: vec![],
+            event_log_hashes: vec![],
+            tpm_signing_key: bundle.session_key_delegation.tpm_signing_key.clone(),
+            session_id: bundle.session_id.clone(),
+            policy: bundle.policy.clone(),
+        });
+        bundle
+    }
+
+    fn assert_retained_quote_signature(
+        bundle: &SessionEvidenceBundle,
+        trust: &SessionTrust,
+        valid: bool,
+    ) {
+        let mut checks = Vec::new();
+        verify_provider_binding_evidence(bundle, trust, None, None, &mut checks, &mut Vec::new());
+        let signatures: Vec<_> = checks
+            .iter()
+            .filter(|c| c.name == "provider-binding-tpm-quote-signature")
+            .map(|c| c.valid)
+            .collect();
+        assert_eq!(signatures, [valid], "{checks:?}");
+    }
+
+    #[test]
+    fn azure_rotation_requires_the_retained_quote_to_be_signed_by_hclakpub() {
+        for (tee, platform) in [
+            (
+                "tdx",
+                SessionPlatformTrust::AzureTdx {
+                    maa_signing_keys: vec![],
+                    dcap_collateral: intel_tdx_test_collateral(),
+                },
+            ),
+            (
+                "sev-snp",
+                SessionPlatformTrust::AzureSnp {
+                    maa_signing_keys: vec![],
+                    amd_ark_roots: Default::default(),
+                    amd_snp_collateral: AmdSnpVerificationCollateral::from_vcek_chain(
+                        vec![],
+                        vec![],
+                        vec![],
+                        vec![],
+                    ),
+                },
+            ),
+        ] {
+            let quote = crate::tests::fake_tpm_quote(&[0x33; 32], &[(0, [0x44; 32])]);
+            let (binding, signature, _) =
+                crate::tests::fake_azure_ak_binding_and_signature_for_tee(&quote, tee);
+            let (ecc_key, ecc_signature) = crate::tests::fake_ak_and_signature(&quote);
+            let claims: serde_json::Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(binding.data).unwrap()).unwrap();
+            let hcl = claims["hclVarData"].as_str().unwrap();
+            let jwt = claims["jwt"].as_str().unwrap().as_bytes();
+            let mut bundle = retained_quote_bundle(&quote, &signature);
+            bundle.platform.cloud = "azure".into();
+            bundle.platform.cloud_provenance =
+                test_session_cloud_provenance(SessionCloudProvider::Azure);
+            bundle.platform.tee = tee.into();
+            bundle.ak_evidence = AkEvidence {
+                kind: "azure_maa_jwt".into(),
+                ak_public: URL_SAFE_NO_PAD.encode(&ecc_key),
+                collateral: URL_SAFE_NO_PAD.encode(encode_bytes_pair(
+                    jwt,
+                    &URL_SAFE_NO_PAD.decode(hcl).unwrap(),
+                )),
+            };
+            bundle.tee_evidence.auxiliary = Some(hcl.to_owned());
+            let trust = rotation_test_trust(platform);
+            assert_retained_quote_signature(&bundle, &trust, true);
+            let mut tampered = signature;
+            *tampered.last_mut().unwrap() ^= 1;
+            for invalid in [&tampered, &ecc_signature] {
+                bundle
+                    .provider_binding
+                    .as_mut()
+                    .unwrap()
+                    .tpm_quote
+                    .tpm_signature = URL_SAFE_NO_PAD.encode(invalid);
+                assert_retained_quote_signature(&bundle, &trust, false);
+            }
         }
     }
 
@@ -4056,7 +4554,7 @@ mod tests {
 
     fn bundle_for_policy(policy: SessionPolicy) -> SessionEvidenceBundle {
         SessionEvidenceBundle {
-            format: 2,
+            format: 3,
             binding: SessionBinding {
                 mode: BindingMode::Local,
                 chain_id: 0,
@@ -4119,8 +4617,81 @@ mod tests {
                 fingerprint: format!("0x{}", "00".repeat(32)),
                 contract_authorization: None,
             },
+            gpu_attestation: None,
             provider_binding: None,
         }
+    }
+
+    fn plain_sev_policy_fixture() -> (SessionEvidenceBundle, SessionTrust) {
+        let trust = rotation_test_trust(SessionPlatformTrust::GcpSev {
+            gcp_ak_roots: Default::default(),
+            expected_instance: None,
+            tls_ak_leaf_sha256: None,
+        });
+        let mut bundle = retained_quote_bundle(&[], &[]);
+        bundle.platform.cloud = "gcp".into();
+        bundle.platform.cloud_provenance = test_session_cloud_provenance(SessionCloudProvider::Gcp);
+        bundle.platform.tee = "sev".into();
+        bundle.tee_evidence.kind = "gcp_sev".into();
+        (bundle, trust)
+    }
+
+    #[test]
+    fn plain_sev_rejects_static_zero_workload_pcr23() {
+        let (bundle, mut trust) = plain_sev_policy_fixture();
+        trust
+            .policy
+            .invariant_pcr_policy
+            .pcr_specs256
+            .push(SessionPcrPolicy {
+                pcr_index: 0,
+                comparison: hex::encode(encode_static256([1; 32])),
+            });
+        for (comparison, valid) in [
+            (encode_static256([0; 32]), false),
+            (encode_static256([1; 32]), true),
+            (encode_extend_from_zero256([0; 32]), true),
+        ] {
+            trust.policy.workload_pcr_policy.pcr_specs256 = vec![SessionPcrPolicy {
+                pcr_index: 23,
+                comparison: hex::encode(comparison),
+            }];
+            let mut errors = Vec::new();
+            resolve_provider_pcr_rules(
+                &bundle,
+                &trust.platform,
+                &trust.policy,
+                &mut vec![],
+                &mut errors,
+            );
+            if valid {
+                assert!(errors.is_empty(), "{errors:?}");
+            } else {
+                assert_eq!(errors.len(), 1);
+                assert!(errors[0].contains("workload SHA-256 PCR23"));
+            }
+        }
+    }
+
+    #[test]
+    fn session_plain_sev_rejects_published_tdx_attribute_with_mixed_allowlist() {
+        use atakit_core::tee_attributes::{
+            attribute_key, attribute_string_value, PLATFORM_PROFILES_ALLOWED,
+        };
+        let (bundle, mut trust) = plain_sev_policy_fixture();
+        let key = attribute_key(PLATFORM_PROFILES_ALLOWED);
+        trust.policy.effective_attributes = vec![SessionAttribute {
+            key,
+            value: attribute_string_value("gcp-tdx"),
+        }];
+        trust.policy.attribute_requirements = vec![SessionAttributeRequirement {
+            key,
+            allowed_values: ["gcp-sev", "gcp-tdx"].map(attribute_string_value).to_vec(),
+        }];
+        let mut errors = Vec::new();
+        verify_attribute_policy(&bundle, &trust.policy, None, &mut vec![], &mut errors);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("base-image-platform-profile:"));
     }
 
     #[test]
@@ -4138,6 +4709,27 @@ mod tests {
         };
         let value = serde_json::to_value(bundle_for_policy(policy)).expect("serialize bundle");
 
+        let mut missing_gpu = value.clone();
+        missing_gpu
+            .as_object_mut()
+            .unwrap()
+            .remove("gpu_attestation");
+        assert!(serde_json::from_value::<SessionEvidenceBundle>(missing_gpu).is_err());
+        assert!(
+            serde_json::from_value::<SessionEvidenceBundle>(value.clone())
+                .unwrap()
+                .gpu_attestation
+                .is_none()
+        );
+        for evidence in [
+            serde_json::json!({}),
+            serde_json::json!({"kind":"nvidia-spdm-1.1","report":"!","certificate_chain":"AA","auxiliary":null}),
+            serde_json::json!({"kind":"nvidia-spdm-1.1","report":"AA","certificate_chain":"AA"}),
+        ] {
+            let mut malformed = value.clone();
+            malformed["gpu_attestation"] = evidence;
+            assert!(serde_json::from_value::<SessionEvidenceBundle>(malformed).is_err());
+        }
         let mut without_cloud_provenance = value.clone();
         without_cloud_provenance["platform"]
             .as_object_mut()
@@ -5535,10 +6127,10 @@ mod tests {
         attest.extend_from_slice(&expected_name);
         attest.extend_from_slice(&0u16.to_be_bytes());
 
-        assert_eq!(parse_certified_name(&attest).unwrap(), expected_name);
+        assert_eq!(parse_certified_name(&attest, None).unwrap(), expected_name);
         let last = attest.len() - 3;
         attest[last] ^= 1;
-        assert_ne!(parse_certified_name(&attest).unwrap(), expected_name);
+        assert_ne!(parse_certified_name(&attest, None).unwrap(), expected_name);
     }
 
     #[test]
@@ -5546,7 +6138,7 @@ mod tests {
         let mut attest = Vec::new();
         attest.extend_from_slice(&0xff54_4347u32.to_be_bytes());
         attest.extend_from_slice(&0x8018u16.to_be_bytes());
-        assert!(parse_certified_name(&attest).is_err());
+        assert!(parse_certified_name(&attest, None).is_err());
     }
 
     #[test]

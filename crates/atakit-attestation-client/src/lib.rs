@@ -19,6 +19,7 @@
 pub mod chain;
 pub mod collateral;
 pub mod error;
+pub mod gpu;
 mod http;
 pub mod pack;
 pub mod portal;
@@ -66,7 +67,8 @@ pub use portal::tls::{
     bootstrap_portal_tls, tls_manual_override_message, ChainBaseImage, PortalTlsVerificationMode,
 };
 pub use session_bundle::{
-    prepare_supplied_session_bundle, verify_supplied_session_bundle, ChallengeBoundSessionEvidence,
+    prepare_gcp_sev_session_bundle, prepare_supplied_session_bundle,
+    verify_supplied_session_bundle, ChallengeBoundSessionEvidence,
     PreparedSuppliedSessionBundleVerification, SuppliedSessionBundleVerificationRequest,
     VerifiedSuppliedSessionBundle,
 };

@@ -14,7 +14,6 @@ use atakit_cloud::init::{self, InitChainConfig, VerifiedPortalTls};
 use atakit_cloud::state::{DeployState, DeployStatus};
 use atakit_core::Env;
 use atakit_cvm_encoding::pcr_comparison::{encode_static256, encode_static384};
-use atakit_workload::{inspect_workload, InspectOptions};
 
 use super::{
     init_chain_from_config, portal_endpoints, registration_is_off,
@@ -35,6 +34,38 @@ pub(crate) async fn connect_attestation_client(
     })
     .await
     .with_context(|| format!("connect attestation client for chain '{chain_name}'"))
+}
+
+pub(super) fn saved_gcp_sev_instance(
+    state: &DeployState,
+) -> Result<Option<atakit_attestation::GcpInstanceIdentity>> {
+    if state.platform != atakit_cloud::PlatformKind::Gcp
+        || !state.provisioning.steps.iter().any(|s| {
+            matches!(
+                s,
+                atakit_cloud::plan::DeployStep::CreateInstance {
+                    cc_type: atakit_cloud::config::CcType::Sev,
+                    ..
+                }
+            )
+        })
+    {
+        return Ok(None);
+    }
+    let gcp = state
+        .resources
+        .gcp
+        .as_ref()
+        .context("missing saved Google project and zone")?;
+    Ok(Some(atakit_attestation::GcpInstanceIdentity {
+        project: gcp.project.clone(),
+        zone: gcp.zone.clone(),
+        instance_id: state
+            .cloud_instance_id
+            .as_deref()
+            .context("missing saved GCP instance ID")?
+            .parse()?,
+    }))
 }
 
 pub(crate) struct VerifiedPortalAccess {
@@ -89,16 +120,6 @@ pub(crate) async fn resolve_verified_portal_access(
     resolve_portal_access(instance, target_filter, verification, env, config, false).await
 }
 
-pub(crate) async fn resolve_disk_unlock_access(
-    instance: &str,
-    target_filter: Option<&str>,
-    verification: &SessionVerificationArgs,
-    env: &Env,
-    config: &Config,
-) -> Result<VerifiedPortalAccess> {
-    resolve_portal_access(instance, target_filter, verification, env, config, true).await
-}
-
 fn permits_portal_access(status: &DeployStatus, allow_pending: bool) -> bool {
     matches!(status, DeployStatus::Deployed { .. })
         || (allow_pending && matches!(status, DeployStatus::Deploying { .. }))
@@ -134,7 +155,43 @@ pub(super) async fn current_portal_endpoints(
     Ok((host, state.portal_ports.status, state.portal_ports.init))
 }
 
-async fn resolve_portal_access(
+pub(super) struct PortalTarget {
+    pub target_name: String,
+    pub instance_name: String,
+    pub state: DeployState,
+    pub host: String,
+    pub status_port: u16,
+    chain_name: Option<String>,
+    init_chain: InitChainConfig,
+    registration: Option<String>,
+}
+
+impl PortalTarget {
+    pub(super) async fn verify_tls(
+        &self,
+        verification: &SessionVerificationArgs,
+        env: &Env,
+        manifest: Option<&atakit_workload::InspectResult>,
+    ) -> Result<VerifiedPortalTls> {
+        verify_portal_tls_with_report(
+            &self.host,
+            self.status_port,
+            verification,
+            env,
+            &self.init_chain,
+            Some(&init::cloud_tls_attestation_report_path(
+                &env.data_dir,
+                &self.target_name,
+                &self.instance_name,
+            )),
+            saved_gcp_sev_instance(&self.state)?,
+            manifest.map(|m| m.manifest.config.attributes.clone()),
+        )
+        .await
+    }
+}
+
+pub(super) async fn resolve_portal_access(
     instance: &str,
     target_filter: Option<&str>,
     verification: &SessionVerificationArgs,
@@ -142,6 +199,36 @@ async fn resolve_portal_access(
     config: &Config,
     allow_pending: bool,
 ) -> Result<VerifiedPortalAccess> {
+    let target = resolve_portal_target(
+        instance,
+        target_filter,
+        verification,
+        env,
+        config,
+        allow_pending,
+    )
+    .await?;
+    let verified_tls = target.verify_tls(verification, env, None).await?;
+    Ok(VerifiedPortalAccess {
+        target_name: target.target_name,
+        instance_name: target.instance_name,
+        state: target.state,
+        host: target.host,
+        status_port: target.status_port,
+        chain_name: target.chain_name,
+        registration: target.registration,
+        verified_tls,
+    })
+}
+
+pub(super) async fn resolve_portal_target(
+    instance: &str,
+    target_filter: Option<&str>,
+    verification: &SessionVerificationArgs,
+    env: &Env,
+    config: &Config,
+    allow_pending: bool,
+) -> Result<PortalTarget> {
     let (target_name, instance_name) = resolve_instance(&env.data_dir, instance, target_filter)?;
     let state = DeployState::load(&env.data_dir, &target_name, &instance_name)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -191,44 +278,16 @@ async fn resolve_portal_access(
         None => bail!("no chain config is available for verifier trust lookup"),
     };
 
-    let verified_tls = verify_disk_portal_tls(
-        &host,
-        status_port,
-        verification,
-        env,
-        &init_chain,
-        &init::cloud_tls_attestation_report_path(&env.data_dir, &target_name, &instance_name),
-    )
-    .await?;
-    Ok(VerifiedPortalAccess {
+    Ok(PortalTarget {
         target_name,
         instance_name,
         state,
         host,
         status_port,
         chain_name,
-        verified_tls,
+        init_chain,
         registration: target.registration.clone(),
     })
-}
-
-pub(crate) async fn verify_disk_portal_tls(
-    host: &str,
-    status_port: u16,
-    verification: &SessionVerificationArgs,
-    env: &Env,
-    init_chain: &InitChainConfig,
-    report: &Path,
-) -> Result<VerifiedPortalTls> {
-    verify_portal_tls_with_report(
-        host,
-        status_port,
-        verification,
-        env,
-        init_chain,
-        Some(report),
-    )
-    .await
 }
 
 pub(crate) async fn verify_portal_tls_with_report(
@@ -238,8 +297,10 @@ pub(crate) async fn verify_portal_tls_with_report(
     env: &Env,
     init_chain: &InitChainConfig,
     report: Option<&Path>,
+    gcp_sev: Option<atakit_attestation::GcpInstanceIdentity>,
+    attributes: Option<atakit_core::tee_attributes::AttributeRequirements>,
 ) -> Result<VerifiedPortalTls> {
-    if let Some(source) = super::trust_pack::load(
+    let tls_mode = if let Some(source) = super::trust_pack::load(
         verification,
         atakit_attestation_client::chain_coordinates_configured(
             &init_chain.rpc_url,
@@ -247,72 +308,74 @@ pub(crate) async fn verify_portal_tls_with_report(
         ),
     )? {
         let reported = init::read_untrusted_portal_base_image_id(host, status_port).await?;
-        let mode = super::trust_pack::tls_mode(
-            source,
-            verification.base_image.as_deref(),
-            Some(reported),
-        )?;
-        return init::bootstrap_portal_tls(host, status_port, &mode, None, None, report)
-            .await
-            .map_err(anyhow::Error::from);
-    }
-    let untrusted_portal_base_image_id = if verification.measurements.is_none() {
-        Some(
-            init::read_untrusted_portal_base_image_id(host, status_port)
-                .await
-                .map_err(|error| anyhow::anyhow!("{error}"))?,
-        )
+        super::trust_pack::tls_mode(source, verification.base_image.as_deref(), Some(reported))?
     } else {
-        None
-    };
-    let measurement_policy = resolve_explicit_tls_measurement_policy(
-        verification.measurements.as_deref(),
-        verification.base_image.as_deref(),
-        untrusted_portal_base_image_id,
-        &verification.measurement_publisher_key,
-        &env.data_dir,
-        init_chain,
-    )
-    .await?;
-    let tls_verification_trust =
-        init::load_tls_verification_trust(init::TlsVerificationTrustFiles {
-            gcp_ak_root_certs: &verification.gcp_ak_root_cert,
-            azure_maa_certs: &verification.azure_maa_cert,
-            aws_nitro_root_certs: &verification.aws_nitro_root_cert,
-            amd_ark_root_certs: &verification.amd_ark_root_cert,
-            amd_snp_crls: &verification.amd_snp_crl,
-            amd_snp_security_policy: verification.amd_snp_security_policy.as_deref(),
-            aws_document_maximum_age_seconds: verification.aws_document_maximum_age_seconds,
-            aws_document_allowed_future_clock_difference_seconds: verification
-                .aws_document_allowed_future_clock_difference_seconds,
-        })
+        let untrusted_portal_base_image_id = if verification.measurements.is_none() {
+            Some(
+                init::read_untrusted_portal_base_image_id(host, status_port)
+                    .await
+                    .map_err(|error| anyhow::anyhow!("{error}"))?,
+            )
+        } else {
+            None
+        };
+        let measurement_policy = resolve_explicit_tls_measurement_policy(
+            verification.measurements.as_deref(),
+            verification.base_image.as_deref(),
+            untrusted_portal_base_image_id,
+            &verification.measurement_publisher_key,
+            &env.data_dir,
+            init_chain,
+        )
+        .await?;
+        let tls_verification_trust =
+            init::load_tls_verification_trust(init::TlsVerificationTrustFiles {
+                gcp_ak_root_certs: &verification.gcp_ak_root_cert,
+                azure_maa_certs: &verification.azure_maa_cert,
+                aws_nitro_root_certs: &verification.aws_nitro_root_cert,
+                amd_ark_root_certs: &verification.amd_ark_root_cert,
+                amd_snp_crls: &verification.amd_snp_crl,
+                amd_snp_security_policy: verification.amd_snp_security_policy.as_deref(),
+                aws_document_maximum_age_seconds: verification.aws_document_maximum_age_seconds,
+                aws_document_allowed_future_clock_difference_seconds: verification
+                    .aws_document_allowed_future_clock_difference_seconds,
+            })
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let automata_read_strategy = init::tdx_dcap_automata_read_strategy(
+            &verification.tdx_dcap_automata_read_strategy,
+            verification.tdx_dcap_automata_multicall3_address.clone(),
+        )
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let automata_read_strategy = init::tdx_dcap_automata_read_strategy(
-        &verification.tdx_dcap_automata_read_strategy,
-        verification.tdx_dcap_automata_multicall3_address.clone(),
-    )
-    .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let tdx_dcap = init::tdx_dcap_collateral_config_with_read_strategy(
-        verification.tdx_dcap_collateral.clone(),
-        verification.tdx_dcap_pccs_url.clone(),
-        verification.tdx_dcap_automata_collateral_rpc_url.clone(),
-        verification.tdx_dcap_automata_pcs_dao.clone(),
-        automata_read_strategy,
-    )
-    .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let tdx_dcap = init::tdx_dcap_collateral_config_with_read_strategy(
+            verification.tdx_dcap_collateral.clone(),
+            verification.tdx_dcap_pccs_url.clone(),
+            verification.tdx_dcap_automata_collateral_rpc_url.clone(),
+            verification.tdx_dcap_automata_pcs_dao.clone(),
+            automata_read_strategy,
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
 
-    let tls_mode = init::portal_tls_mode_for_init_chain(
-        init_chain,
-        tls_verification_trust,
-        tdx_dcap,
-        measurement_policy,
-        untrusted_portal_base_image_id,
+        init::portal_tls_mode_for_init_chain(
+            init_chain,
+            tls_verification_trust,
+            tdx_dcap,
+            measurement_policy,
+            untrusted_portal_base_image_id,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+    };
+    let verified_tls = atakit_attestation_client::portal::tls::bootstrap_portal_tls_with_target(
+        host,
+        status_port,
+        &tls_mode,
+        attributes,
+        gcp_sev,
+        None,
+        report,
     )
     .await
-    .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let verified_tls = init::bootstrap_portal_tls(host, status_port, &tls_mode, None, None, report)
-        .await
-        .map_err(anyhow::Error::from)?;
+    .map_err(anyhow::Error::from)?;
 
     Ok(verified_tls)
 }
@@ -540,8 +603,14 @@ async fn load_local_workload_policy(
     if state.archive_hash.is_empty() {
         bail!("saved deployment has no trusted workload archive hash");
     }
-    let actual_archive_hash = atakit_workload::hash::hash_file(archive_path)
-        .with_context(|| format!("hash trusted workload archive {}", archive_path.display()))?;
+    let (inspection, digest, _) = super::inspect_workload_archive_snapshot(archive_path)
+        .with_context(|| {
+            format!(
+                "verify and inspect trusted workload archive {}",
+                archive_path.display()
+            )
+        })?;
+    let actual_archive_hash = hex::encode(digest);
     if !atakit_workload::hex_equal(&state.archive_hash, &actual_archive_hash) {
         bail!(
             "trusted workload archive hash mismatch: saved {} actual {}",
@@ -549,22 +618,6 @@ async fn load_local_workload_policy(
             actual_archive_hash
         );
     }
-    let inspection = inspect_workload(&InspectOptions {
-        publisher: None,
-        archive: Some(archive_path.to_path_buf()),
-        workload_dir: None,
-        engine: None,
-        verbose: false,
-        measured_data_root: None,
-        unmeasured_data_root: None,
-    })
-    .await
-    .with_context(|| {
-        format!(
-            "inspect trusted workload archive {}",
-            archive_path.display()
-        )
-    })?;
     if inspection.manifest.meta.name != state.workload_name
         || inspection.manifest.meta.version != state.workload_version
     {

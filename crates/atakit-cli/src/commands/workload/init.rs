@@ -394,6 +394,7 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
         verified_tls.as_ref(),
         &init_config,
         &archive_path,
+        &archive_sha256,
         |_| {},
     )
     .await

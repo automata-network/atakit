@@ -10,7 +10,7 @@ pub(super) fn verify_gcp_ak_cert_chain(
     trusted_roots: &[Vec<u8>],
     trusted_root_hashes: &[[u8; 32]],
     verification_time: SystemTime,
-) {
+) -> Option<Vec<u8>> {
     if binding.kind != "gcp-cert-chain" {
         fail(
             report,
@@ -21,15 +21,16 @@ pub(super) fn verify_gcp_ak_cert_chain(
                 binding.kind
             ),
         );
-        return;
+        return None;
     }
     let chain = match parse_gcp_cert_chain(binding) {
         Ok(chain) => chain,
         Err(detail) => {
             fail(report, errors, "gcp-ak-cert-chain", detail);
-            return;
+            return None;
         }
     };
+    let previous_errors = errors.len();
     verify_gcp_ak_cert_chain_der(
         report,
         errors,
@@ -39,6 +40,11 @@ pub(super) fn verify_gcp_ak_cert_chain(
         trusted_root_hashes,
         verification_time,
     );
+    if errors.len() == previous_errors {
+        chain.into_iter().next()
+    } else {
+        None
+    }
 }
 
 pub(super) fn verify_gcp_ak_cert_chain_der(
@@ -2824,7 +2830,7 @@ pub(super) fn verify_tpm_quote(
     Some(authenticated_pcrs)
 }
 
-pub(super) fn verify_tpm_quote_signature(
+pub(super) fn verify_tpm_ecc_p256_quote_signature(
     report: &mut VerificationReport,
     errors: &mut Vec<VerificationError>,
     ak_public: &[u8],

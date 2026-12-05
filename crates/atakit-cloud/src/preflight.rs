@@ -301,6 +301,13 @@ async fn gcp(
         "PASS: GCP authentication and machine type {} in project {project}, zone {}",
         t.vmtype, c.region
     )];
+    if t.spot {
+        // On-demand CPU quotas do not establish capacity for Spot instances.
+        checks.push(
+            "NOT CHECKED: Spot quota and capacity; Compute Engine checks these at creation".into(),
+        );
+        return Ok(checks);
+    }
     let metric = match t.vmtype.split('-').next().unwrap_or("") {
         "n1" | "e2" => Some("CPUS"),
         "n2" => Some("N2_CPUS"),

@@ -59,9 +59,9 @@ mod tests {
         assert!(dir.join(CONFIG_FILENAME).is_file());
 
         let content = std::fs::read_to_string(dir.join(CONFIG_FILENAME)).unwrap();
-        assert!(content.contains("format = 16"));
+        assert!(content.contains("format = 17"));
         let config = crate::config::WorkloadConfig::load_from_str(&content).unwrap();
-        assert_eq!(config.format, atakit_core::cpu::CPU_POLICY_FORMAT);
+        assert_eq!(config.format, atakit_core::workload_manifest::GPU_FORMAT);
         let manifest = crate::manifest::build_manifest(
             &config,
             &format!("0x{}", "11".repeat(32)),
@@ -74,7 +74,10 @@ mod tests {
             Default::default(),
         )
         .unwrap();
-        assert_eq!(manifest.meta.format, atakit_core::cpu::CPU_POLICY_FORMAT);
+        assert_eq!(
+            manifest.meta.format,
+            atakit_core::workload_manifest::GPU_FORMAT
+        );
         assert!(content.contains("[workload.attributes]"));
         assert!(content.contains("name = \"my-app\""));
         assert!(content.contains("version = \"v0.0.1\""));

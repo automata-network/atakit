@@ -28,6 +28,7 @@ pub(super) fn saved_deployment(state: &DeployState) -> Value {
         "image": state.image_ref,
         "disk_configuration": state.disk_configuration,
         "created_disks": state.created_disks,
+        "attached_disks": state.attached_disks,
         "cleanup": state.cleanup,
         "init_mode": mode,
         "status": status,

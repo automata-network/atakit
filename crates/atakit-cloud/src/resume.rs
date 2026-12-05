@@ -678,6 +678,26 @@ impl crate::CommandRunner for DeploymentRunner<'_> {
         }
         state.save(self.data_dir)
     }
+    async fn record_attached_disk(
+        &self,
+        disk: &crate::disk_inventory::AttachedDisk,
+    ) -> Result<(), CloudError> {
+        let mut state = DeployState::load(self.data_dir, self.target, self.instance)?;
+        if let Some(old) = state.attached_disks.get(&disk.device_name) {
+            if old.name != disk.name {
+                return Err(error("attached disk name changed during provisioning"));
+            }
+            if let (Some(old_id), Some(new_id)) = (&old.id, &disk.id) {
+                if old_id != new_id {
+                    return Err(error("attached disk identity changed during provisioning"));
+                }
+            }
+        }
+        state
+            .attached_disks
+            .insert(disk.device_name.clone(), disk.clone());
+        state.save(self.data_dir)
+    }
     async fn record_created_instance(
         &self,
         instance: &str,

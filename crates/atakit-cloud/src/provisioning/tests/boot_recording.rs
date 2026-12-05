@@ -138,6 +138,7 @@ fn setup(platform: PlatformKind) -> (tempfile::TempDir, Box<dyn CloudProvider>, 
             },
             ExistingResources::gcp_vm(),
             DeployStep::CreateInstance {
+                spot: false,
                 instance_name: "vm".into(),
                 machine_type: "n2d-standard-2".into(),
                 zone: "zone".into(),

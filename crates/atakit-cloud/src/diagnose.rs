@@ -54,6 +54,8 @@ impl CommandRunner for DiagnosticRunner {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct VmObservation {
+    /// Returned by Compute Engine when diagnosing a confidential VM.
+    pub gcp_confidential_instance_type: Option<String>,
     pub id: String,
     pub power_state: String,
     pub address: Option<String>,
@@ -228,7 +230,16 @@ fn parse_observation(platform: PlatformKind, value: &Value) -> Result<VmObservat
             ))
         }
     };
+    let gcp_confidential_instance_type = if platform == PlatformKind::Gcp {
+        value
+            .pointer("/confidentialInstanceConfig/confidentialInstanceType")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        None
+    };
     Ok(VmObservation {
+        gcp_confidential_instance_type,
         id,
         power_state,
         address,
@@ -248,6 +259,17 @@ pub fn expected_vm_id(state: &DeployState) -> Option<&str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reads_plain_sev_type_from_compute_engine() {
+        let vm = parse_observation(
+            PlatformKind::Gcp,
+            &json!({"id":"42","status":"RUNNING",
+          "confidentialInstanceConfig":{"confidentialInstanceType":"SEV"}}),
+        )
+        .unwrap();
+        assert_eq!(vm.gcp_confidential_instance_type.as_deref(), Some("SEV"));
+    }
 
     #[test]
     fn observes_all_three_providers_and_missing_addresses() {
@@ -274,6 +296,7 @@ mod tests {
             assert_eq!(
                 parse_observation(platform, &value).unwrap(),
                 VmObservation {
+                    gcp_confidential_instance_type: None,
                     id: id.into(),
                     power_state: power.into(),
                     address: Some("192.0.2.1".into())

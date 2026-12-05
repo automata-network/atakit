@@ -196,13 +196,24 @@ async fn resume_locked(target: &str, instance: &str, env: &Env, config: &Config)
     let init_port = state.portal_ports.init;
     eprintln!("Verify portal TLS for {target}/{instance}...");
     init::wait_for_portal(&host, status_port, init::PORTAL_READINESS_TIMEOUT_SECONDS).await?;
-    let verified = super::session_access::verify_disk_portal_tls(
+    let workload_attributes = resume_workload_attributes(
+        record.phase,
+        Path::new(&inputs.archive_path),
+        inputs.archive_sha256,
+    )?;
+    let verified = super::session_access::verify_portal_tls_with_report(
         &host,
         status_port,
         &verification,
         env,
         &inputs.config.chain,
-        &init::cloud_tls_attestation_report_path(&env.data_dir, target, instance),
+        Some(&init::cloud_tls_attestation_report_path(
+            &env.data_dir,
+            target,
+            instance,
+        )),
+        super::session_access::saved_gcp_sev_instance(&state)?,
+        workload_attributes,
     )
     .await?;
     let mut last_state = String::new();
@@ -262,6 +273,24 @@ async fn resume_locked(target: &str, instance: &str, env: &Env, config: &Config)
             }
         }
     }
+}
+
+/// Only Prepared can upload /init. Observation of a previously sent request
+/// can continue after the operator has removed the local archive.
+fn resume_workload_attributes(
+    phase: InitializationPhase,
+    archive: &Path,
+    expected: [u8; 32],
+) -> Result<Option<atakit_core::tee_attributes::AttributeRequirements>> {
+    if phase != InitializationPhase::Prepared {
+        return Ok(None);
+    }
+    let (inspected, digest, _) = super::inspect_workload_archive_snapshot(archive)?;
+    anyhow::ensure!(
+        digest == expected,
+        "workload archive differs from saved initialization"
+    );
+    Ok(Some(inspected.manifest.config.attributes))
 }
 
 async fn submit(

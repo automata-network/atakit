@@ -74,7 +74,7 @@ fn keys(value: &Value, expected: &[&str]) {
 
 #[test]
 fn complete_generated_schema_for_every_supported_format() {
-    for format in 11..=16 {
+    for format in 11..=17 {
         let mut source = SOURCE.replace("format = 16", &format!("format = {format}"));
         if format < 14 {
             source = source.replace("access = [\"read\"]", "read-only = true");
@@ -169,7 +169,7 @@ fn complete_generated_schema_for_every_supported_format() {
             "logging",
             "trust_policy",
         ];
-        if format == 16 {
+        if format >= 16 {
             config.extend([
                 "cpuset",
                 "cpuset-policy",
@@ -193,6 +193,18 @@ fn complete_generated_schema_for_every_supported_format() {
                 "/config/baby-container/slots/dev/cpuset",
             ] {
                 assert_eq!(v.pointer(path), Some(&Value::Null), "{path}");
+            }
+        }
+        if format == 17 {
+            for fields in [&mut config, &mut dependency, &mut slot] {
+                fields.push("gpu");
+            }
+            for path in [
+                "/config/gpu",
+                "/config/dependencies/logger/gpu",
+                "/config/baby-container/slots/dev/gpu",
+            ] {
+                assert_eq!(v.pointer(path), Some(&Value::Bool(false)));
             }
         }
         keys(&v["config"], &config);

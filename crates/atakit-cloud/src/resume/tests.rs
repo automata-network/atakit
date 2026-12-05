@@ -462,6 +462,7 @@ async fn gcp_creation_and_azure_attachment_failure_keep_the_vm_reference() {
                 "n2d-standard-2",
                 "image",
                 crate::CcType::SevSnp,
+                false,
                 &[],
                 &[],
                 None,

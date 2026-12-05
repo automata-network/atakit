@@ -21,6 +21,14 @@ pub struct CreatedDisk {
     pub observed: ObservedDisk,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachedDisk {
+    pub name: String,
+    pub device_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
 fn error(message: impl Into<String>) -> CloudError {
     CloudError::DiskError {
         message: message.into(),
@@ -228,7 +236,7 @@ pub async fn verify(
         ));
     }
     let mut observations = BTreeMap::new();
-    if state.created_disks.is_empty() {
+    if state.created_disks.is_empty() && state.attached_disks.is_empty() {
         return Ok(observations);
     }
     match state.platform {
@@ -332,6 +340,50 @@ pub async fn verify(
                     )));
                 }
                 validate(spec, &actual)?;
+                observations.insert(name.clone(), actual);
+            }
+            for (name, attached) in &state.attached_disks {
+                let matches: Vec<_> = attachments
+                    .iter()
+                    .filter(|v| v["deviceName"].as_str() == Some(name))
+                    .collect();
+                let expected_source = format!(
+                    "projects/{}/zones/{}/disks/{}",
+                    resources.project, resources.zone, attached.name
+                );
+                if matches.len() != 1
+                    || !matches[0]["source"].as_str().is_some_and(|s| {
+                        s == expected_source || s.ends_with(&format!("/{expected_source}"))
+                    })
+                {
+                    return Err(error(format!(
+                        "GCP attached disk {name:?} attachment changed"
+                    )));
+                }
+                let out = runner
+                    .run_capture(
+                        "gcloud",
+                        &[
+                            "compute",
+                            "disks",
+                            "describe",
+                            &attached.name,
+                            "--project",
+                            &resources.project,
+                            "--zone",
+                            &resources.zone,
+                            "--format=json",
+                        ],
+                    )
+                    .await?;
+                let actual = gcp_observation(&serde_json::from_str(&out.stdout)?)?;
+                if let Some(expected_id) = &attached.id {
+                    if actual.id != *expected_id {
+                        return Err(error(format!(
+                            "attached disk {name:?} was replaced; refusing initialization"
+                        )));
+                    }
+                }
                 observations.insert(name.clone(), actual);
             }
         }
@@ -544,6 +596,7 @@ pub fn validate_boot(state: &DeployState, actual: &ObservedDisk) -> Result<(), C
                 size_gb: actual.size_gb,
                 disk_type: p.disk_type.clone(),
                 performance: Some(p.clone()),
+                existing: false,
             },
             actual,
         )?;
@@ -1072,6 +1125,7 @@ mod tests {
                 throughput_mibps: Some(250),
                 ..Default::default()
             }),
+            existing: false,
         }
     }
     fn gcp_disk(id: &str) -> Value {

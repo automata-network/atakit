@@ -5,8 +5,8 @@
 # `atakit workload build` compiles it into a deterministic .atawl archive
 # containing manifest.json + images + measured-data.
 
-# Schema version. v0.3.6 Portal accepts only format 16.
-format = 16
+# Schema version. v0.4.0 Portal accepts only format 17.
+format = 17
 # Optional nofile = 262144 under [workload], a dependency, or a baby slot.
 # Omit it to use the base-image default (1048576 on v0.3.6).
 # Each value sets both soft and hard limits, within the base-image ceiling.

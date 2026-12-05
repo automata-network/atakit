@@ -245,6 +245,14 @@ async fn run_one_with_prompt(
             eprintln!("  {:<15}{}", "Disks:".dimmed(), g.disks.join(", "));
         }
     }
+    if !state.attached_disks.is_empty() {
+        let summary: Vec<String> = state
+            .attached_disks
+            .values()
+            .map(|d| format!("{}={} (preserved)", d.device_name, d.name))
+            .collect();
+        eprintln!("  {:<15}{}", "Attached:".dimmed(), summary.join(", "));
+    }
     if let Some(ref az) = state.resources.azure {
         eprintln!("  {:<15}{}", "Subscription:".dimmed(), az.subscription);
         eprintln!("  {:<15}{}", "Region:".dimmed(), az.region);
@@ -535,6 +543,7 @@ async fn run_one_with_prompt(
     // deletion. Do not keep an active deployment that blocks name reuse.
     let needs_tracking = state.cleanup.remaining.iter().any(|(resource, reason)| {
         !resource.starts_with("reserved IP ")
+            && !resource.starts_with("attached disk ")
             && !(resource.starts_with("resource group ")
                 && reason.starts_with("empty group retained"))
     });
@@ -710,6 +719,7 @@ mod tests {
                         size_gb: 8,
                         disk_type: "type".into(),
                         performance: None,
+                        existing: false,
                     },
                     observed: atakit_cloud::disk_inventory::ObservedDisk {
                         id: if platform == PlatformKind::Aws {

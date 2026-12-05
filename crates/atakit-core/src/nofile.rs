@@ -16,7 +16,7 @@ pub fn validate(value: u64) -> Result<(), String> {
 
 pub fn validate_requests(format: u32, values: impl Iterator<Item = u64>) -> Result<(), String> {
     for value in values {
-        if format != NOFILE_FORMAT {
+        if format < NOFILE_FORMAT {
             return Err("nofile requires manifest format 16".into());
         }
         validate(value)?;

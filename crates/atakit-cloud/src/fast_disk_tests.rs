@@ -140,6 +140,7 @@ fn azure_inventory_checks_exact_decimal_throughput() {
             throughput_mibps: Some(20),
             profile: None,
         }),
+        existing: false,
     };
     let mut value = json!({"sku":{"name":"UltraSSD_LRS"}, "properties":{
         "uniqueId":"disk-id", "diskSizeGB":32, "diskIOPSReadWrite":1000, "diskMBpsReadWrite":21, "provisioningState":"Succeeded"

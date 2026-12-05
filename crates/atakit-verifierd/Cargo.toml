@@ -13,6 +13,7 @@ async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
 hex.workspace = true
+http-body-util = "0.1"
 ipnet.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -23,6 +24,8 @@ tracing-subscriber.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+futures-util.workspace = true
 k256.workspace = true
 tempfile.workspace = true
 tower = "0.5"

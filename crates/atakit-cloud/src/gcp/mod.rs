@@ -89,31 +89,47 @@ impl CloudProvider for GcpProvider {
         });
 
         // Disks from the workload manifest.
-        // C4 cannot attach Persistent Disk volumes. Use Hyperdisk Balanced
-        // for its workload disks, as GCE already does for its boot disk.
-        let disk_type = if opts.target.vmtype.starts_with("c4-standard-") {
+        // G4 and C4 require Hyperdisk for workload disks.
+        let disk_type = if opts.target.vmtype.starts_with("c4-standard-")
+            || opts.target.vmtype == "g4-standard-48"
+        {
             "hyperdisk-balanced"
         } else {
             "pd-balanced"
         };
-        let mut disks = Vec::new();
+        let mut disks_to_create = Vec::new();
+        let mut instance_disks = Vec::new();
         for (disk_name, index, size_gb) in &opts.workload_disks {
-            disks.push(DiskSpec {
-                performance: None,
-                name: format!("{}-{disk_name}", names.instance),
-                device_name: disk_name.clone(),
-                index: *index,
-                size_gb: *size_gb,
-                disk_type: disk_type.to_string(),
-            });
+            if let Some(existing_name) = opts.attached_disks.get(disk_name) {
+                instance_disks.push(DiskSpec {
+                    performance: None,
+                    name: existing_name.clone(),
+                    device_name: disk_name.clone(),
+                    index: *index,
+                    size_gb: *size_gb,
+                    disk_type: disk_type.to_string(),
+                    existing: true,
+                });
+            } else {
+                let mut spec = DiskSpec {
+                    performance: None,
+                    name: format!("{}-{disk_name}", names.instance),
+                    device_name: disk_name.clone(),
+                    index: *index,
+                    size_gb: *size_gb,
+                    disk_type: disk_type.to_string(),
+                    existing: false,
+                };
+                opts.disk_configuration.apply(&mut spec);
+                if spec.disk_type != "local-ssd" {
+                    disks_to_create.push(spec.clone());
+                    instance_disks.push(spec);
+                }
+            }
         }
-        for disk in &mut disks {
-            opts.disk_configuration.apply(disk);
-        }
-        disks.retain(|disk| disk.disk_type != "local-ssd");
-        if !disks.is_empty() {
+        if !disks_to_create.is_empty() {
             steps.push(DeployStep::CreateDisks {
-                disks: disks.clone(),
+                disks: disks_to_create,
                 resource_group: None,
             });
         }
@@ -130,6 +146,7 @@ impl CloudProvider for GcpProvider {
             )
             .collect();
         steps.push(DeployStep::CreateInstance {
+            spot: opts.target.spot,
             boot_disk_performance: opts.disk_configuration.boot.clone(),
             instance_name: names.instance.clone(),
             machine_type: opts.target.vmtype.clone(),
@@ -137,7 +154,7 @@ impl CloudProvider for GcpProvider {
             image: names.image.clone(),
             cc_type: opts.target.resolved_cc_type(crate::PlatformKind::Gcp)?,
             metadata,
-            disks,
+            disks: instance_disks,
             boot_disk_size_gb: opts.boot_disk_size_gb,
             static_ip: opts.static_ip.clone(),
         });
@@ -235,6 +252,14 @@ impl CloudProvider for GcpProvider {
 
             DeployStep::CreateDisks { disks, .. } => {
                 for spec in disks {
+                    if spec.existing {
+                        return Err(CloudError::DiskError {
+                            message: format!(
+                                "existing attached disk '{}' must not be created",
+                                spec.name
+                            ),
+                        });
+                    }
                     if !runner
                         .creation_recorded(&format!("disk:{}", spec.device_name))
                         .await?
@@ -252,6 +277,7 @@ impl CloudProvider for GcpProvider {
             }
 
             DeployStep::CreateInstance {
+                spot,
                 boot_disk_performance,
                 instance_name,
                 machine_type,
@@ -263,8 +289,30 @@ impl CloudProvider for GcpProvider {
                 boot_disk_size_gb,
                 static_ip,
             } => {
+                let recovering_instance = runner
+                    .recorded_creation("instance")
+                    .await?
+                    .is_some_and(|c| c.result.is_some() || c.receipt.is_some());
                 for disk in disks {
-                    disk::create_disk(&self.project, zone, disk, runner).await?;
+                    if disk.existing {
+                        let observed = disk::validate_existing_disk(
+                            &self.project,
+                            zone,
+                            disk,
+                            recovering_instance.then_some(instance_name.as_str()),
+                            runner,
+                        )
+                        .await?;
+                        runner
+                            .record_attached_disk(&crate::disk_inventory::AttachedDisk {
+                                name: disk.name.clone(),
+                                device_name: disk.device_name.clone(),
+                                id: Some(observed.id),
+                            })
+                            .await?;
+                    } else {
+                        disk::create_disk(&self.project, zone, disk, runner).await?;
+                    }
                 }
                 let static_ip_address = if let Some(saved) =
                     runner.recorded_creation("instance").await?
@@ -292,6 +340,7 @@ impl CloudProvider for GcpProvider {
                     machine_type,
                     image,
                     *cc_type,
+                    *spot,
                     metadata,
                     disks,
                     *boot_disk_size_gb,
@@ -503,9 +552,10 @@ mod tests {
 
     #[tokio::test]
     async fn workload_disks_use_storage_supported_by_the_machine_type() {
-        let provider = GcpProvider::new("project".into(), "europe-west4-a".into());
+        let provider = GcpProvider::new("project".into(), "us-central1-a".into());
         for (machine, expected_type) in [
             ("c4-standard-8", "hyperdisk-balanced"),
+            ("g4-standard-48", "hyperdisk-balanced"),
             ("c3-standard-8", "pd-balanced"),
             ("n2d-standard-4", "pd-balanced"),
         ] {
@@ -534,6 +584,7 @@ mod tests {
                 workload_ports: vec![],
                 portal_ports: Default::default(),
                 workload_disks: vec![("data".into(), 10, 10)],
+                attached_disks: BTreeMap::new(),
                 boot_disk_size_gb: None,
                 static_ip: None,
                 static_ip_resource_group: None,
@@ -586,5 +637,248 @@ mod tests {
         let mut debug = BTreeMap::from([("serial-port-enable".into(), "true".into())]);
         apply_console_policy(&mut debug, "automata-linux:v0.3.5-debug");
         assert_eq!(debug.get("serial-port-enable").unwrap(), "true");
+    }
+
+    #[tokio::test]
+    async fn attached_disks_skip_creation_attach_to_vm_and_are_preserved_on_destroy() {
+        let provider = GcpProvider::new("project".into(), "us-central1-a".into());
+        let target = serde_json::from_value(serde_json::json!({
+            "provider": "gcp", "vmtype": "g4-standard-48"
+        }))
+        .unwrap();
+        let opts = DeployOptions {
+            disk_configuration: Default::default(),
+            init_auth: None,
+            instance_name: "example-vm".into(),
+            target_name: "g4-spot".into(),
+            target,
+            image_ref: "automata-linux:v0.4.0".into(),
+            source_image_path: None,
+            source_image_certs_dir: None,
+            archive_path: "test.atawl".into(),
+            archive_hash: String::new(),
+            workload_name: "example-app".into(),
+            workload_version: "v0.1.0".into(),
+            init_env: Default::default(),
+            metadata: BTreeMap::new(),
+            force_image: false,
+            skip_init: true,
+            cc_types: vec![],
+            workload_ports: vec![],
+            portal_ports: Default::default(),
+            workload_disks: vec![("models".into(), 1, 80), ("runtime".into(), 2, 32)],
+            attached_disks: BTreeMap::from([("models".into(), "shared-models".into())]),
+            boot_disk_size_gb: None,
+            static_ip: None,
+            static_ip_resource_group: None,
+        };
+
+        let plan = provider.plan_deploy(&opts).await.unwrap();
+        let created_disks = plan.steps.iter().find_map(|s| match s {
+            DeployStep::CreateDisks { disks, .. } => Some(disks),
+            _ => None,
+        });
+        let created = created_disks.expect("runtime disk should still be created");
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].device_name, "runtime");
+        assert_eq!(created[0].name, "example-vm-runtime");
+        assert!(!created[0].existing);
+
+        let attached = plan
+            .steps
+            .iter()
+            .find_map(|s| match s {
+                DeployStep::CreateInstance { disks, .. } => Some(disks),
+                _ => None,
+            })
+            .expect("instance step");
+        assert_eq!(attached.len(), 2);
+        assert_eq!(attached[0].device_name, "models");
+        assert_eq!(attached[0].name, "shared-models");
+        assert!(attached[0].existing);
+        assert_eq!(attached[1].device_name, "runtime");
+        assert!(!attached[1].existing);
+
+        // When all workload disks are attached, CreateDisks is omitted completely.
+        let mut all_attached = opts;
+        all_attached
+            .attached_disks
+            .insert("runtime".into(), "existing-runtime".into());
+        let plan_all = provider.plan_deploy(&all_attached).await.unwrap();
+        assert!(!plan_all
+            .steps
+            .iter()
+            .any(|s| matches!(s, DeployStep::CreateDisks { .. })));
+
+        // Destroy plan deletes only owned created disks, never attached_disks,
+        // and provisioning_cleanup skips attached disks from unrecorded retained_disks.
+        let mut state = DeployState::new(crate::state::NewDeployParams {
+            instance_name: "example-vm".into(),
+            workload_publisher: "0x01".into(),
+            workload_name: "example-app".into(),
+            workload_version: "v0.1.0".into(),
+            target_name: "g4-spot".into(),
+            provider_name: "gcp".into(),
+            platform: crate::PlatformKind::Gcp,
+            image_ref: "automata-linux:v0.4.0".into(),
+            base_image_ref: None,
+            archive_path: String::new(),
+            archive_hash: String::new(),
+            init_env: Default::default(),
+            portal_ports: Default::default(),
+            total_steps: 4,
+        });
+        state.cloud_instance_id = Some("999".into());
+        state.resources.gcp = Some(crate::state::GcpResources {
+            project: "project".into(),
+            zone: "us-central1-a".into(),
+            instance: Some("example-vm".into()),
+            disks: vec!["example-vm-runtime".into()],
+            ..Default::default()
+        });
+        state.attached_disks.insert(
+            "models".into(),
+            crate::disk_inventory::AttachedDisk {
+                name: "shared-models".into(),
+                device_name: "models".into(),
+                id: Some("4407688247581324541".into()),
+            },
+        );
+        state.created_disks.insert(
+            "runtime".into(),
+            crate::disk_inventory::CreatedDisk {
+                creation_verified: true,
+                specification: created[0].clone(),
+                observed: crate::disk_inventory::ObservedDisk {
+                    id: "123".into(),
+                    disk_type: "hyperdisk-balanced".into(),
+                    size_gb: 32,
+                    iops: None,
+                    throughput_mibps: None,
+                },
+            },
+        );
+
+        let destroy_plan = provider
+            .plan_destroy(&state, &DestroyOptions { preserve: vec![] })
+            .unwrap();
+        let deleted_disks: Vec<String> = destroy_plan
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                DestroyStep::DeleteDisks { names, .. } => Some(names.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(deleted_disks, vec!["example-vm-runtime".to_string()]);
+
+        struct MockCleanupRunner;
+        #[async_trait::async_trait]
+        impl CommandRunner for MockCleanupRunner {
+            async fn run_capture(
+                &self,
+                _program: &str,
+                args: &[&str],
+            ) -> Result<crate::exec::CommandOutput, CloudError> {
+                if args.starts_with(&["compute", "instances", "describe"]) {
+                    Ok(crate::exec::CommandOutput {
+                        status: 0,
+                        stdout: serde_json::json!({
+                            "id": "999",
+                            "disks": [
+                                {"boot": true, "source": "projects/project/zones/us-central1-a/disks/example-vm"},
+                                {"boot": false, "deviceName": "models", "source": "projects/project/zones/us-central1-a/disks/shared-models"},
+                                {"boot": false, "deviceName": "runtime", "source": "projects/project/zones/us-central1-a/disks/example-vm-runtime"}
+                            ]
+                        })
+                        .to_string(),
+                        stderr: String::new(),
+                    })
+                } else if args.starts_with(&["compute", "disks", "describe", "shared-models"]) {
+                    Ok(crate::exec::CommandOutput {
+                        status: 0,
+                        stdout: serde_json::json!({
+                            "id": "4407688247581324541",
+                            "name": "shared-models",
+                            "status": "READY",
+                            "sizeGb": "128",
+                            "type": "projects/project/zones/us-central1-a/diskTypes/hyperdisk-balanced"
+                        })
+                        .to_string(),
+                        stderr: String::new(),
+                    })
+                } else if args.starts_with(&["compute", "disks", "describe", "example-vm-runtime"])
+                {
+                    Ok(crate::exec::CommandOutput {
+                        status: 0,
+                        stdout: serde_json::json!({
+                            "id": "123",
+                            "name": "example-vm-runtime",
+                            "status": "READY",
+                            "sizeGb": "32",
+                            "type": "projects/project/zones/us-central1-a/diskTypes/hyperdisk-balanced"
+                        })
+                        .to_string(),
+                        stderr: String::new(),
+                    })
+                } else {
+                    unreachable!("unexpected gcloud call: {args:?}")
+                }
+            }
+            async fn run_stream(
+                &self,
+                _program: &str,
+                _args: &[&str],
+                _verbose: bool,
+            ) -> Result<crate::exec::CommandOutput, CloudError> {
+                unreachable!()
+            }
+        }
+
+        // disk_inventory::verify checks both created and attached disks.
+        let obs = crate::disk_inventory::verify(&state, &MockCleanupRunner)
+            .await
+            .unwrap();
+        assert_eq!(obs["models"].id, "4407688247581324541");
+        assert_eq!(obs["runtime"].id, "123");
+
+        // Identity replacement of an attached disk must fail verification.
+        let mut replaced_state = state.clone();
+        replaced_state.attached_disks.get_mut("models").unwrap().id = Some("wrong-id".into());
+        assert!(
+            crate::disk_inventory::verify(&replaced_state, &MockCleanupRunner)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("was replaced")
+        );
+
+        // Cleanup records boot disk only; attached disk is NOT flagged as an unrecorded retained disk.
+        state.created_boot_disk = Some(crate::disk_inventory::ObservedDisk {
+            id: "boot-1".into(),
+            disk_type: "hyperdisk-balanced".into(),
+            size_gb: 40,
+            iops: None,
+            throughput_mibps: None,
+        });
+        assert!(
+            crate::provisioning_cleanup::record_attachments(&mut state, &MockCleanupRunner)
+                .await
+                .unwrap()
+        );
+        assert!(state.cleanup.retained_disks.is_empty());
+
+        crate::provisioning_cleanup::report_remaining(&mut state, &[], &MockCleanupRunner)
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .cleanup
+                .remaining
+                .get("attached disk shared-models")
+                .map(String::as_str),
+            Some("preserved operator-supplied disk; storage charges may continue")
+        );
     }
 }

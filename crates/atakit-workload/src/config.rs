@@ -134,6 +134,23 @@ impl WorkloadConfig {
         }
     }
 
+    pub(crate) fn validate_gpu_format(&self) -> Result<(), WorkloadError> {
+        if self.format < atakit_core::workload_manifest::GPU_FORMAT
+            && (self.workload.gpu.is_some()
+                || self.dependencies.values().any(|d| d.gpu.is_some())
+                || self
+                    .baby_container
+                    .iter()
+                    .flat_map(|b| b.slots.values())
+                    .any(|s| s.gpu.is_some()))
+        {
+            return Err(WorkloadError::Validation(
+                "gpu requires manifest format 17".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Get package measured-data file paths (empty if no [package] section).
     pub fn measured_data_paths(&self) -> &[String] {
         self.package.as_ref().map_or(&[], |p| &p.measured_data)
@@ -187,6 +204,8 @@ pub struct WorkloadSection {
     pub cpuset_policy: Option<atakit_core::cpu_config::CpusetRules>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nofile: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<bool>,
     #[serde(default, rename = "cpu-idle", skip_serializing_if = "Option::is_none")]
     pub cpu_idle: Option<atakit_core::cpu_config::CpuIdleRules>,
     #[serde(
@@ -436,6 +455,8 @@ pub struct DependencySection {
     pub cpuset_policy: Option<atakit_core::cpu_config::CpusetRules>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nofile: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<bool>,
 
     #[serde(default)]
     pub readiness: Option<atakit_core::readiness::Readiness>,
@@ -625,6 +646,8 @@ pub struct BabyContainerSlotSection {
     pub cpuset_policy: Option<atakit_core::cpu_config::CpusetRules>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nofile: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<bool>,
 
     #[serde(default, rename = "allowed-capabilities")]
     pub allowed_capabilities: Vec<String>,

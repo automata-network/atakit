@@ -36,6 +36,9 @@ pub struct DeployOptions {
     pub portal_ports: PortalPorts,
     /// Disks from the workload manifest: (disk_name, index, size_gb).
     pub workload_disks: Vec<(String, u32, u64)>,
+    /// Existing operator-managed cloud disks to attach instead of creating:
+    /// logical manifest disk name -> cloud disk name.
+    pub attached_disks: BTreeMap<String, String>,
     /// Minimum boot/OS disk size in GB. Cloud default if None.
     pub boot_disk_size_gb: Option<u64>,
     /// Existing operator-managed static public IP resource to attach.

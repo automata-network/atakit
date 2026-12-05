@@ -223,6 +223,7 @@ pub fn validate_config_with_roots(
 ) -> Result<Vec<String>, WorkloadError> {
     let mut warnings = Vec::new();
     let w = &config.workload;
+    config.validate_gpu_format()?;
     atakit_core::nofile::validate_requests(
         config.format,
         w.nofile

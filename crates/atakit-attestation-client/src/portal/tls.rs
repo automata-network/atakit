@@ -63,6 +63,13 @@ struct PendingPortalTlsVerification {
 impl PreparedPortalTlsVerification {
     /// Complete synchronous portal TLS cryptographic verification.
     pub fn verify(self) -> Result<VerifiedPortalTls, PortalVerificationError> {
+        self.verify_target(None)
+    }
+
+    pub(crate) fn verify_target(
+        self,
+        expected: Option<&atakit_attestation::GcpInstanceIdentity>,
+    ) -> Result<VerifiedPortalTls, PortalVerificationError> {
         let pending = match self.state {
             PreparedPortalTlsVerificationState::Complete(verified) => return Ok(*verified),
             PreparedPortalTlsVerificationState::Pending(pending) => pending,
@@ -78,11 +85,18 @@ impl PreparedPortalTlsVerification {
             session_verification,
             trust_provenance,
         } = *pending;
-        let verification = match workload_attributes.as_ref() {
-            Some(attributes) => {
+        let verification = match (expected, workload_attributes.as_ref()) {
+            (Some(instance), attributes) => {
+                atakit_attestation::verify_gcp_sev_tls_attestation_with_attributes(
+                    verification_inputs,
+                    instance,
+                    attributes,
+                )
+            }
+            (None, Some(attributes)) => {
                 verify_tls_attestation_with_workload_attributes(verification_inputs, attributes)
             }
-            None => verify_tls_attestation(verification_inputs),
+            (None, None) => verify_tls_attestation(verification_inputs),
         };
         match verification {
             Ok(identity) => {
@@ -93,6 +107,7 @@ impl PreparedPortalTlsVerification {
                     resolved_address,
                 )?;
                 Ok(VerifiedPortalTls {
+                    expected_gcp_instance: expected.cloned(),
                     client,
                     identity,
                     manual_override: None,
@@ -307,11 +322,36 @@ pub(crate) fn session_authority(
 /// Fetch and verify the portal's TLS attestation, resolving every trust input
 /// from one selected authority, then return a client pinned to the attested
 /// self-signed certificate.
+/// Without workload attributes, all profiles allowed by the trusted base-image
+/// measurements are eligible. Supply workload attributes for workload-specific
+/// delivery, or complete session verification first.
 pub async fn bootstrap_portal_tls(
     host: &str,
     status_port: u16,
     mode: &PortalTlsVerificationMode,
     workload_attributes: Option<atakit_core::tee_attributes::AttributeRequirements>,
+    trust_tls_cert_sha256: Option<&str>,
+    report_path: Option<&Path>,
+) -> Result<VerifiedPortalTls, PortalVerificationError> {
+    bootstrap_portal_tls_with_target(
+        host,
+        status_port,
+        mode,
+        workload_attributes,
+        None,
+        trust_tls_cert_sha256,
+        report_path,
+    )
+    .await
+}
+
+/// Authenticate the workload delivery channel and, when supplied, the intended VM.
+pub async fn bootstrap_portal_tls_with_target(
+    host: &str,
+    status_port: u16,
+    mode: &PortalTlsVerificationMode,
+    workload_attributes: Option<atakit_core::tee_attributes::AttributeRequirements>,
+    expected: Option<atakit_attestation::GcpInstanceIdentity>,
     trust_tls_cert_sha256: Option<&str>,
     report_path: Option<&Path>,
 ) -> Result<VerifiedPortalTls, PortalVerificationError> {
@@ -321,15 +361,38 @@ pub async fn bootstrap_portal_tls(
         None,
         mode,
         workload_attributes,
-        trust_tls_cert_sha256,
+        if expected.is_some() {
+            None
+        } else {
+            trust_tls_cert_sha256
+        },
         report_path,
     )
     .await?;
-    tokio::task::spawn_blocking(move || prepared.verify())
+    tokio::task::spawn_blocking(move || prepared.verify_target(expected.as_ref()))
         .await
         .map_err(
             |error| PortalVerificationError::PortalTlsAttestationFailed {
                 message: format!("portal TLS verification worker failed: {error}"),
+            },
+        )?
+}
+
+/// Verify a read-only TLS connection to the plain-SEV instance selected by the caller.
+pub async fn bootstrap_gcp_sev_portal_tls(
+    host: &str,
+    port: u16,
+    mode: &PortalTlsVerificationMode,
+    expected: atakit_attestation::GcpInstanceIdentity,
+    report_path: Option<&Path>,
+) -> Result<VerifiedPortalTls, PortalVerificationError> {
+    let prepared =
+        prepare_portal_tls_at_address(host, port, None, mode, None, None, report_path).await?;
+    tokio::task::spawn_blocking(move || prepared.verify_target(Some(&expected)))
+        .await
+        .map_err(
+            |error| PortalVerificationError::PortalTlsAttestationFailed {
+                message: error.to_string(),
             },
         )?
 }
@@ -409,8 +472,10 @@ pub(crate) async fn prepare_portal_tls_at_address(
                 resolved_address,
             )?;
             return Ok(PreparedPortalTlsVerification::complete(VerifiedPortalTls {
+                expected_gcp_instance: None,
                 client,
                 identity: VerifiedTlsIdentity {
+                    gcp_instance: None,
                     cert_der: live_peer_cert_der,
                     cert_sha256: live_sha,
                     base_image_id: None,
@@ -659,8 +724,10 @@ fn handle_tls_attestation_failure(
             resolved_address,
         )?;
         return Ok(VerifiedPortalTls {
+            expected_gcp_instance: None,
             client,
             identity: VerifiedTlsIdentity {
+                gcp_instance: None,
                 cert_der: live_peer_cert_der,
                 cert_sha256: live_sha,
                 base_image_id: None,

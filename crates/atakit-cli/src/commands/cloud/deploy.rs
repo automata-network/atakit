@@ -56,6 +56,9 @@ pub async fn run(mut args: DeployArgs, env: &Env, config: &Config, verbose: bool
 					 are auto-generated per target in multi-target mode)"
                 );
             }
+            if !args.attach_disk.is_empty() {
+                bail!("--attach-disk cannot be combined with multiple --target");
+            }
             // Select operator input once, before checks and concurrent deploys.
             if !args.image_only {
                 let resolved = resolve_workload(
@@ -156,6 +159,13 @@ pub async fn run(mut args: DeployArgs, env: &Env, config: &Config, verbose: bool
                 };
                 upload_pairs
                     .entry((target.provider.clone(), resolved.display_name.clone()))
+                    .and_modify(|(_, _, _, registered_types)| {
+                        for cc in &cc_types {
+                            if !registered_types.contains(cc) {
+                                registered_types.push(*cc);
+                            }
+                        }
+                    })
                     .or_insert((
                         provider_config.clone(),
                         source_path,
@@ -270,6 +280,7 @@ async fn run_one(
     let archive_sha256: Option<[u8; 32]>;
     let archive_size_bytes: Option<u64>;
     let workload_manifest;
+    let attached_disks: BTreeMap<String, String>;
     let (
         archive_path,
         workload_publisher,
@@ -320,6 +331,7 @@ async fn run_one(
         init::disk_init_without_passphrases(&args.disk_passphrase)?;
         disk_setup =
             init::resolve_disk_setup(&args.disk_setup, &BTreeMap::new(), args.overwrite_all_disks)?;
+        attached_disks = init::parse_attach_disks(&args.attach_disk, &BTreeMap::new())?;
     } else {
         let resolved = resolve_workload(
             &args.source,
@@ -358,6 +370,10 @@ async fn run_one(
         init::disk_init_without_passphrases(&args.disk_passphrase)?;
         disk_setup =
             init::resolve_disk_setup(&args.disk_setup, &declared, args.overwrite_all_disks)?;
+        attached_disks = init::parse_attach_disks(&args.attach_disk, &declared)?;
+        if !attached_disks.is_empty() && args.overwrite_all_disks {
+            bail!("--attach-disk cannot be combined with --overwrite-all-disks");
+        }
         workload_boot_min = resolved.boot_disk_size.clone();
         base_image_mode = resolved.base_image_mode;
         base_image_list = resolved.base_image;
@@ -463,6 +479,21 @@ async fn run_one(
     let boot_disk_size_gb = Some(resolved_boot_disk_size_gb);
 
     // 4. Instance name.
+    if !attached_disks.is_empty() && provider_config.platform != PlatformKind::Gcp {
+        bail!("--attach-disk is currently supported only for GCP targets");
+    }
+    for (logical, cloud_disk) in &attached_disks {
+        if target
+            .disks
+            .get(logical)
+            .and_then(|disk| disk.profile.as_ref())
+            .is_some()
+        {
+            bail!(
+                "disk '{logical}' uses --attach-disk={logical}={cloud_disk} and cannot also set a creation-only disk profile on target '{target_name}'"
+            );
+        }
+    }
     let disk_configuration = atakit_cloud::disk_profiles::ResolvedDiskConfiguration::resolve(
         &config.cloud.disk_profiles,
         &target,
@@ -688,13 +719,17 @@ async fn run_one(
     // These providers return immutable identities for every newly created disk.
     // Permissions are planned now, but cannot be sent until those identities
     // and their attachments pass Submission::verify_disks.
+    // Explicitly attached existing disks never receive automatic creation
+    // permission; they are mounted as-is unless explicitly listed in --disk-setup.
     let automatic_disk_setup: std::collections::BTreeSet<String> = if matches!(
         provider_config.platform,
         PlatformKind::Aws | PlatformKind::Gcp | PlatformKind::Azure
     ) {
         workload_disks
             .iter()
-            .filter(|(name, _, _)| !disk_setup.contains_key(name))
+            .filter(|(name, _, _)| {
+                !disk_setup.contains_key(name) && !attached_disks.contains_key(name)
+            })
             .map(|(name, _, _)| name.clone())
             .collect()
     } else {
@@ -834,6 +869,7 @@ async fn run_one(
         workload_ports: workload_ports.clone(),
         portal_ports,
         workload_disks: workload_disks.clone(),
+        attached_disks: attached_disks.clone(),
         boot_disk_size_gb,
         static_ip: static_ip.static_ip.clone(),
         static_ip_resource_group: static_ip.static_ip_resource_group.clone(),
@@ -848,13 +884,46 @@ async fn run_one(
         atakit_cloud::disk_profiles::describe(disk_configuration.boot.as_ref())
     );
     for (name, _, size) in &workload_disks {
-        eprintln!(
-            "  Disk {name}: {size}GB; {}; encryption_workqueues={}",
-            atakit_cloud::disk_profiles::describe(disk_configuration.disks.get(name)),
-            serde_json::to_value(target.runtime_disks().mode(name))?
-                .as_str()
-                .unwrap_or("default")
-        );
+        if let Some(existing) = attached_disks.get(name) {
+            eprintln!(
+                "  Disk {name}: {size}GB minimum; attaching existing disk '{existing}' (not auto-formatted, preserved on destroy); encryption_workqueues={}",
+                serde_json::to_value(target.runtime_disks().mode(name))?
+                    .as_str()
+                    .unwrap_or("default")
+            );
+        } else {
+            eprintln!(
+                "  Disk {name}: {size}GB; {}; encryption_workqueues={}",
+                atakit_cloud::disk_profiles::describe(disk_configuration.disks.get(name)),
+                serde_json::to_value(target.runtime_disks().mode(name))?
+                    .as_str()
+                    .unwrap_or("default")
+            );
+        }
+    }
+    if provider_config.platform == PlatformKind::Gcp && !attached_disks.is_empty() {
+        let project = provider_config
+            .project
+            .as_deref()
+            .context("GCP project missing for --attach-disk preflight")?;
+        for step in &plan.steps {
+            if let DeployStep::CreateInstance { disks, .. } = step {
+                for spec in disks.iter().filter(|d| d.existing) {
+                    let observed = atakit_cloud::gcp::disk::validate_existing_disk(
+                        project,
+                        &provider_config.region,
+                        spec,
+                        None,
+                        &atakit_cloud::diagnose::DiagnosticRunner,
+                    )
+                    .await?;
+                    eprintln!(
+                        "  PASS: attached disk '{}' -> existing GCP disk '{}' ({}GB, {}, READY)",
+                        spec.device_name, spec.name, observed.size_gb, observed.disk_type
+                    );
+                }
+            }
+        }
     }
     for check in atakit_cloud::disk_profiles::check_capabilities(
         provider_config,
@@ -946,6 +1015,9 @@ async fn run_one(
             }
             eprintln!("  {:<15}{}", "Zone:".dimmed(), provider_config.region);
             eprintln!("  {:<15}{}", "Machine type:".dimmed(), target.vmtype);
+            if target.spot {
+                eprintln!("  {:<15}SPOT", "Provisioning:".dimmed());
+            }
             eprintln!("  {:<15}{}", "CC type:".dimmed(), resolved_cc);
             eprintln!("  {:<15}{}", "Image:".dimmed(), image_ref);
             if let Some(ref ip) = static_ip.static_ip {
@@ -1067,7 +1139,13 @@ async fn run_one(
             } else {
                 format!("{:<15}", "")
             };
-            eprintln!("  {label}- {name} ({gb}GB, {disk_type}, LUN {index})");
+            if let Some(existing) = attached_disks.get(name) {
+                eprintln!(
+                    "  {label}- {name} ({gb}GB min, existing disk '{existing}', LUN {index}, preserved on destroy)"
+                );
+            } else {
+                eprintln!("  {label}- {name} ({gb}GB, {disk_type}, LUN {index})");
+            }
         }
     }
     if let Some(ref src) = resolved_image.source_path {
@@ -1234,6 +1312,16 @@ async fn run_one(
         .cloned()
         .collect();
     state.automatic_disk_setup = automatic_disk_setup;
+    for (logical, cloud_disk) in &attached_disks {
+        state.attached_disks.insert(
+            logical.clone(),
+            atakit_cloud::disk_inventory::AttachedDisk {
+                name: cloud_disk.clone(),
+                device_name: logical.clone(),
+                id: None,
+            },
+        );
+    }
     state.init_auth_key_file = init_auth_key_file
         .as_ref()
         .map(|path| path.display().to_string());
@@ -1385,20 +1473,22 @@ async fn run_one(
                         .await
                         .map_err(|e| anyhow::anyhow!("{e}"))?
                     };
-                    let verified_tls = init::bootstrap_portal_tls(
-                        &ip,
-                        status_port,
-                        &tls_mode,
-                        Some(workload_attributes.clone()),
-                        args.trust_tls_cert_sha256.as_deref(),
-                        Some(&init::cloud_tls_attestation_report_path(
-                            &env.data_dir,
-                            target_name,
-                            &instance_name,
-                        )),
-                    )
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let verified_tls =
+                        atakit_attestation_client::portal::tls::bootstrap_portal_tls_with_target(
+                            &ip,
+                            status_port,
+                            &tls_mode,
+                            Some(workload_attributes.clone()),
+                            super::session_access::saved_gcp_sev_instance(&state)?,
+                            args.trust_tls_cert_sha256.as_deref(),
+                            Some(&init::cloud_tls_attestation_report_path(
+                                &env.data_dir,
+                                target_name,
+                                &instance_name,
+                            )),
+                        )
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
                     if let Some(message) = init::tls_manual_override_message(&verified_tls) {
                         eprintln!("{message}");
                     }
@@ -1488,6 +1578,7 @@ async fn run_one(
                             verified_tls.as_ref(),
                             &init_config,
                             std::path::Path::new(ap),
+                            expected_archive_sha256,
                             |s| eprintln!("      state: {s}"),
                         )
                         .await;
@@ -2016,6 +2107,7 @@ mod tests {
 
     fn test_target() -> atakit_cloud::CloudTarget {
         atakit_cloud::CloudTarget {
+            spot: false,
             availability_zone: None,
             boot_disk: Default::default(),
             disks: Default::default(),

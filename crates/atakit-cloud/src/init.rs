@@ -214,6 +214,61 @@ pub fn parse_disk_setup(
     Ok(result)
 }
 
+/// Parse repeatable `--attach-disk NAME=DISK` arguments against the workload's
+/// declared disks. Each declared disk and each cloud disk name may appear at
+/// most once, and the cloud disk name must be a simple resource name (no path
+/// separators or cross-project/zone references).
+pub fn parse_attach_disks(
+    raw: &[String],
+    declared: &BTreeMap<String, Vec<String>>,
+) -> Result<BTreeMap<String, String>, CloudError> {
+    let mut result = BTreeMap::new();
+    let mut seen_disks = std::collections::BTreeSet::new();
+    for entry in raw {
+        let Some((name, disk)) = entry.split_once('=') else {
+            return Err(CloudError::Config {
+                message: "--attach-disk expects NAME=DISK".into(),
+            });
+        };
+        if !declared.contains_key(name) {
+            return Err(CloudError::Config {
+                message: format!(
+                    "--attach-disk references unknown workload disk '{name}'; declared disks: {}",
+                    if declared.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        declared.keys().cloned().collect::<Vec<_>>().join(", ")
+                    }
+                ),
+            });
+        }
+        if disk.is_empty()
+            || !disk
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err(CloudError::Config {
+                message: format!(
+                    "--attach-disk disk name '{disk}' for '{name}' must be a non-empty cloud disk name containing only ASCII letters, digits, '-' or '_'"
+                ),
+            });
+        }
+        if result.insert(name.to_string(), disk.to_string()).is_some() {
+            return Err(CloudError::Config {
+                message: format!("--attach-disk specifies workload disk '{name}' more than once"),
+            });
+        }
+        if !seen_disks.insert(disk.to_string()) {
+            return Err(CloudError::Config {
+                message: format!(
+                    "--attach-disk specifies existing disk '{disk}' for multiple workload disks"
+                ),
+            });
+        }
+    }
+    Ok(result)
+}
+
 /// Expand blanket operator permission into exact manifest disk names.
 pub fn resolve_disk_setup(
     raw: &[String],
@@ -2080,5 +2135,35 @@ mod portal_tls_mode_tests {
         .await
         .expect_err("explicit verification needs a policy");
         assert!(error.to_string().contains("--measurements"), "got {error}");
+    }
+
+    #[test]
+    fn parse_attach_disks_validates_names_duplicates_and_paths() {
+        let declared = BTreeMap::from([
+            ("models".to_string(), vec![]),
+            ("runtime".to_string(), vec!["tpm".to_string()]),
+        ]);
+        let parsed = parse_attach_disks(&["models=shared-models".to_string()], &declared).unwrap();
+        assert_eq!(
+            parsed,
+            BTreeMap::from([("models".into(), "shared-models".into())])
+        );
+
+        // Reject missing '='
+        assert!(parse_attach_disks(&["models".into()], &declared).is_err());
+        // Reject unknown logical disk
+        assert!(parse_attach_disks(&["other=disk1".into()], &declared).is_err());
+        // Reject duplicate logical disk
+        assert!(parse_attach_disks(&["models=d1".into(), "models=d2".into()], &declared).is_err());
+        // Reject duplicate cloud disk
+        assert!(
+            parse_attach_disks(&["models=same".into(), "runtime=same".into()], &declared).is_err()
+        );
+        // Reject path separators / cross-project references
+        assert!(
+            parse_attach_disks(&["models=projects/other/zones/z/disks/d".into()], &declared)
+                .is_err()
+        );
+        assert!(parse_attach_disks(&["models=".into()], &declared).is_err());
     }
 }

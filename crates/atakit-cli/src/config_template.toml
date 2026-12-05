@@ -238,6 +238,13 @@
 # owner_key = "owner"
 # gas_wallet = "gas"
 
+# For a GCP provider configured in a supported G4 zone.
+# [cloud.targets.my-g4-spot]
+# provider = "my-gcp"
+# vmtype = "g4-standard-48"
+# spot = true
+# boot_disk_size = "40GB"
+
 # [cloud.targets.my-azure-snp]
 # provider = "my-azure"
 # vmtype = "Standard_DC4as_v5"    # cc_type inferred as SEV_SNP

@@ -139,7 +139,8 @@ impl PreparedSuppliedSessionBundleVerification {
         self.verify_at(std::time::SystemTime::now())
     }
 
-    fn verify_at(
+    /// Complete synchronous cryptographic and policy verification at a caller-chosen instant.
+    pub fn verify_at(
         self,
         verification_time: std::time::SystemTime,
     ) -> Result<VerifiedSuppliedSessionBundle, PortalVerificationError> {
@@ -169,6 +170,26 @@ impl PreparedSuppliedSessionBundleVerification {
 /// without contacting a peer portal.
 pub async fn prepare_supplied_session_bundle(
     request: SuppliedSessionBundleVerificationRequest,
+) -> Result<PreparedSuppliedSessionBundleVerification, PortalVerificationError> {
+    prepare_bundle(request, None).await
+}
+
+/// Verify supplied evidence for a specific GCP plain-SEV deployment. The
+/// expected identity must come from the caller's independent deployment record.
+pub async fn prepare_gcp_sev_session_bundle(
+    request: SuppliedSessionBundleVerificationRequest,
+    expected: &atakit_attestation::GcpInstanceIdentity,
+) -> Result<PreparedSuppliedSessionBundleVerification, PortalVerificationError> {
+    let platform = &request.session_evidence.evidence_bundle.platform;
+    if platform.cloud != "gcp" || platform.tee != "sev" {
+        return Err(bundle_resolution_error("expected GCP plain SEV"));
+    }
+    prepare_bundle(request, Some(expected)).await
+}
+
+async fn prepare_bundle(
+    request: SuppliedSessionBundleVerificationRequest,
+    expected: Option<&atakit_attestation::GcpInstanceIdentity>,
 ) -> Result<PreparedSuppliedSessionBundleVerification, PortalVerificationError> {
     let SuppliedSessionBundleVerificationRequest {
         session_evidence,
@@ -229,6 +250,7 @@ pub async fn prepare_supplied_session_bundle(
         committed_maa_keys,
         trusted_binding,
         base_image_id,
+        expected,
     )
     .map_err(client_error)?;
 
@@ -331,6 +353,131 @@ mod tests {
     use crate::trust::files::TlsVerificationTrust;
     use crate::trust::source::{ExplicitTrustSource, TrustInputSource};
 
+    // Both public fixtures have synthetic Google AK chains and independent TPM and
+    // request signatures over complete format-3 local sessions for one workload.
+    #[tokio::test]
+    async fn synthetic_two_g4_sessions_verify_unpinned_and_enforce_independent_identity_checks() {
+        use atakit_attestation::{GcpInstanceIdentity, SessionPlatformTrust};
+        use atakit_core::tee_attributes::{
+            encode_requirement, AttributeValue, PLATFORM_PROFILES_ALLOWED,
+        };
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/synthetic-g4-sessions.json")).unwrap();
+        let root = pem::parse(fixture["root"].as_str().unwrap())
+            .unwrap()
+            .into_contents();
+        let source = ExplicitTrustSource::new(
+            TlsVerificationTrust {
+                trust_anchors: TrustAnchors {
+                    gcp_roots: vec![root],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let pcr_only = crate::TrustedWorkloadSessionPolicy::from_manifest_pcr23(
+            fixture["workload"].as_str().unwrap(),
+            [0x55; 32],
+            [0x66; 48],
+        )
+        .unwrap();
+        let (key, allowed_values) = encode_requirement(
+            PLATFORM_PROFILES_ALLOWED,
+            &[AttributeValue::String("gcp-sev".into())],
+        )
+        .unwrap();
+        let mut workload = pcr_only.clone();
+        workload
+            .attribute_requirements
+            .push(atakit_attestation::SessionAttributeRequirement {
+                key,
+                allowed_values,
+            });
+        let vm_a = GcpInstanceIdentity {
+            project: "p".into(),
+            zone: "z".into(),
+            instance_id: 1,
+        };
+        let tls_a: [u8; 32] = hex::decode(fixture["samples"][0]["ak"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        for sample in fixture["samples"].as_array().unwrap() {
+            let is_a = sample["id"] == 1;
+            for (policy, pin, tls, failure) in [
+                (&pcr_only, None, None, Some("workload-platform-profile")),
+                (&workload, None, None, None),
+                (
+                    &workload,
+                    Some(&vm_a),
+                    None,
+                    (!is_a).then_some("gcp-sev-instance"),
+                ),
+                (
+                    &workload,
+                    None,
+                    Some(tls_a),
+                    (!is_a).then_some("gcp-sev-tls-ak"),
+                ),
+            ] {
+                let request = SuppliedSessionBundleVerificationRequest {
+                    session_evidence: ChallengeBoundSessionEvidence::from_parts(
+                        sample["session"].clone(),
+                        serde_json::from_value(sample["request_binding"].clone()).unwrap(),
+                    )
+                    .unwrap(),
+                    expected_challenge: [0x55; 32],
+                    required_binding: None,
+                    mode: SessionVerificationMode::Explicit {
+                        source: source.clone(),
+                        measurement_policy: Box::new(MeasurementPolicy {
+                            source: "synthetic".into(),
+                            pack: serde_json::from_value(fixture["measurements"].clone()).unwrap(),
+                        }),
+                        workload_policy: policy.clone(),
+                    },
+                };
+                let mut prepared = prepare_bundle(request, pin).await.unwrap();
+                let SessionPlatformTrust::GcpSev {
+                    tls_ak_leaf_sha256, ..
+                } = &mut prepared.trust.platform
+                else {
+                    panic!("expected G4")
+                };
+                *tls_ak_leaf_sha256 = tls;
+                let result = prepared
+                    .verify_at(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1796220000));
+                match failure {
+                    None => {
+                        let verified = result.unwrap();
+                        assert!(verified
+                            .session
+                            .checks
+                            .iter()
+                            .any(|c| c.valid && c.name == "request-binding"));
+                    }
+                    Some(name) => {
+                        let Err(PortalVerificationError::SessionVerification { failure }) = result
+                        else {
+                            panic!("expected verification failure")
+                        };
+                        assert_eq!(
+                            failure
+                                .checks
+                                .iter()
+                                .filter(|c| !c.valid)
+                                .map(|c| c.name.as_str())
+                                .collect::<Vec<_>>(),
+                            [name]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn fixture(encoded: &str) -> Vec<u8> {
         STANDARD
             .decode(encoded.lines().collect::<String>())
@@ -351,6 +498,9 @@ mod tests {
         ))
         .expect("parse supplied-session fixture");
         let mut evidence_bundle = fixture["evidence_bundle"].clone();
+        evidence_bundle["format"] = serde_json::json!(3);
+        evidence_bundle["gpu_attestation"] = serde_json::Value::Null;
+        evidence_bundle["provider_binding"] = serde_json::Value::Null;
         evidence_bundle["binding"]["mode"] = serde_json::json!("chain");
         evidence_bundle["binding"]["chain_id"] = serde_json::json!(1);
         evidence_bundle["binding"]["registry"] =
@@ -382,7 +532,7 @@ mod tests {
 
     #[tokio::test]
     async fn supplied_bundle_carries_optional_binding_policy_without_skipping_verification() {
-        let supplied_fixture: SuppliedBundleFixture = serde_json::from_str(include_str!(
+        let mut supplied_fixture: SuppliedBundleFixture = serde_json::from_str(include_str!(
             "../testdata/supplied-session-bundle-gcp-snp.json"
         ))
         .expect("parse supplied-session fixture");
@@ -396,6 +546,9 @@ mod tests {
             "../../atakit-attestation/testdata/fedora-oci-gcp-n2d-standard-4/milan.crl.der.b64"
         ));
         let security_state = amd_snp_security_state(&report).expect("read SNP security state");
+        supplied_fixture.evidence_bundle["format"] = serde_json::json!(3);
+        supplied_fixture.evidence_bundle["gpu_attestation"] = serde_json::Value::Null;
+        supplied_fixture.evidence_bundle["provider_binding"] = serde_json::Value::Null;
         let gcp_ak_roots = supplied_fixture
             .gcp_ak_roots
             .iter()

@@ -58,6 +58,10 @@ pub struct DeployState {
     pub disk_configuration: crate::disk_profiles::ResolvedDiskConfiguration,
     #[serde(default)]
     pub created_disks: BTreeMap<String, crate::disk_inventory::CreatedDisk>,
+    /// Pre-existing operator-managed disks attached explicitly via `--attach-disk`.
+    /// Never automatically formatted and never deleted on destroy.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attached_disks: BTreeMap<String, crate::disk_inventory::AttachedDisk>,
     #[serde(default)]
     pub initialization: Option<crate::resume::Initialization>,
     /// True only after VM creation and required resource attachments completed.
@@ -264,7 +268,7 @@ fn deployments_dir(data_dir: &Path) -> PathBuf {
 }
 
 /// Path to a specific state file.
-fn state_path(data_dir: &Path, target: &str, instance: &str) -> PathBuf {
+pub fn state_path(data_dir: &Path, target: &str, instance: &str) -> PathBuf {
     deployments_dir(data_dir)
         .join(target)
         .join(format!("{instance}.state.json"))
@@ -314,6 +318,7 @@ impl DeployState {
             automatic_disk_setup: Default::default(),
             disk_configuration: Default::default(),
             created_disks: Default::default(),
+            attached_disks: Default::default(),
             initialization: None,
             provisioning_complete: false,
             cloud_instance_id: None,

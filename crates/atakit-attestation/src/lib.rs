@@ -28,8 +28,11 @@ use x509_parser::time::ASN1Time;
 
 mod amd_snp_policy;
 mod aws_nitrotpm;
+mod gcp_sev;
+pub mod gpu;
 mod session;
 mod tdx_dcap;
+pub use gcp_sev::{GcpInstanceIdentity, VerifiedGcpInstance};
 mod verification_core;
 pub use amd_snp_policy::*;
 pub use aws_nitrotpm::aws_nitro_root_certificate;
@@ -976,6 +979,8 @@ pub fn amd_snp_security_state(report: &[u8]) -> std::result::Result<AmdSnpSecuri
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifiedTlsIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_instance: Option<VerifiedGcpInstance>,
     pub cert_der: Vec<u8>,
     pub cert_sha256: [u8; 32],
     pub base_image_id: Option<[u8; 32]>,
@@ -1243,7 +1248,7 @@ pub fn verify_tls_attestation_at(
     inputs: VerificationInputs,
     verification_time: SystemTime,
 ) -> std::result::Result<VerifiedTlsIdentity, VerificationFailure> {
-    verify_tls_attestation_internal(inputs, None, verification_time)
+    verify_tls_attestation_internal(inputs, None, None, verification_time)
 }
 
 /// Verifies TLS evidence and workload attributes at a caller-selected time.
@@ -1253,12 +1258,34 @@ pub fn verify_tls_attestation_with_workload_attributes_at(
     workload_attributes: &atakit_core::tee_attributes::AttributeRequirements,
     verification_time: SystemTime,
 ) -> std::result::Result<VerifiedTlsIdentity, VerificationFailure> {
-    verify_tls_attestation_internal(inputs, Some(workload_attributes), verification_time)
+    verify_tls_attestation_internal(inputs, Some(workload_attributes), None, verification_time)
+}
+
+/// Authenticate a TLS connection to one explicitly expected GCP plain-SEV VM.
+pub fn verify_gcp_sev_tls_attestation(
+    inputs: VerificationInputs,
+    expected: &GcpInstanceIdentity,
+) -> std::result::Result<VerifiedTlsIdentity, VerificationFailure> {
+    verify_gcp_sev_tls_attestation_with_attributes(inputs, expected, None)
+}
+
+pub fn verify_gcp_sev_tls_attestation_with_attributes(
+    inputs: VerificationInputs,
+    expected: &GcpInstanceIdentity,
+    workload_attributes: Option<&atakit_core::tee_attributes::AttributeRequirements>,
+) -> std::result::Result<VerifiedTlsIdentity, VerificationFailure> {
+    verify_tls_attestation_internal(
+        inputs,
+        workload_attributes,
+        Some(expected),
+        SystemTime::now(),
+    )
 }
 
 fn verify_tls_attestation_internal(
     inputs: VerificationInputs,
     workload_attributes: Option<&atakit_core::tee_attributes::AttributeRequirements>,
+    expected_gcp_sev: Option<&GcpInstanceIdentity>,
     current_time: SystemTime,
 ) -> std::result::Result<VerifiedTlsIdentity, VerificationFailure> {
     let mut authenticated_pcrs = None;
@@ -1312,6 +1339,17 @@ fn verify_tls_attestation_internal(
         },
     };
     let mut errors = Vec::new();
+    let plain_sev =
+        inputs.response.platform.cloud == "gcp" && inputs.response.platform.tee == "sev";
+    let mut gcp_instance = None;
+    if expected_gcp_sev.is_some() && !plain_sev {
+        fail(
+            &mut report,
+            &mut errors,
+            "gcp-sev-target",
+            "expected a GCP plain SEV deployment".into(),
+        );
+    }
 
     check(
         &mut report,
@@ -1546,7 +1584,7 @@ fn verify_tls_attestation_internal(
             "missing Azure HCLAk binding, TPM quote, or TPM signature".to_string(),
         ),
         ("gcp", Some(ak_public), Some(tpm_quote), Some(tpm_signature), Some(binding)) => {
-            verification_core::verify_gcp_ak_cert_chain(
+            let verified_leaf = verification_core::verify_gcp_ak_cert_chain(
                 &mut report,
                 &mut errors,
                 binding,
@@ -1555,7 +1593,20 @@ fn verify_tls_attestation_internal(
                 &inputs.trust_anchors.gcp_root_hashes,
                 current_time,
             );
-            verification_core::verify_tpm_quote_signature(
+            if let Some(leaf) = verified_leaf.filter(|_| plain_sev) {
+                let certified = match expected_gcp_sev {
+                    Some(expected) => gcp_sev::match_instance(&leaf, expected),
+                    None => gcp_sev::certified_instance(&leaf),
+                };
+                match certified {
+                    Ok(identity) => {
+                        gcp_instance = Some(identity);
+                        pass(&mut report, "gcp-certified-instance");
+                    }
+                    Err(reason) => fail(&mut report, &mut errors, "gcp-certified-instance", reason),
+                }
+            }
+            verification_core::verify_tpm_ecc_p256_quote_signature(
                 &mut report,
                 &mut errors,
                 ak_public,
@@ -1570,7 +1621,7 @@ fn verify_tls_attestation_internal(
             "missing GCP AK cert chain, AK public key, TPM quote, or TPM signature".to_string(),
         ),
         (_, Some(ak_public), Some(tpm_quote), Some(tpm_signature), _) => {
-            verification_core::verify_tpm_quote_signature(
+            verification_core::verify_tpm_ecc_p256_quote_signature(
                 &mut report,
                 &mut errors,
                 ak_public,
@@ -1586,6 +1637,13 @@ fn verify_tls_attestation_internal(
     }
     match &inputs.response.tee_evidence {
         Some(evidence) => match decode_b64("teeEvidence.report", &evidence.report) {
+            Ok(bytes) if plain_sev => check(
+                &mut report,
+                &mut errors,
+                "tee-evidence",
+                evidence.kind == "gcp-sev" && bytes.is_empty() && evidence.auxiliary.is_none(),
+                "expected gcp-sev with empty CPU report and no auxiliary report".into(),
+            ),
             Ok(bytes) if !bytes.is_empty() => pass(&mut report, "tee-evidence"),
             Ok(_) if evidence.kind == "none" || evidence.kind == "emulation" => fail(
                 &mut report,
@@ -1611,7 +1669,7 @@ fn verify_tls_attestation_internal(
             "teeEvidence is missing".to_string(),
         ),
     }
-    if inputs.response.platform.cloud == "gcp" {
+    if inputs.response.platform.cloud == "gcp" && !plain_sev {
         verification_core::verify_gcp_tee_vtpm_binding(
             &mut report,
             &mut errors,
@@ -1968,7 +2026,10 @@ fn verify_tls_attestation_internal(
             &mut errors,
             profile,
             variant,
-            &inputs.response.platform.tee,
+            (
+                &inputs.response.platform.cloud,
+                &inputs.response.platform.tee,
+            ),
             inputs.response.tee_evidence.as_ref(),
             verified_tdx_tcb_status_bit,
             workload_attributes,
@@ -2000,6 +2061,22 @@ fn verify_tls_attestation_internal(
                     "selected SHA-256 profile/variant has no PCR specs".to_string(),
                 ),
                 Ok(specs) => {
+                    if plain_sev {
+                        use atakit_cvm_encoding::pcr_comparison::{decode256, PcrComparison256};
+                        let pinned = specs.iter().filter(|s| s.pcr_index == 0).any(|s| {
+                            hex::decode(s.comparison.trim_start_matches("0x"))
+                                .ok()
+                                .and_then(|b| decode256(&b).ok())
+                                .is_some_and(|v| matches!(v, PcrComparison256::Static(_)))
+                        });
+                        check(
+                            &mut report,
+                            &mut errors,
+                            "gcp-sev-static-pcr0",
+                            pinned,
+                            "gcp-sev requires an approved static SHA-256 PCR0".into(),
+                        );
+                    }
                     for spec in specs {
                         verify_pcr_spec256(
                             &mut report,
@@ -2051,6 +2128,7 @@ fn verify_tls_attestation_internal(
 
     if errors.is_empty() {
         Ok(VerifiedTlsIdentity {
+            gcp_instance,
             cert_der: response_cert_der.unwrap_or_default(),
             cert_sha256: response_cert_sha.unwrap_or(live_sha),
             base_image_id: verified_base_image_id,
@@ -2225,7 +2303,7 @@ fn verify_measurement_attributes(
     errors: &mut Vec<VerificationError>,
     profile: &MeasurementProfile,
     variant: &MeasurementVariant,
-    tee: &str,
+    (cloud, tee): (&str, &str),
     evidence: Option<&TeeEvidence>,
     verified_tdx_tcb_status_bit: Option<u16>,
     workload_attributes: Option<&atakit_core::tee_attributes::AttributeRequirements>,
@@ -2247,8 +2325,13 @@ fn verify_measurement_attributes(
             return;
         }
     };
-    let verified_states = match verification_core::verified_tee_attribute_states(tee, &report_bytes)
-    {
+    // Plain SEV supplies no AMD CPU-report attributes.
+    let states = if tee == "sev" && evidence.kind == "gcp-sev" && report_bytes.is_empty() {
+        Ok(None)
+    } else {
+        verification_core::verified_tee_attribute_states(tee, &report_bytes).map(Some)
+    };
+    let verified_states = match states {
         Ok(states) => states,
         Err(detail) => {
             fail(report, errors, "measurement-attributes", detail);
@@ -2262,6 +2345,21 @@ fn verify_measurement_attributes(
             return;
         }
     };
+    use atakit_core::tee_attributes::{
+        attribute_key, attribute_string_value, workload_allows_platform_profile,
+        PLATFORM_PROFILES_ALLOWED,
+    };
+    let profile_key = attribute_key(PLATFORM_PROFILES_ALLOWED);
+    if let Some(published) = effective_attributes.get(&profile_key) {
+        let name = format!("{cloud}-{tee}");
+        check(
+            report,
+            errors,
+            "base-image-platform-profile",
+            *published == attribute_string_value(&name),
+            format!("published platform profile does not match authenticated {name}"),
+        );
+    }
     let tee_platform = match tee {
         "tdx" => Some(atakit_core::tee_attributes::TeePlatform::IntelTdx),
         "sev-snp" => Some(atakit_core::tee_attributes::TeePlatform::AmdSevSnp),
@@ -2279,9 +2377,23 @@ fn verify_measurement_attributes(
         }
     }
 
+    if tee == "sev" && workload_attributes.is_some() {
+        let allowed = encoded_requirements
+            .get(&profile_key)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        check(
+            report,
+            errors,
+            "workload-platform-profile",
+            workload_allows_platform_profile(tee, "gcp-sev", allowed),
+            "workload must explicitly allow GCP plain SEV".into(),
+        );
+    }
+
     for (attribute, enabled) in atakit_core::tee_attributes::VerifiedTeeAttribute::BOOLEAN
         .into_iter()
-        .zip(verified_states)
+        .zip(verified_states.into_iter().flatten())
     {
         if Some(attribute.platform()) != tee_platform {
             continue;
@@ -3660,7 +3772,7 @@ mod tests {
     type FakeGcpAkChain = (Vec<u8>, Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>);
     type FakeGcpAkMaterial = (P256SigningKey, Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>);
 
-    fn fake_gcp_ak_chain_and_signature(tpms_attest: &[u8]) -> FakeGcpAkChain {
+    pub(super) fn fake_gcp_ak_chain_and_signature(tpms_attest: &[u8]) -> FakeGcpAkChain {
         let (signing_key, ak_public, cert_chain, roots) = fake_gcp_ak_chain();
         let signature: P256Signature = signing_key.sign(tpms_attest_body(tpms_attest).unwrap());
         (
@@ -3768,7 +3880,7 @@ mod tests {
         );
     }
 
-    fn fake_ak_and_signature(tpms_attest: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    pub(super) fn fake_ak_and_signature(tpms_attest: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let signing_key = P256SigningKey::from_slice(&[7u8; 32]).expect("test signing key");
         let verify_key = signing_key.verifying_key();
         let signature: P256Signature = signing_key.sign(tpms_attest_body(tpms_attest).unwrap());
@@ -3866,7 +3978,7 @@ mod tests {
         fake_azure_ak_binding_and_signature_for_tee(tpms_attest, "tdx")
     }
 
-    fn fake_azure_ak_binding_and_signature_for_tee(
+    pub(super) fn fake_azure_ak_binding_and_signature_for_tee(
         tpms_attest: &[u8],
         tee: &str,
     ) -> (AkBinding, Vec<u8>, Vec<u8>) {
@@ -4039,7 +4151,7 @@ mod tests {
             .expect("PKCS#1 RSA signature");
     }
 
-    fn fake_tpm_quote(qualifying_data: &[u8; 32], pcrs: &[(u8, [u8; 32])]) -> Vec<u8> {
+    pub(super) fn fake_tpm_quote(qualifying_data: &[u8; 32], pcrs: &[(u8, [u8; 32])]) -> Vec<u8> {
         fake_tpm_quote_banks(qualifying_data, pcrs, &[])
     }
 
@@ -4608,6 +4720,46 @@ mod tests {
     fn verifier_accepts_gcp_snp_fixture_with_ff_report_id_ma_absence_sentinel() {
         verify_tls_attestation_at(gcp_snp_verification_inputs(), snp_fixture_time())
             .expect("all-0xff SNP REPORT_ID_MA must mean no migration-agent association");
+    }
+
+    #[test]
+    fn tls_plain_sev_rejects_effective_tdx_attribute_with_mixed_allowlist() {
+        use atakit_core::tee_attributes::{AttributeValue, PLATFORM_PROFILES_ALLOWED};
+        let mut policy = measurement_policy_for_platform(&hex0x(&[1; 32]), "gcp", "sev", "machine");
+        let mut profiles = policy.pack.profiles_mut();
+        let profile = &mut profiles[0];
+        profile
+            .attributes
+            .push(serde_json::json!({"name": PLATFORM_PROFILES_ALLOWED, "value": "gcp-sev"}));
+        profile.variants[0]
+            .attributes
+            .push(serde_json::json!({"name": PLATFORM_PROFILES_ALLOWED, "value": "gcp-tdx"}));
+        let evidence = TeeEvidence {
+            kind: "gcp-sev".into(),
+            report: String::new(),
+            auxiliary: None,
+        };
+        let allowed = ["gcp-sev", "gcp-tdx"]
+            .map(|s| AttributeValue::String(s.into()))
+            .to_vec();
+        let requirements = BTreeMap::from([(PLATFORM_PROFILES_ALLOWED.into(), allowed)]);
+        let mut errors = Vec::new();
+        verify_measurement_attributes(
+            &mut VerificationReport {
+                checks: vec![],
+                evidence: Default::default(),
+            },
+            &mut errors,
+            profile,
+            &profile.variants[0],
+            ("gcp", "sev"),
+            Some(&evidence),
+            None,
+            Some(&requirements),
+            &[],
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].check, "base-image-platform-profile");
     }
 
     #[test]
@@ -6064,7 +6216,7 @@ mod tests {
             &mut errors,
             profile,
             variant,
-            "tdx",
+            ("gcp", "tdx"),
             Some(evidence),
             Some(0x8),
             None,
@@ -6108,7 +6260,7 @@ mod tests {
             &mut errors,
             &profiles_snapshot[0],
             &profiles_snapshot[0].variants[0],
-            "tdx",
+            ("gcp", "tdx"),
             Some(evidence),
             Some(0x8),
             Some(&requirements),
@@ -6249,7 +6401,7 @@ mod tests {
             &mut errors,
             &profiles_snapshot[0],
             &profiles_snapshot[0].variants[0],
-            "sev-snp",
+            ("gcp", "sev-snp"),
             Some(&evidence),
             None,
             None,
@@ -6268,7 +6420,7 @@ mod tests {
             &mut errors,
             &profiles_snapshot[0],
             &profiles_snapshot[0].variants[0],
-            "sev-snp",
+            ("gcp", "sev-snp"),
             Some(&evidence),
             None,
             None,
@@ -6342,7 +6494,7 @@ mod tests {
             &mut errors,
             &profiles_snapshot[0],
             &profiles_snapshot[0].variants[0],
-            "sev-snp",
+            ("gcp", "sev-snp"),
             Some(&evidence),
             None,
             None,
@@ -6361,7 +6513,7 @@ mod tests {
             &mut errors,
             &profiles_snapshot[0],
             &profiles_snapshot[0].variants[0],
-            "sev-snp",
+            ("gcp", "sev-snp"),
             Some(&evidence),
             None,
             Some(&empty_workload),
@@ -6399,7 +6551,7 @@ mod tests {
             &mut errors,
             &profiles_snapshot[0],
             &profiles_snapshot[0].variants[0],
-            "sev-snp",
+            ("gcp", "sev-snp"),
             Some(&evidence),
             None,
             Some(&lower_workload),
@@ -6419,7 +6571,7 @@ mod tests {
             &mut errors,
             &profiles_snapshot[0],
             &profiles_snapshot[0].variants[0],
-            "sev-snp",
+            ("gcp", "sev-snp"),
             Some(&evidence),
             None,
             Some(&lower_workload),
@@ -6820,7 +6972,7 @@ mod tests {
             ),
         };
         let bundle = SessionEvidenceBundle {
-            format: 2,
+            format: 3,
             binding: SessionBinding {
                 mode: BindingMode::Chain,
                 chain_id,
@@ -6919,6 +7071,7 @@ mod tests {
                 fingerprint: hex0x(&owner_fingerprint),
                 contract_authorization: None,
             },
+            gpu_attestation: None,
             provider_binding: None,
         };
 

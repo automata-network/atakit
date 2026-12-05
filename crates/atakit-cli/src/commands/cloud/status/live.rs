@@ -789,6 +789,7 @@ mod tests {
                 },
             );
             let session = VerifiedSession {
+                gpu_evidence: None,
                 session_id: [1; 32],
                 session_key_fingerprint: [2; 32],
                 session_key_type_id: 3,
@@ -835,6 +836,7 @@ mod tests {
         success.status = Some(json!({"state":"Running", "disks":{},
             "containers":{"services":[{"name":"web", "state":"running"}]}}));
         success.session = Some(VerifiedSession {
+            gpu_evidence: None,
             session_id: [1; 32],
             session_key_fingerprint: [2; 32],
             session_key_type_id: 3,

@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::io::{Cursor, Read, Seek};
+use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256, Sha384};
@@ -94,13 +94,10 @@ pub fn inspect_workload_archive_bytes(bytes: &[u8]) -> Result<InspectResult, Wor
     inspect_workload_archive_reader(Cursor::new(bytes))
 }
 
-/// Inspect an `.atawl` archive from an already opened, seekable reader.
-///
-/// Callers can hash and rewind the same open file before passing it here. This
-/// keeps large archives out of memory while retaining one file identity.
+/// Inspect an `.atawl` archive in a single forward pass over the compressed input.
 pub fn inspect_workload_archive_reader<R>(reader: R) -> Result<InspectResult, WorkloadError>
 where
-    R: Read + Seek,
+    R: Read,
 {
     let decoder = crate::archive::open_decoder(reader)?;
     let mut archive = tar::Archive::new(decoder);
@@ -465,6 +462,7 @@ fn validate_json_manifest_format(value: &serde_json::Value) -> Result<(), Worklo
         || format == u64::from(crate::ACCESS_STORAGE_FORMAT_VERSION)
         || format == u64::from(crate::BABY_LOG_POLICY_FORMAT_VERSION)
         || format == u64::from(atakit_core::cpu::CPU_POLICY_FORMAT)
+        || format == u64::from(atakit_core::workload_manifest::GPU_FORMAT)
     {
         let config = &value["config"];
         let mut services = vec![config];
@@ -475,6 +473,30 @@ fn validate_json_manifest_format(value: &serde_json::Value) -> Result<(), Worklo
                 .into_iter()
                 .flat_map(|d| d.values()),
         );
+        for service in services.iter().copied().chain(
+            config
+                .pointer("/baby-container/slots")
+                .and_then(|s| s.as_object())
+                .into_iter()
+                .flat_map(|s| s.values()),
+        ) {
+            match (
+                format == u64::from(atakit_core::workload_manifest::GPU_FORMAT),
+                service.get("gpu"),
+            ) {
+                (true, Some(serde_json::Value::Bool(_))) | (false, None) => {}
+                (true, _) => {
+                    return Err(WorkloadError::Validation(
+                        "format 17 requires a boolean gpu on every service and baby slot".into(),
+                    ))
+                }
+                (false, _) => {
+                    return Err(WorkloadError::Validation(
+                        "gpu requires manifest format 17".into(),
+                    ))
+                }
+            }
+        }
         for service in services {
             for mount in service
                 .get("storage")
@@ -556,10 +578,10 @@ fn validate_json_manifest_format(value: &serde_json::Value) -> Result<(), Worklo
         }
         return Ok(());
     }
-    if format > u64::from(atakit_core::cpu::CPU_POLICY_FORMAT) {
+    if format > u64::from(crate::SOURCE_FORMAT_VERSION) {
         return Err(WorkloadError::Validation(format!(
             "workload manifest format {format} is newer than supported format {}; upgrade atakit to a version that supports workload manifest format {format}",
-            atakit_core::cpu::CPU_POLICY_FORMAT
+            crate::SOURCE_FORMAT_VERSION
         )));
     }
     let reason = if format == 10 {
@@ -1045,14 +1067,14 @@ mod tests {
     #[test]
     fn newer_json_format_reports_atakit_upgrade() {
         let mut value: serde_json::Value = serde_json::from_str(&minimal_manifest_json()).unwrap();
-        value["meta"]["format"] = serde_json::json!(17);
+        value["meta"]["format"] = serde_json::json!(18);
 
         let err = match build_result_json(value.to_string()) {
-            Ok(_) => panic!("expected manifest format 17 to fail"),
+            Ok(_) => panic!("expected manifest format 18 to fail"),
             Err(err) => err,
         };
         let message = err.to_string();
-        assert!(message.contains("workload manifest format 17 is newer"));
+        assert!(message.contains("workload manifest format 18 is newer"));
         assert!(message.contains("upgrade atakit"));
     }
 

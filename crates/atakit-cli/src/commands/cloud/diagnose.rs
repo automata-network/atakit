@@ -401,6 +401,27 @@ pub(super) async fn collect(
     if progress {
         eprintln!("Verifying portal TLS...");
     }
+    let saved = super::session_access::saved_gcp_sev_instance(&state)?;
+    let gcp_sev = if saved.is_some() {
+        saved
+    } else if vm.gcp_confidential_instance_type.as_deref() == Some("SEV") {
+        let gcp = state
+            .resources
+            .gcp
+            .as_ref()
+            .context("GCP deployment coordinates required for plain SEV")?;
+        Some(atakit_attestation::GcpInstanceIdentity {
+            project: gcp.project.clone(),
+            zone: gcp.zone.clone(),
+            instance_id: state
+                .cloud_instance_id
+                .as_deref()
+                .context("missing saved GCP instance ID")?
+                .parse()?,
+        })
+    } else {
+        None
+    };
     let verified = match timed(
         &mut report,
         "Portal TLS",
@@ -411,6 +432,8 @@ pub(super) async fn collect(
             &args.verification,
             env,
             &init_chain,
+            None,
+            gcp_sev,
             None,
         ),
     )

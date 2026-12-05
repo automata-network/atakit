@@ -199,12 +199,13 @@ pub(super) fn resolve_for_manifest(
 }
 
 pub async fn run(args: ConfigureArgs, env: &Env, config: &Config) -> Result<()> {
-    let access = super::session_access::resolve_disk_unlock_access(
+    let access = super::session_access::resolve_portal_access(
         &args.instance,
         args.target.as_deref(),
         &args.verification,
         env,
         config,
+        true,
     )
     .await?;
     if access.verified_tls.manual_override().is_some() {
@@ -247,6 +248,7 @@ pub async fn run(args: ConfigureArgs, env: &Env, config: &Config) -> Result<()> 
     {
         bail!("local workload archive differs from saved deployment");
     }
+    super::disk::check_gcp_delivery(&access.verified_tls, &inspected.manifest.config.attributes)?;
     let manifest_hash = inspected
         .manifest_hash
         .strip_prefix("sha256:")

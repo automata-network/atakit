@@ -43,6 +43,11 @@ impl CloudProvider for AwsProvider {
     }
 
     async fn plan_deploy(&self, opts: &DeployOptions) -> Result<DeployPlan, CloudError> {
+        if !opts.attached_disks.is_empty() {
+            return Err(CloudError::Config {
+                message: "--attach-disk is currently supported only for GCP targets".into(),
+            });
+        }
         if let Some(allocation_id) = &opts.static_ip {
             instance::validate_static_ip_allocation_id(allocation_id)?;
         }
@@ -78,6 +83,7 @@ impl CloudProvider for AwsProvider {
                 index: *index,
                 size_gb: *size_gb,
                 disk_type: "gp3".to_string(),
+                existing: false,
             });
         }
 
@@ -474,6 +480,7 @@ mod tests {
 
     fn test_target() -> CloudTarget {
         CloudTarget {
+            spot: false,
             availability_zone: None,
             boot_disk: Default::default(),
             disks: Default::default(),
@@ -518,6 +525,7 @@ mod tests {
             workload_ports: Vec::new(),
             portal_ports: Default::default(),
             workload_disks: Vec::new(),
+            attached_disks: BTreeMap::new(),
             boot_disk_size_gb: None,
             static_ip: None,
             static_ip_resource_group: None,

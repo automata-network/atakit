@@ -91,6 +91,13 @@ pub trait CommandRunner: Send + Sync {
     ) -> Result<(), CloudError> {
         Ok(())
     }
+    /// Record an explicitly attached pre-existing disk's verified provider identity.
+    async fn record_attached_disk(
+        &self,
+        _disk: &crate::disk_inventory::AttachedDisk,
+    ) -> Result<(), CloudError> {
+        Ok(())
+    }
     /// Persist VM creation before any later waiter or disk attachment can fail.
     async fn record_created_instance(
         &self,
