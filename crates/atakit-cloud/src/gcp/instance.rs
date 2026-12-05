@@ -13,6 +13,7 @@ pub async fn create_instance(
     machine_type: &str,
     image: &str,
     cc_type: CcType,
+    spot: bool,
     metadata: &[(String, String)],
     disks: &[DiskSpec],
     boot_disk_size_gb: Option<u64>,
@@ -22,6 +23,10 @@ pub async fn create_instance(
 ) -> Result<String, CloudError> {
     let mut boot =
         serde_json::json!({"sourceImage":format!("projects/{project}/global/images/{image}")});
+    if machine_type == "g4-standard-48" {
+        boot["diskType"] =
+            format!("projects/{project}/zones/{zone}/diskTypes/hyperdisk-balanced").into();
+    }
     if let Some(size) = boot_disk_size_gb {
         boot["diskSizeGb"] = size.to_string().into();
     }
@@ -55,6 +60,11 @@ pub async fn create_instance(
         "networkInterfaces":[{"network":format!("projects/{project}/global/networks/default"),"nicType":"GVNIC","accessConfigs":[access]}],
         "tags":{"items":[format!("{name}-ingress")]},"disks":attached,
         "metadata":{"items":metadata.iter().map(|(key,value)|serde_json::json!({"key":key,"value":value})).collect::<Vec<_>>()}});
+    if spot {
+        body["scheduling"]["provisioningModel"] = "SPOT".into();
+        body["scheduling"]["automaticRestart"] = false.into();
+        body["scheduling"]["instanceTerminationAction"] = "STOP".into();
+    }
     if let Some(cpu) = cc_type.min_cpu_platform() {
         body["minCpuPlatform"] = cpu.into();
     }
@@ -371,6 +381,7 @@ mod tests {
             "c4-standard-4",
             "image",
             CcType::Tdx,
+            false,
             &[],
             &[],
             Some(32),
@@ -391,6 +402,7 @@ mod tests {
         assert_eq!(boot["provisionedIops"], "6000");
         assert_eq!(boot["provisionedThroughput"], "250");
         assert_eq!(boot["diskSizeGb"], "32");
+        assert!(body["scheduling"].get("provisioningModel").is_none());
         assert_eq!(
             body["serviceAccounts"][0]["email"],
             "default@project.iam.gserviceaccount.com"
@@ -399,6 +411,43 @@ mod tests {
         assert_eq!(
             body["confidentialInstanceConfig"]["confidentialInstanceType"],
             "TDX"
+        );
+    }
+
+    #[tokio::test]
+    async fn g4_spot_requests_sev_and_hyperdisk() {
+        let runner = MockRunner::new(vec![output(
+            r#"{"id":"7","networkInterfaces":[{"accessConfigs":[{"natIP":"203.0.113.30"}]}]}"#,
+        )]);
+        create_instance(
+            "proj",
+            "zone",
+            "vm",
+            "g4-standard-48",
+            "img",
+            CcType::Sev,
+            true,
+            &[],
+            &[],
+            Some(40),
+            None,
+            None,
+            &runner,
+        )
+        .await
+        .unwrap();
+        let requests = runner.requests.lock().unwrap();
+        let body = &requests[0];
+        assert_eq!(
+            body["confidentialInstanceConfig"]["confidentialInstanceType"],
+            "SEV"
+        );
+        assert_eq!(body["scheduling"]["provisioningModel"], "SPOT");
+        assert_eq!(body["scheduling"]["automaticRestart"], false);
+        assert!(body.get("minCpuPlatform").is_none());
+        assert_eq!(
+            body["disks"][0]["initializeParams"]["diskType"],
+            "projects/proj/zones/zone/diskTypes/hyperdisk-balanced"
         );
     }
 
@@ -415,6 +464,7 @@ mod tests {
             "c3-standard-4",
             "img",
             CcType::Tdx,
+            false,
             &[("atakit-init-auth".into(), public.into())],
             &[],
             None,
@@ -537,6 +587,7 @@ mod tests {
             "c3-standard-4",
             "img1",
             CcType::Tdx,
+            false,
             &[],
             &[],
             None,
@@ -583,6 +634,7 @@ mod tests {
             "c3-standard-4",
             "img1",
             CcType::Tdx,
+            false,
             &[],
             &[],
             None,

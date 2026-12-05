@@ -466,6 +466,7 @@ mod tests {
             index: 1,
             size_gb: 4,
             disk_type: "qcow2".into(),
+            existing: false,
         };
         let argv = build_qemu_argv(
             Path::new("/b"),

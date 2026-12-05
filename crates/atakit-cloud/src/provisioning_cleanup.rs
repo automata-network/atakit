@@ -298,6 +298,12 @@ pub async fn report_remaining(
             );
         }
     }
+    for disk in state.attached_disks.values() {
+        state.cleanup.remaining.insert(
+            format!("attached disk {}", disk.name),
+            "preserved operator-supplied disk; storage charges may continue".into(),
+        );
+    }
     let disks = match state.platform {
         PlatformKind::Aws => state.resources.aws.as_ref().map(|r| &r.disks),
         PlatformKind::Gcp => state.resources.gcp.as_ref().map(|r| &r.disks),
@@ -548,6 +554,7 @@ pub async fn record_attachments(
                     .created_disks
                     .values()
                     .any(|d| d.specification.name == name)
+                    && !state.attached_disks.values().any(|d| d.name == name)
                     && !state.cleanup.confirmed_disks.contains_key(&name)
                 {
                     state.cleanup.retained_disks.insert(source, "attached disk has no creation record; retained; storage charges may continue".into());
@@ -590,6 +597,7 @@ pub async fn record_attachments(
                     size_gb: observed.size_gb,
                     disk_type: observed.disk_type.clone(),
                     performance: None,
+                    existing: false,
                 },
                 observed: observed.clone(),
                 creation_verified: false,
@@ -743,6 +751,7 @@ fn boot_disk_for_cleanup(
             size_gb: observed.size_gb,
             disk_type: observed.disk_type.clone(),
             performance: None,
+            existing: false,
         },
         observed: observed.clone(),
         creation_verified: false,

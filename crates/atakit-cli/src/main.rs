@@ -176,6 +176,9 @@ async fn main() -> Result<()> {
             },
             CloudCommand::Init(args) => commands::cloud::init::run(args, &env, &config).await,
             CloudCommand::Resume(args) => commands::cloud::resume::run(args, &env, &config).await,
+            CloudCommand::NvidiaCollateral(args) => {
+                commands::cloud::verify_session::collect(args, &env).await
+            }
             CloudCommand::VerifySession(args) => {
                 commands::cloud::verify_session::run(args, &env, &config).await
             }

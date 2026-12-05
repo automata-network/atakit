@@ -589,6 +589,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn signed_workload_platform_restriction_is_applied_to_the_session() {
+        use atakit_core::tee_attributes::{
+            attribute_key, attribute_string_value, workload_allows_platform_profile,
+            PLATFORM_PROFILES_ALLOWED,
+        };
+        let publisher = Publisher::new(0x31);
+        let base_id = [0x42; 32];
+        let reference = workload_ref(&publisher);
+        let mut spec: serde_json::Value = serde_json::from_slice(&workload_spec_json(
+            &publisher,
+            WORKLOAD_NAME,
+            WORKLOAD_VERSION,
+            &[base_id],
+        ))
+        .unwrap();
+        let key = attribute_key(PLATFORM_PROFILES_ALLOWED);
+        spec["requirements"] = serde_json::json!([{
+            "key": format!("0x{}", hex::encode(key)),
+            "allowed_values": [format!("0x{}", hex::encode(attribute_string_value("gcp-sev")))]
+        }]);
+        let mut builder = TrustPackBuilder::new(
+            TrustPackKind::WorkloadTrust,
+            "publisher",
+            1,
+            crate::pack::fixture::NOT_BEFORE,
+            crate::pack::fixture::NOT_AFTER,
+        );
+        builder
+            .insert(
+                "payload/workload-spec.json",
+                serde_json::to_vec(&spec).unwrap(),
+            )
+            .unwrap();
+        let pack = round_trip(&builder, TrustPackKind::WorkloadTrust, &publisher).unwrap();
+        let policy = packed_workload_policy(&pack, &reference, base_id).unwrap();
+        let allowed = &policy
+            .attribute_requirements
+            .iter()
+            .find(|r| r.key == key)
+            .unwrap()
+            .allowed_values;
+        assert!(workload_allows_platform_profile("sev", "gcp-sev", allowed));
+        assert!(!workload_allows_platform_profile("tdx", "gcp-tdx", allowed));
+    }
+
     /// **The attack this kind was blocked on.**
     ///
     /// The workload publisher generates a fresh key, signs a measurement pack

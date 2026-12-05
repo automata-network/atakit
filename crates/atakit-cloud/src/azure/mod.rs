@@ -77,6 +77,11 @@ impl CloudProvider for AzureProvider {
     }
 
     async fn plan_deploy(&self, opts: &DeployOptions) -> Result<DeployPlan, CloudError> {
+        if !opts.attached_disks.is_empty() {
+            return Err(CloudError::Config {
+                message: "--attach-disk is currently supported only for GCP targets".into(),
+            });
+        }
         // Storage account, gallery, and image version are derived from
         // (region, image_ref) — shared across every deploy of the same image.
         // The first deploy uploads the VHD; subsequent deploys detect the
@@ -125,6 +130,7 @@ impl CloudProvider for AzureProvider {
                 index: *index,
                 size_gb: *size_gb,
                 disk_type: "Premium_LRS".to_string(),
+                existing: false,
             });
         }
         for disk in &mut disks {
@@ -847,6 +853,7 @@ mod tests {
 
     fn test_target() -> CloudTarget {
         CloudTarget {
+            spot: false,
             availability_zone: None,
             boot_disk: Default::default(),
             disks: Default::default(),
@@ -891,6 +898,7 @@ mod tests {
             workload_ports: vec![],
             portal_ports: Default::default(),
             workload_disks: vec![],
+            attached_disks: BTreeMap::new(),
             boot_disk_size_gb: None,
             static_ip: None,
             static_ip_resource_group: None,

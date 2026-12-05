@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use atakit_attestation::gpu::{CollateralBytes, NvidiaCollateral};
 use atakit_attestation::{BindingMode, SessionVerificationFailure, VerifiedSession};
+use atakit_attestation_client::gpu::{verify_session_gpu_at, GpuResult};
 use atakit_attestation_client::{
     prepare_portal_session_tls_verification, prepare_supplied_session_bundle, AttestationClient,
     ChainTrustSource, ChallengeBoundSessionEvidence, ExplicitTrustSource, PackTrustSource,
@@ -13,8 +15,7 @@ use atakit_attestation_client::{
 };
 use atakit_cvm_types::AppRef;
 use axum::body::{to_bytes, Body};
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::State;
 use axum::http::{header::CONTENT_TYPE, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -23,16 +24,19 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 
 use crate::config::{LoadedPack, TrustModeConfig, VerifierdConfig};
 use crate::destination::{PortalDestinationPolicy, PortalEndpoint, ResolvedPortalEndpoint};
 
-const MAX_VERIFY_REQUEST_BYTES: usize = 16 * 1024;
+const MAX_VERIFY_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_SESSION_BUNDLE_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONCURRENT_VERIFICATIONS: usize = 8;
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const VERIFICATION_TIMEOUT: Duration = Duration::from_secs(360);
 const VERIFIERD_REQUIRED_BINDING: Option<BindingMode> = None;
 const SUPPORTED_PLATFORMS: &[&str] = &[
+    "gcp-sev",
     "gcp-tdx",
     "gcp-sev-snp",
     "azure-tdx",
@@ -57,6 +61,10 @@ pub enum StartError {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerifyRequest {
+    #[serde(default)]
+    pub require_gpu: bool,
+    pub nvidia_collateral: Option<NvidiaCollateral>,
+    pub expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
     pub portal: PortalRequest,
     pub base_image: String,
     pub workload: String,
@@ -74,6 +82,10 @@ pub struct PortalRequest {
 pub struct VerifySessionBundleRequest {
     pub session_evidence: ChallengeBoundSessionEvidence,
     pub expected_challenge: String,
+    #[serde(default)]
+    pub require_gpu: bool,
+    pub nvidia_collateral: Option<NvidiaCollateral>,
+    pub expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
     pub base_image: String,
     pub workload: String,
 }
@@ -87,6 +99,7 @@ pub struct SessionPublicKeyResponse {
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifyResponse {
     pub verified: bool,
+    pub gpu: GpuResult,
     pub session_id: String,
     pub session_key_fingerprint: String,
     pub session_public_key: SessionPublicKeyResponse,
@@ -135,6 +148,8 @@ trait VerificationRunner: Send + Sync {
     async fn verify(
         &self,
         portal: &ResolvedPortalEndpoint,
+        expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
+        gpu: GpuRequest,
         base_image: AppRef,
         workload: AppRef,
         permit: OwnedSemaphorePermit,
@@ -144,10 +159,72 @@ trait VerificationRunner: Send + Sync {
         &self,
         session_evidence: ChallengeBoundSessionEvidence,
         expected_challenge: [u8; 32],
+        expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
+        gpu: GpuRequest,
         base_image: AppRef,
         workload: AppRef,
         permit: OwnedSemaphorePermit,
     ) -> Result<VerifyResponse, ApiError>;
+}
+
+struct GpuRequest {
+    required: bool,
+    supplied: Option<CollateralBytes>,
+    deadline: Instant,
+}
+impl GpuRequest {
+    fn new(
+        required: bool,
+        supplied: Option<NvidiaCollateral>,
+        deadline: Instant,
+    ) -> Result<Self, ApiError> {
+        if supplied.is_some() && !required {
+            return Err(ApiError::bad_request(
+                "nvidia_collateral requires require_gpu: true",
+            ));
+        }
+        let supplied = supplied
+            .map(|wire| wire.decode())
+            .transpose()
+            .map_err(|e| ApiError::bad_request(format!("invalid nvidia_collateral: {e:#}")))?;
+        Ok(Self {
+            required,
+            supplied,
+            deadline,
+        })
+    }
+    async fn finish(
+        self,
+        verification_time: std::time::SystemTime,
+        mut session: VerifiedSession,
+        mut sources: TrustProvenance,
+        base: [u8; 32],
+        workload: [u8; 32],
+    ) -> Result<VerifyResponse, ApiError> {
+        let gpu = verify_session_gpu_at(
+            &mut session,
+            &mut sources,
+            self.required,
+            self.supplied.as_ref(),
+            self.deadline,
+            verification_time,
+        )
+        .await
+        .map_err(|error| {
+            if Instant::now() >= self.deadline {
+                ApiError::timeout("GPU verification exceeded the total request deadline")
+            } else {
+                ApiError {
+                    status: StatusCode::UNPROCESSABLE_ENTITY,
+                    failure: atakit_attestation_client::gpu::verification_failure(
+                        std::mem::take(&mut session.checks),
+                        &error,
+                    ),
+                }
+            }
+        })?;
+        Ok(success_response(session, sources, base, workload, gpu))
+    }
 }
 
 enum RuntimeMode {
@@ -258,10 +335,7 @@ impl Verifierd {
         Router::new()
             .route("/v1/health", get(health))
             .route("/v1/config", get(get_config))
-            .route(
-                "/v1/verify",
-                post(verify).layer(DefaultBodyLimit::max(MAX_VERIFY_REQUEST_BYTES)),
-            )
+            .route("/v1/verify", post(verify))
             .route("/v1/verify-session-bundle", post(verify_session_bundle))
             .with_state(self.state.clone())
     }
@@ -285,6 +359,8 @@ impl VerificationRunner for RuntimeRunner {
     async fn verify(
         &self,
         portal: &ResolvedPortalEndpoint,
+        expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
+        gpu: GpuRequest,
         base_image: AppRef,
         workload: AppRef,
         permit: OwnedSemaphorePermit,
@@ -293,6 +369,7 @@ impl VerificationRunner for RuntimeRunner {
         let expected_workload_id = atakit_cvm_encoding::workload_id(&workload);
         let mode = self.session_verification_mode(&base_image, &workload)?;
         let request = PortalSessionVerificationRequest {
+            expected_gcp_instance,
             host: portal.host().to_string(),
             status_port: portal.port(),
             resolved_address: Some(portal.socket_address()),
@@ -300,7 +377,7 @@ impl VerificationRunner for RuntimeRunner {
             report_path: None,
             required_binding: VERIFIERD_REQUIRED_BINDING,
         };
-        let outcome = run_verification_worker(
+        run_verification_worker(
             permit,
             async move {
                 let prepared_tls = prepare_portal_session_tls_verification(request)
@@ -313,23 +390,30 @@ impl VerificationRunner for RuntimeRunner {
                     .map_err(ApiError::verification)?;
                 let parsed = fetched.parse().map_err(ApiError::verification)?;
                 let prepared = parsed.prepare().await.map_err(ApiError::verification)?;
-                prepared.verify().map_err(ApiError::verification)
+                let verification_time = std::time::SystemTime::now();
+                let outcome = prepared
+                    .verify_at(verification_time)
+                    .map_err(ApiError::verification)?;
+                gpu.finish(
+                    verification_time,
+                    outcome.session,
+                    outcome.portal_tls.trust_provenance().clone(),
+                    expected_base_image_id,
+                    expected_workload_id,
+                )
+                .await
             },
             "portal verification worker failed",
         )
-        .await?;
-        Ok(success_response(
-            outcome.session,
-            outcome.portal_tls.trust_provenance().clone(),
-            expected_base_image_id,
-            expected_workload_id,
-        ))
+        .await
     }
 
     async fn verify_session_bundle(
         &self,
         session_evidence: ChallengeBoundSessionEvidence,
         expected_challenge: [u8; 32],
+        expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
+        gpu: GpuRequest,
         base_image: AppRef,
         workload: AppRef,
         permit: OwnedSemaphorePermit,
@@ -337,29 +421,41 @@ impl VerificationRunner for RuntimeRunner {
         let expected_base_image_id = atakit_cvm_encoding::base_image_id(&base_image);
         let expected_workload_id = atakit_cvm_encoding::workload_id(&workload);
         let mode = self.session_verification_mode(&base_image, &workload)?;
-        let outcome = run_verification_worker(
+        run_verification_worker(
             permit,
             async move {
-                let prepared =
-                    prepare_supplied_session_bundle(SuppliedSessionBundleVerificationRequest {
-                        session_evidence,
-                        expected_challenge,
-                        mode,
-                        required_binding: VERIFIERD_REQUIRED_BINDING,
-                    })
-                    .await
+                let request = SuppliedSessionBundleVerificationRequest {
+                    session_evidence,
+                    expected_challenge,
+                    mode,
+                    required_binding: VERIFIERD_REQUIRED_BINDING,
+                };
+                let prepared = match expected_gcp_instance {
+                    Some(instance) => {
+                        atakit_attestation_client::prepare_gcp_sev_session_bundle(
+                            request, &instance,
+                        )
+                        .await
+                    }
+                    None => prepare_supplied_session_bundle(request).await,
+                }
+                .map_err(ApiError::bundle_verification)?;
+                let verification_time = std::time::SystemTime::now();
+                let outcome = prepared
+                    .verify_at(verification_time)
                     .map_err(ApiError::bundle_verification)?;
-                prepared.verify().map_err(ApiError::bundle_verification)
+                gpu.finish(
+                    verification_time,
+                    outcome.session,
+                    outcome.trust_provenance,
+                    expected_base_image_id,
+                    expected_workload_id,
+                )
+                .await
             },
             "session bundle verification worker failed",
         )
-        .await?;
-        Ok(success_response(
-            outcome.session,
-            outcome.trust_provenance,
-            expected_base_image_id,
-            expected_workload_id,
-        ))
+        .await
     }
 }
 
@@ -397,27 +493,34 @@ async fn get_config(State(state): State<Arc<AppState>>) -> Json<ConfigResponse> 
 
 async fn verify(
     State(state): State<Arc<AppState>>,
-    request: Result<Json<VerifyRequest>, JsonRejection>,
+    request: Request<Body>,
 ) -> Result<Json<VerifyResponse>, ApiError> {
-    let Json(request) = request.map_err(|error| {
-        ApiError::bad_request(format!("invalid POST /v1/verify JSON body: {error}"))
-    })?;
     let permit = state
         .verification_slots
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::busy("too many verifications are already running"))?;
-    let portal = PortalEndpoint::parse(&request.portal.host, request.portal.port)
-        .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    let base_image = request
-        .base_image
-        .parse::<AppRef>()
-        .map_err(|error| ApiError::bad_request(format!("invalid base_image: {error}")))?;
-    let workload = request
-        .workload
-        .parse::<AppRef>()
-        .map_err(|error| ApiError::bad_request(format!("invalid workload: {error}")))?;
-    let result = tokio::time::timeout(state.verification_timeout, async {
+    let deadline = Instant::now() + state.verification_timeout;
+    let result = tokio::time::timeout_at(deadline, async move {
+        let (permit, request, gpu) = read_request::<VerifyRequest>(
+            request,
+            permit,
+            MAX_VERIFY_REQUEST_BYTES,
+            "/v1/verify",
+            deadline,
+            |request| (request.require_gpu, request.nvidia_collateral.take()),
+        )
+        .await?;
+        let portal = PortalEndpoint::parse(&request.portal.host, request.portal.port)
+            .map_err(|error| ApiError::bad_request(error.to_string()))?;
+        let base_image = request
+            .base_image
+            .parse::<AppRef>()
+            .map_err(|error| ApiError::bad_request(format!("invalid base_image: {error}")))?;
+        let workload = request
+            .workload
+            .parse::<AppRef>()
+            .map_err(|error| ApiError::bad_request(format!("invalid workload: {error}")))?;
         let portal = state
             .portal_destination_policy
             .resolve(portal)
@@ -425,7 +528,14 @@ async fn verify(
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
         state
             .runner
-            .verify(&portal, base_image, workload, permit)
+            .verify(
+                &portal,
+                request.expected_gcp_instance,
+                gpu,
+                base_image,
+                workload,
+                permit,
+            )
             .await
     })
     .await
@@ -442,28 +552,17 @@ async fn verify_session_bundle(
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::busy("too many verifications are already running"))?;
-    let result = tokio::time::timeout(state.verification_timeout, async move {
-        require_json_content_type(&request)?;
-        let body = to_bytes(request.into_body(), MAX_SESSION_BUNDLE_REQUEST_BYTES)
-            .await
-            .map_err(|error| {
-                ApiError::bad_request(format!(
-                    "invalid POST /v1/verify-session-bundle JSON body: request body exceeds the {MAX_SESSION_BUNDLE_REQUEST_BYTES}-byte length limit: {error}"
-                ))
-            })?;
-        let (permit, request) = tokio::task::spawn_blocking(move || {
-            let request = serde_json::from_slice::<VerifySessionBundleRequest>(&body).map_err(
-                |error| {
-                    ApiError::bad_request(format!(
-                        "invalid POST /v1/verify-session-bundle JSON body: {error}"
-                    ))
-                },
-            );
-            (permit, request)
-        })
-        .await
-        .map_err(|_| ApiError::verification_message("session bundle JSON worker failed"))?;
-        let request = request?;
+    let deadline = Instant::now() + state.verification_timeout;
+    let result = tokio::time::timeout_at(deadline, async move {
+        let (permit, request, gpu) = read_request::<VerifySessionBundleRequest>(
+            request,
+            permit,
+            MAX_SESSION_BUNDLE_REQUEST_BYTES,
+            "/v1/verify-session-bundle",
+            deadline,
+            |request| (request.require_gpu, request.nvidia_collateral.take()),
+        )
+        .await?;
         let expected_challenge = decode_expected_challenge(&request.expected_challenge)?;
         let base_image = request
             .base_image
@@ -478,6 +577,8 @@ async fn verify_session_bundle(
             .verify_session_bundle(
                 request.session_evidence,
                 expected_challenge,
+                request.expected_gcp_instance,
+                gpu,
                 base_image,
                 workload,
                 permit,
@@ -489,7 +590,43 @@ async fn verify_session_bundle(
     result.map(Json)
 }
 
-fn require_json_content_type(request: &Request<Body>) -> Result<(), ApiError> {
+async fn read_request<T: serde::de::DeserializeOwned + Send + 'static>(
+    request: Request<Body>,
+    permit: OwnedSemaphorePermit,
+    limit: usize,
+    route: &'static str,
+    deadline: Instant,
+    gpu_options: impl FnOnce(&mut T) -> (bool, Option<NvidiaCollateral>) + Send + 'static,
+) -> Result<(OwnedSemaphorePermit, T, GpuRequest), ApiError> {
+    require_json_content_type(&request, route)?;
+    let body = tokio::time::timeout_at(
+        deadline.min(Instant::now() + BODY_READ_TIMEOUT),
+        to_bytes(request.into_body(), limit),
+    )
+    .await
+    .map_err(|_| ApiError::timeout("verification request body read timed out"))?
+    .map_err(|e| {
+        let cause = e.into_inner();
+        if cause.is::<http_body_util::LengthLimitError>() {
+            ApiError::request_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("invalid POST {route} JSON body: {limit}-byte length limit exceeded"),
+            )
+        } else {
+            ApiError::bad_request(format!("read POST {route} JSON body: {cause}"))
+        }
+    })?;
+    tokio::task::spawn_blocking(move || {
+        let mut request = serde_json::from_slice(&body)
+            .map_err(|e| ApiError::bad_request(format!("invalid POST {route} JSON body: {e}")))?;
+        let (required, supplied) = gpu_options(&mut request);
+        let gpu = GpuRequest::new(required, supplied, deadline)?;
+        Ok((permit, request, gpu))
+    })
+    .await
+    .map_err(|_| ApiError::verification_message("verification JSON worker failed"))?
+}
+fn require_json_content_type(request: &Request<Body>, route: &str) -> Result<(), ApiError> {
     let content_type = request
         .headers()
         .get(CONTENT_TYPE)
@@ -505,7 +642,7 @@ fn require_json_content_type(request: &Request<Body>) -> Result<(), ApiError> {
         Ok(())
     } else {
         Err(ApiError::bad_request(
-            "invalid POST /v1/verify-session-bundle JSON body: Content-Type must be application/json or application/*+json",
+            format!("invalid POST {route} JSON body: Content-Type must be application/json or application/*+json"),
         ))
     }
 }
@@ -537,9 +674,11 @@ fn success_response(
     sources: TrustProvenance,
     base_image_id: [u8; 32],
     workload_id: [u8; 32],
+    gpu: GpuResult,
 ) -> VerifyResponse {
     VerifyResponse {
         verified: true,
+        gpu,
         session_id: hex0x(&session.session_id),
         session_key_fingerprint: hex0x(&session.session_key_fingerprint),
         session_public_key: SessionPublicKeyResponse {
@@ -595,8 +734,12 @@ struct ApiError {
 
 impl ApiError {
     fn bad_request(message: impl Into<String>) -> Self {
+        Self::request_error(StatusCode::BAD_REQUEST, message)
+    }
+
+    fn request_error(status: StatusCode, message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::BAD_REQUEST,
+            status,
             failure: SessionVerificationFailure {
                 checks: Vec::new(),
                 errors: vec![message.into()],
@@ -743,6 +886,8 @@ mod tests {
         async fn verify(
             &self,
             _portal: &ResolvedPortalEndpoint,
+            _expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
+            _gpu: GpuRequest,
             _base_image: AppRef,
             _workload: AppRef,
             _permit: OwnedSemaphorePermit,
@@ -755,6 +900,8 @@ mod tests {
             &self,
             _session_evidence: ChallengeBoundSessionEvidence,
             _expected_challenge: [u8; 32],
+            _expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
+            _gpu: GpuRequest,
             _base_image: AppRef,
             _workload: AppRef,
             _permit: OwnedSemaphorePermit,
@@ -769,6 +916,8 @@ mod tests {
         async fn verify(
             &self,
             _portal: &ResolvedPortalEndpoint,
+            _expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
+            _gpu: GpuRequest,
             _base_image: AppRef,
             _workload: AppRef,
             _permit: OwnedSemaphorePermit,
@@ -780,6 +929,8 @@ mod tests {
             &self,
             _session_evidence: ChallengeBoundSessionEvidence,
             _expected_challenge: [u8; 32],
+            _expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
+            _gpu: GpuRequest,
             _base_image: AppRef,
             _workload: AppRef,
             _permit: OwnedSemaphorePermit,
@@ -793,6 +944,8 @@ mod tests {
         async fn verify(
             &self,
             _portal: &ResolvedPortalEndpoint,
+            _expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
+            _gpu: GpuRequest,
             _base_image: AppRef,
             _workload: AppRef,
             permit: OwnedSemaphorePermit,
@@ -818,6 +971,8 @@ mod tests {
             &self,
             _session_evidence: ChallengeBoundSessionEvidence,
             _expected_challenge: [u8; 32],
+            _expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
+            _gpu: GpuRequest,
             _base_image: AppRef,
             _workload: AppRef,
             _permit: OwnedSemaphorePermit,
@@ -831,6 +986,8 @@ mod tests {
         async fn verify(
             &self,
             _portal: &ResolvedPortalEndpoint,
+            _expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
+            _gpu: GpuRequest,
             _base_image: AppRef,
             _workload: AppRef,
             _permit: OwnedSemaphorePermit,
@@ -842,6 +999,8 @@ mod tests {
             &self,
             _session_evidence: ChallengeBoundSessionEvidence,
             _expected_challenge: [u8; 32],
+            _expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
+            _gpu: GpuRequest,
             _base_image: AppRef,
             _workload: AppRef,
             permit: OwnedSemaphorePermit,
@@ -864,7 +1023,7 @@ mod tests {
         }
     }
 
-    fn test_router(runner: Arc<CountingRunner>) -> Router {
+    fn test_router(runner: Arc<dyn VerificationRunner>) -> Router {
         let state = Arc::new(AppState {
             portal_destination_policy: PortalDestinationPolicy::portal_port_only(),
             verification_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFICATIONS)),
@@ -881,10 +1040,7 @@ mod tests {
         Router::new()
             .route("/v1/health", get(health))
             .route("/v1/config", get(get_config))
-            .route(
-                "/v1/verify",
-                post(verify).layer(DefaultBodyLimit::max(MAX_VERIFY_REQUEST_BYTES)),
-            )
+            .route("/v1/verify", post(verify))
             .route("/v1/verify-session-bundle", post(verify_session_bundle))
             .with_state(state)
     }
@@ -896,7 +1052,9 @@ mod tests {
         serde_json::json!({
             "session_evidence": {
                 "evidence_bundle": {
-                    "format": 2,
+                    "format": 3,
+                    "gpu_attestation": null,
+                    "provider_binding":null,
                     "binding": {
                         "mode": "local",
                         "chain_id": 0,
@@ -988,6 +1146,221 @@ mod tests {
             "base_image": format!("{publisher}/base:v1"),
             "workload": format!("{publisher}/workload:v1")
         })
+    }
+
+    #[tokio::test]
+    async fn supplied_nvidia_files_require_a_gpu_check_on_both_routes() {
+        let runner = Arc::new(CountingRunner {
+            calls: AtomicUsize::new(0),
+        });
+        for (route, mut body) in [
+            (
+                "/v1/verify",
+                serde_json::json!({"portal":{"host":"203.0.113.10","port":2024},"base_image":"x","workload":"x"}),
+            ),
+            (
+                "/v1/verify-session-bundle",
+                session_bundle_request_value(String::new()),
+            ),
+        ] {
+            body["nvidia_collateral"] = serde_json::json!({"driver_reference":"AA","vbios_reference":"AA","revocation_responses":[]});
+            let response = test_router(runner.clone())
+                .oneshot(
+                    Request::post(route)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let failure: SessionVerificationFailure =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert!(failure.errors[0].contains("requires require_gpu"));
+        }
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+    }
+
+    async fn post_json(
+        router: Router,
+        route: &str,
+        body: &serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = Request::post(route)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        (
+            response.status(),
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn invalid_nvidia_wire_data_returns_400_before_either_runner() {
+        let runner = Arc::new(CountingRunner {
+            calls: AtomicUsize::new(0),
+        });
+        for (route, mut body) in [
+            (
+                "/v1/verify",
+                serde_json::json!({"portal":{"host":"unresolvable.invalid","port":2024},"base_image":"x","workload":"x"}),
+            ),
+            (
+                "/v1/verify-session-bundle",
+                session_bundle_request_value(String::new()),
+            ),
+        ] {
+            body["require_gpu"] = true.into();
+            for (driver, responses) in [
+                ("AA==".into(), vec!["AA".into()]),
+                ("AA".into(), vec!["AA".into(); 17]),
+                ("AA".into(), vec!["A".repeat(10924)]),
+                ("A".repeat(87383), vec!["AA".into()]),
+                ("AA".into(), vec!["?".into()]),
+            ] {
+                body["nvidia_collateral"] = serde_json::json!({"driver_reference":driver,"vbios_reference":"AA","revocation_responses":responses});
+                let (status, failure) = post_json(test_router(runner.clone()), route, &body).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert!(
+                    failure["errors"][0].as_str().unwrap().contains("NVIDIA")
+                        || failure["errors"][0]
+                            .as_str()
+                            .unwrap()
+                            .contains("nvidia_collateral"),
+                    "{failure}"
+                );
+            }
+        }
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn explicit_mode_rejects_the_signed_g4_session_with_or_without_pin() {
+        use atakit_attestation_client::trust::files::TlsVerificationTrust;
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../atakit-attestation-client/testdata/synthetic-g4-sessions.json"
+        ))
+        .unwrap();
+        let root = fixture["root"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("---"))
+            .collect::<String>();
+        let root = base64::engine::general_purpose::STANDARD
+            .decode(root)
+            .unwrap();
+        let source = ExplicitTrustSource::new(
+            TlsVerificationTrust {
+                trust_anchors: atakit_attestation::TrustAnchors {
+                    gcp_roots: vec![root],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let runner = Arc::new(RuntimeRunner {
+            mode: RuntimeMode::Explicit {
+                source: Box::new(source),
+                measurement_policy: Box::new(atakit_attestation::MeasurementPolicy {
+                    source: "test".into(),
+                    pack: serde_json::from_value(fixture["measurements"].clone()).unwrap(),
+                }),
+                base_image: fixture["base"].as_str().unwrap().parse().unwrap(),
+                workload_pcr23_sha256: [0x55; 32],
+                workload_pcr23_sha384: [0x66; 48],
+            },
+        });
+        let sample = &fixture["samples"][0];
+        for pin in [
+            serde_json::Value::Null,
+            serde_json::json!({"project":"p","zone":"z","instance_id":1}),
+        ] {
+            let body = serde_json::json!({"base_image":fixture["base"],"workload":fixture["workload"],"session_evidence":{"evidence_bundle":sample["session"],"request_binding":sample["request_binding"]},"expected_challenge":sample["request_binding"]["challenge"],"expected_gcp_instance":pin});
+            let (status, result) = post_json(
+                test_router(runner.clone()),
+                "/v1/verify-session-bundle",
+                &body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
+            let failed: Vec<_> = result["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c["valid"] == false)
+                .map(|c| c["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(failed, ["workload-platform-profile"]);
+        }
+    }
+
+    // Supply an already verified session at the runner boundary so the replay tests
+    // exercise the real GPU verifier and HTTP response without a running Portal.
+    struct GpuSessionRunner(VerifiedSession);
+    #[async_trait]
+    impl VerificationRunner for GpuSessionRunner {
+        async fn verify(
+            &self,
+            _: &ResolvedPortalEndpoint,
+            _: Option<atakit_attestation::GcpInstanceIdentity>,
+            gpu: GpuRequest,
+            _: AppRef,
+            _: AppRef,
+            _: OwnedSemaphorePermit,
+        ) -> Result<VerifyResponse, ApiError> {
+            gpu.finish(
+                std::time::UNIX_EPOCH + Duration::from_secs(1796220000),
+                self.0.clone(),
+                TrustProvenance::default(),
+                [0; 32],
+                [0; 32],
+            )
+            .await
+        }
+        async fn verify_session_bundle(
+            &self,
+            _: ChallengeBoundSessionEvidence,
+            _: [u8; 32],
+            _: Option<atakit_attestation::GcpInstanceIdentity>,
+            gpu: GpuRequest,
+            _: AppRef,
+            _: AppRef,
+            _: OwnedSemaphorePermit,
+        ) -> Result<VerifyResponse, ApiError> {
+            gpu.finish(
+                std::time::UNIX_EPOCH + Duration::from_secs(1796220000),
+                self.0.clone(),
+                TrustProvenance::default(),
+                [0; 32],
+                [0; 32],
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn required_gpu_failure_preserves_successful_session_checks() {
+        let mut body = session_bundle_request_value(String::new());
+        body["require_gpu"] = true.into();
+        let (status, result) = post_json(
+            test_router(Arc::new(GpuSessionRunner(verified_session()))),
+            "/v1/verify-session-bundle",
+            &body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(result["checks"][0]["name"], "request-binding");
+        assert_eq!(result["checks"][0]["valid"], true);
+        assert_eq!(result["checks"][1]["name"], "gpu-verification");
+        assert_eq!(result["checks"][1]["valid"], false);
+        assert_eq!(result["checks"][1]["detail"], result["errors"][0]);
     }
 
     #[test]
@@ -1123,7 +1496,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
         let failure: SessionVerificationFailure = serde_json::from_slice(&body).unwrap();
         assert!(failure.errors[0].contains("length limit"), "{failure:?}");
@@ -1266,6 +1639,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_body_stream_error_reports_the_read_failure() {
+        let runner = Arc::new(CountingRunner {
+            calls: AtomicUsize::new(0),
+        });
+        let body = Body::from_stream(futures_util::stream::iter([Err::<axum::body::Bytes, _>(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "connection reset"),
+        )]));
+        let response = test_router(runner.clone())
+            .oneshot(
+                Request::post("/v1/verify")
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let failure: SessionVerificationFailure = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            failure.errors,
+            ["read POST /v1/verify JSON body: connection reset"]
+        );
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn an_oversized_request_uses_the_session_failure_shape() {
         let runner = Arc::new(CountingRunner {
             calls: AtomicUsize::new(0),
@@ -1283,7 +1683,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
         let failure: SessionVerificationFailure = serde_json::from_slice(&body).unwrap();
         assert!(failure.errors[0].contains("length limit"), "{failure:?}");
@@ -1354,7 +1754,6 @@ mod tests {
         });
         let response = Router::new()
             .route("/v1/verify", post(verify))
-            .layer(DefaultBodyLimit::max(MAX_VERIFY_REQUEST_BYTES))
             .with_state(state)
             .oneshot(
                 Request::post("/v1/verify")
@@ -1368,6 +1767,65 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_routes_time_out_a_stalled_body_after_thirty_seconds() {
+        let runner = Arc::new(CountingRunner {
+            calls: AtomicUsize::new(0),
+        });
+        for route in ["/v1/verify", "/v1/verify-session-bundle"] {
+            let stream =
+                futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
+            let request = Request::post(route)
+                .header("content-type", "application/json")
+                .body(Body::from_stream(stream))
+                .unwrap();
+            let start = Instant::now();
+            let response = test_router(runner.clone()).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(start.elapsed(), Duration::from_secs(30));
+        }
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn live_request_deadline_bounds_body_read_and_releases_the_slot() {
+        let slots = Arc::new(Semaphore::new(1));
+        let state = Arc::new(AppState {
+            portal_destination_policy: PortalDestinationPolicy::portal_port_only(),
+            verification_slots: slots.clone(),
+            verification_timeout: Duration::from_millis(20),
+            runner: Arc::new(PendingRunner),
+            config: ConfigResponse {
+                trust_mode: "explicit".into(),
+                portal_allowed_ports: vec![2024],
+                portal_allowed_cidrs: None,
+                packs: vec![],
+                supported_platforms: vec![],
+            },
+        });
+        let router = Router::new()
+            .route("/v1/verify", post(verify))
+            .with_state(state);
+        let stalled = Body::from_stream(futures_util::stream::pending::<
+            Result<axum::body::Bytes, std::io::Error>,
+        >());
+        let request = Request::post("/v1/verify")
+            .header("content-type", "application/json")
+            .body(stalled)
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(slots.available_permits(), 1);
+        let request = Request::post("/v1/verify")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(
+            router.oneshot(request).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]
@@ -1391,7 +1849,6 @@ mod tests {
         );
         let response = Router::new()
             .route("/v1/verify", post(verify))
-            .layer(DefaultBodyLimit::max(MAX_VERIFY_REQUEST_BYTES))
             .with_state(state)
             .oneshot(
                 Request::post("/v1/verify")
@@ -1427,10 +1884,7 @@ mod tests {
         });
         let router = Router::new()
             .route("/v1/health", get(health))
-            .route(
-                "/v1/verify",
-                post(verify).layer(DefaultBodyLimit::max(MAX_VERIFY_REQUEST_BYTES)),
-            )
+            .route("/v1/verify", post(verify))
             .with_state(state);
         let publisher = format!("0x{}", "11".repeat(32));
         let body = format!(
@@ -1604,9 +2058,9 @@ mod tests {
         assert_ne!(caller_thread, worker_thread);
     }
 
-    #[test]
-    fn success_response_contains_the_verified_session_key_and_binding() {
-        let session = VerifiedSession {
+    fn verified_session() -> VerifiedSession {
+        VerifiedSession {
+            gpu_evidence: None,
             session_id: [0x11; 32],
             session_key_fingerprint: [0x22; 32],
             session_key_type_id: 3,
@@ -1615,10 +2069,30 @@ mod tests {
             binding_chain_id: 560_048,
             binding_registry: [0x44; 20],
             attestation_mode: atakit_attestation::SessionAttestationMode::Hardware,
-            checks: Vec::new(),
-        };
-        let response =
-            success_response(session, TrustProvenance::default(), [0x55; 32], [0x66; 32]);
+            checks: vec![atakit_attestation::SessionVerificationCheck {
+                name: "request-binding".into(),
+                valid: true,
+                detail: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn success_response_contains_the_verified_session_key_and_binding() {
+        let session = verified_session();
+        let response = success_response(
+            session,
+            TrustProvenance::default(),
+            [0x55; 32],
+            [0x66; 32],
+            GpuResult {
+                status: "not_supplied",
+                driver_reference: None,
+                vbios_reference: None,
+                driver_reference_tag_id: None,
+                vbios_reference_tag_id: None,
+            },
+        );
 
         assert!(response.verified);
         assert_eq!(response.session_public_key.type_id, 3);

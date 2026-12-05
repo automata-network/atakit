@@ -42,12 +42,14 @@ impl PlatformKind {
 pub enum CcType {
     #[default]
     SevSnp,
+    Sev,
     Tdx,
 }
 
 impl std::fmt::Display for CcType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            CcType::Sev => write!(f, "SEV"),
             CcType::SevSnp => write!(f, "SEV_SNP"),
             CcType::Tdx => write!(f, "TDX"),
         }
@@ -58,10 +60,11 @@ impl std::str::FromStr for CcType {
     type Err = CloudError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
+            "SEV" => Ok(CcType::Sev),
             "SEV_SNP" => Ok(CcType::SevSnp),
             "TDX" => Ok(CcType::Tdx),
             other => Err(CloudError::Config {
-                message: format!("unknown CC type '{other}', expected SEV_SNP or TDX"),
+                message: format!("unknown CC type '{other}', expected SEV, SEV_SNP or TDX"),
             }),
         }
     }
@@ -72,20 +75,21 @@ impl CcType {
     pub fn min_cpu_platform(&self) -> Option<&str> {
         match self {
             CcType::SevSnp => Some("AMD Milan"),
-            CcType::Tdx => None,
+            CcType::Tdx | CcType::Sev => None,
         }
     }
 }
 
 /// GCE `--guest-os-features` flag for image registration.
 ///
-/// For now every image is registered as dual-capable (SEV-SNP + TDX)
-/// regardless of the configured CC types — GCP accepts both capability
-/// flags on a single image. `SEV_CAPABLE` (plain SEV) is intentionally
-/// omitted: only SEV-SNP is supported.
-pub fn guest_os_features_for(_cc_types: &[CcType]) -> String {
-    "--guest-os-features=UEFI_COMPATIBLE,SEV_SNP_CAPABLE,TDX_CAPABLE,GVNIC,VIRTIO_SCSI_MULTIQUEUE"
-        .to_string()
+/// Keep the existing TDX and SEV-SNP image capabilities. Add plain SEV only
+/// when requested, so existing registration requests retain their features.
+pub fn guest_os_features_for(cc_types: &[CcType]) -> String {
+    let mut features = "--guest-os-features=UEFI_COMPATIBLE,SEV_SNP_CAPABLE,TDX_CAPABLE,GVNIC,VIRTIO_SCSI_MULTIQUEUE".to_owned();
+    if cc_types.contains(&CcType::Sev) {
+        features.push_str(",SEV_CAPABLE");
+    }
+    features
 }
 
 /// Per-image registration config in `[cloud.images]`.
@@ -211,6 +215,9 @@ pub struct CloudTargetDefaults {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CloudTarget {
+    /// Request GCP Spot provisioning for this target.
+    #[serde(default)]
+    pub spot: bool,
     /// Azure availability zone within the provider's region, for example "1".
     #[serde(default)]
     pub availability_zone: Option<String>,
@@ -303,7 +310,9 @@ impl CloudTarget {
 pub fn infer_cc_type(platform: PlatformKind, vmtype: &str) -> Result<CcType, CloudError> {
     match platform {
         PlatformKind::Gcp => {
-            if vmtype.starts_with("n2d-standard-") {
+            if vmtype == "g4-standard-48" {
+                Ok(CcType::Sev)
+            } else if vmtype.starts_with("n2d-standard-") {
                 Ok(CcType::SevSnp)
             } else if vmtype.starts_with("c3-standard-") || vmtype.starts_with("c4-standard-") {
                 Ok(CcType::Tdx)
@@ -311,7 +320,7 @@ pub fn infer_cc_type(platform: PlatformKind, vmtype: &str) -> Result<CcType, Clo
                 Err(CloudError::Config {
                     message: format!(
                         "cannot infer CC type from machine type '{vmtype}'. \
-                         Use 'n2d-standard-*' (SEV-SNP), 'c3-standard-*' or \
+                         Use 'g4-standard-48' (SEV), 'n2d-standard-*' (SEV-SNP), 'c3-standard-*' or \
                          'c4-standard-*' (TDX)."
                     ),
                 })
@@ -364,7 +373,7 @@ const GCP_SNP_ZONES: &[&str] = &[
     "europe-west3-a",
     "europe-west3-b",
     "europe-west3-c",
-    "europe-west4-a",
+    "us-central1-a",
     "europe-west4-b",
     "europe-west4-c",
     "us-central1-a",
@@ -376,7 +385,7 @@ const GCP_TDX_ZONES: &[&str] = &[
     "asia-southeast1-a",
     "asia-southeast1-b",
     "asia-southeast1-c",
-    "europe-west4-a",
+    "us-central1-a",
     "europe-west4-b",
     "europe-west4-c",
     "us-central1-a",
@@ -454,7 +463,7 @@ const GCP_C3_SIZES: &[&str] = &["4", "8", "22", "44", "88", "176"];
 const GCP_C3_LSSD_TDX_ZONES: &[&str] = &[
     "asia-southeast1-a",
     "asia-southeast1-b",
-    "europe-west4-a",
+    "us-central1-a",
     "europe-west4-b",
     "southamerica-east1-a",
     "us-central1-a",
@@ -476,7 +485,7 @@ const GCP_C4_TDX_ZONES: &[&str] = &[
     "europe-west1-b",
     "europe-west3-a",
     "europe-west3-b",
-    "europe-west4-a",
+    "us-central1-a",
     "europe-west4-b",
     "us-central1-a",
     "us-central1-b",
@@ -506,6 +515,9 @@ pub fn validate_target(
     let err = |msg: String| CloudError::Config {
         message: format!("target '{target_name}': {msg}"),
     };
+    if target.spot && provider.platform != PlatformKind::Gcp {
+        return Err(err("spot requires a GCP target".into()));
+    }
     if let Some(zone) = target.availability_zone.as_deref() {
         if provider.platform != PlatformKind::Azure || !matches!(zone, "1" | "2" | "3") {
             return Err(err(
@@ -534,7 +546,12 @@ pub fn validate_target(
 
     match provider.platform {
         PlatformKind::Gcp => {
-            if let Some(size) = target.vmtype.strip_prefix("n2d-standard-") {
+            if target.vmtype == "g4-standard-48" {
+                // GCP preflight checks availability with machineTypes.get in the target zone.
+                if provider.region.is_empty() {
+                    return Err(err("G4 requires a GCP zone".into()));
+                }
+            } else if let Some(size) = target.vmtype.strip_prefix("n2d-standard-") {
                 if !GCP_N2D_SIZES.contains(&size) {
                     return Err(err(format!(
                         "unsupported GCP machine type '{}'. \
@@ -589,7 +606,7 @@ pub fn validate_target(
             } else {
                 return Err(err(format!(
                     "unsupported GCP machine type '{}'. \
-                     Use 'n2d-standard-*' (SEV-SNP), 'c3-standard-*' or 'c4-standard-*' (TDX). \
+                     Use 'g4-standard-48' (SEV), 'n2d-standard-*' (SEV-SNP), 'c3-standard-*' or 'c4-standard-*' (TDX). \
                      Reference: https://cloud.google.com/compute/docs/general-purpose-machines#n2d_machine_types \
                      Reference: https://cloud.google.com/compute/docs/general-purpose-machines#c3_machine_types",
                     target.vmtype
@@ -735,6 +752,7 @@ mod tests {
 
     fn make_target(vmtype: &str) -> CloudTarget {
         CloudTarget {
+            spot: false,
             availability_zone: None,
             boot_disk: Default::default(),
             disks: Default::default(),
@@ -1350,6 +1368,23 @@ mod tests {
         "--guest-os-features=UEFI_COMPATIBLE,SEV_SNP_CAPABLE,TDX_CAPABLE,GVNIC,VIRTIO_SCSI_MULTIQUEUE";
 
     #[test]
+    fn g4_selects_plain_sev_and_requires_the_confidential_shape() {
+        let provider = make_provider(PlatformKind::Gcp, "us-central1-a");
+        let mut target = make_target("g4-standard-48");
+        target.spot = true;
+        assert!(validate_target(&target, &provider, "g4").is_ok());
+        assert_eq!(
+            target.resolved_cc_type(PlatformKind::Gcp).unwrap(),
+            CcType::Sev
+        );
+        target.cc_type = Some(CcType::SevSnp);
+        assert!(validate_target(&target, &provider, "g4").is_err());
+        target.vmtype = "g4-standard-24".into();
+        target.cc_type = None;
+        assert!(validate_target(&target, &provider, "g4").is_err());
+    }
+
+    #[test]
     fn guest_os_features_always_dual_capable() {
         // Every image is dual-capable regardless of configured CC types.
         assert_eq!(guest_os_features_for(&[CcType::SevSnp]), EXPECTED_FEATURES);
@@ -1361,8 +1396,8 @@ mod tests {
     }
 
     #[test]
-    fn guest_os_features_omits_plain_sev() {
-        // Only SEV-SNP is supported; plain SEV must not be advertised.
+    fn plain_sev_image_capability_requires_a_request() {
+        assert!(guest_os_features_for(&[CcType::Sev]).ends_with(",SEV_CAPABLE"));
         assert!(!guest_os_features_for(&[CcType::SevSnp]).contains("SEV_CAPABLE"));
     }
 
@@ -1407,7 +1442,7 @@ mod tests {
 
     #[test]
     fn cc_type_display_roundtrip() {
-        for cc in [CcType::SevSnp, CcType::Tdx] {
+        for cc in [CcType::SevSnp, CcType::Tdx, CcType::Sev] {
             assert_eq!(cc.to_string().parse::<CcType>().unwrap(), cc);
         }
     }

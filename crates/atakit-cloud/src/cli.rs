@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand};
 
 /// Cloud deployment subcommand.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub enum CloudCommand {
     /// Replace owner-provided files on the next VM reboot
@@ -42,6 +43,8 @@ pub enum CloudCommand {
     /// Verify current session evidence without deployment policy or a transaction
     #[command(arg_required_else_help = true)]
     VerifySession(VerifySessionArgs),
+    /// Collect public NVIDIA reference files and OCSP responses without verifying the peer.
+    NvidiaCollateral(NvidiaCollateralArgs),
     /// Create, rotate, renew, recover, or inspect portal sessions
     #[command(subcommand)]
     Session(SessionCommand),
@@ -152,11 +155,18 @@ pub struct DeployArgs {
     pub check_only: bool,
 
     /// Erase and initialize every disk declared by the workload (never the boot disk)
-    #[arg(long, conflicts_with_all = ["disk_setup", "image_only"])]
+    #[arg(long, conflicts_with_all = ["disk_setup", "image_only", "attach_disk"])]
     pub overwrite_all_disks: bool,
     /// Authorize one-time disk initialization: NAME=create (rejects detected disk metadata; may erase raw data) or NAME=overwrite (erases detected formats too)
     #[arg(long = "disk-setup", value_name = "NAME=ACTION")]
     pub disk_setup: Vec<String>,
+    /// Attach an existing cloud disk to a declared workload disk instead of creating a new one: NAME=DISK (never auto-formatted or deleted on destroy)
+    #[arg(
+        long = "attach-disk",
+        value_name = "NAME=DISK",
+        conflicts_with_all = ["overwrite_all_disks", "image_only"]
+    )]
+    pub attach_disk: Vec<String>,
     /// Workload source: name:version (store ref), path to .atawl file, or omit for dir mode
     pub source: Option<String>,
 
@@ -194,7 +204,7 @@ pub struct DeployArgs {
     #[arg(long)]
     pub force_image: bool,
 
-    /// CC types for image registration (comma-separated: SEV_SNP,TDX).
+    /// CC types for image registration (comma-separated: SEV,SEV_SNP,TDX).
     /// Overrides [cloud.images] lookup. Default: inferred from vmtype.
     #[arg(long, value_delimiter = ',')]
     pub cc_types: Vec<String>,
@@ -515,7 +525,7 @@ pub struct CloudImageUploadArgs {
     #[arg(long)]
     pub force: bool,
 
-    /// CC types for image registration (comma-separated: SEV_SNP,TDX).
+    /// CC types for image registration (comma-separated: SEV,SEV_SNP,TDX).
     /// Overrides [cloud.images] lookup.
     #[arg(long, value_delimiter = ',')]
     pub cc_types: Vec<String>,
@@ -726,6 +736,14 @@ pub struct InitArgs {
 /// Arguments for `cloud verify-session`.
 #[derive(Args)]
 pub struct VerifySessionArgs {
+    #[command(flatten)]
+    pub trust_pack: TrustPackArgs,
+    /// Require a verified NVIDIA report bound to this session and challenge.
+    #[arg(long)]
+    pub require_gpu: bool,
+    /// Use only the NVIDIA collateral in this JSON file.
+    #[arg(long, requires = "require_gpu", value_name = "PATH")]
+    pub nvidia_collateral: Option<PathBuf>,
     /// Optional local deployment name (or target/instance) used only to fill
     /// missing subject identity fields.
     pub instance: Option<String>,
@@ -752,6 +770,21 @@ pub struct VerifySessionArgs {
 
     #[command(flatten)]
     pub verification: SessionVerificationArgs,
+}
+
+#[derive(Args)]
+pub struct NvidiaCollateralArgs {
+    #[arg(required_unless_present = "host", conflicts_with = "host")]
+    pub instance: Option<String>,
+    #[arg(long, required_unless_present = "instance")]
+    pub host: Option<String>,
+    #[arg(long, requires = "instance")]
+    pub target: Option<String>,
+    #[arg(long)]
+    pub status_port: Option<u16>,
+    /// New file for the collected collateral. An existing path is refused.
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
 }
 
 /// Observe an existing request or submit a recorded, never-sent initialization.
@@ -786,7 +819,7 @@ pub struct DiagnoseArgs {
     pub verification: SessionVerificationArgs,
 }
 
-/// Signed packs selected by cloud deploy and retained for initialization resume.
+/// Signed packs used for workload deployment and session verification.
 #[derive(Args, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct TrustPackArgs {
@@ -1282,6 +1315,88 @@ mod tests {
     }
 
     #[test]
+    fn nvidia_collateral_commands_require_a_subject_and_explicit_gpu_verification() {
+        assert!(TestCli::try_parse_from([
+            "test",
+            "verify-session",
+            "vm",
+            "--nvidia-collateral",
+            "files.json"
+        ])
+        .is_err());
+        assert!(TestCli::try_parse_from([
+            "test",
+            "verify-session",
+            "vm",
+            "--require-gpu",
+            "--nvidia-collateral",
+            "files.json"
+        ])
+        .is_ok());
+        assert!(TestCli::try_parse_from([
+            "test",
+            "nvidia-collateral",
+            "vm",
+            "--out",
+            "files.json"
+        ])
+        .is_ok());
+        assert!(TestCli::try_parse_from([
+            "test",
+            "nvidia-collateral",
+            "--host",
+            "example.org",
+            "--out",
+            "files.json"
+        ])
+        .is_ok());
+        assert!(
+            TestCli::try_parse_from(["test", "nvidia-collateral", "--out", "files.json"]).is_err()
+        );
+        assert!(TestCli::try_parse_from([
+            "test",
+            "nvidia-collateral",
+            "vm",
+            "--host",
+            "example.org",
+            "--out",
+            "files.json"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn verify_session_requires_both_signed_packs_and_their_publishers() {
+        let argv = [
+            "test",
+            "verify-session",
+            "vm",
+            "--require-gpu",
+            "--workload-trust-pack",
+            "workload.atatp",
+            "--workload-publisher-key",
+            "aa",
+            "--collateral-trust-pack",
+            "collateral.atatp",
+            "--collateral-publisher-key",
+            "bb",
+        ];
+        let CloudCommand::VerifySession(args) = TestCli::try_parse_from(argv).unwrap().command
+        else {
+            panic!("expected verify-session");
+        };
+        assert_eq!(
+            args.trust_pack.workload_trust_pack,
+            Some("workload.atatp".into())
+        );
+        for start in [4, 6, 8, 10] {
+            let mut incomplete = argv.to_vec();
+            incomplete.drain(start..start + 2);
+            assert!(TestCli::try_parse_from(incomplete).is_err());
+        }
+    }
+
+    #[test]
     fn verify_session_accepts_repeatable_manual_azure_maa_keys() {
         let cli = TestCli::try_parse_from([
             "test",
@@ -1573,6 +1688,52 @@ mod tests {
             "gcp-tdx",
             "--image-only",
             "--overwrite-all-disks"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn attach_disk_parses_repeatably_and_conflicts_with_overwrite_all_and_image_only() {
+        let cli = TestCli::try_parse_from([
+            "test",
+            "deploy",
+            "workload:v1",
+            "--target",
+            "gcp-g4",
+            "--attach-disk",
+            "models=shared-models",
+            "--attach-disk",
+            "cache=shared-cache",
+        ])
+        .unwrap();
+        let CloudCommand::Deploy(args) = cli.command else {
+            panic!("expected deploy");
+        };
+        assert_eq!(
+            args.attach_disk,
+            vec!["models=shared-models", "cache=shared-cache"]
+        );
+
+        assert!(TestCli::try_parse_from([
+            "test",
+            "deploy",
+            "workload:v1",
+            "--target",
+            "gcp-g4",
+            "--attach-disk",
+            "models=disk1",
+            "--overwrite-all-disks"
+        ])
+        .is_err());
+
+        assert!(TestCli::try_parse_from([
+            "test",
+            "deploy",
+            "--target",
+            "gcp-g4",
+            "--image-only",
+            "--attach-disk",
+            "models=disk1"
         ])
         .is_err());
     }

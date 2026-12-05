@@ -48,24 +48,41 @@ fn check_manifest_measurement_pins(
     Ok(())
 }
 
+fn match_saved_manifest(
+    archive: &std::path::Path,
+    expected_digest: &str,
+    fetched: &str,
+) -> Result<()> {
+    let saved = super::disk::saved_archive(archive, expected_digest)?;
+    anyhow::ensure!(
+        saved.manifest_hash == fetched,
+        "Portal manifest differs from the saved deployment archive"
+    );
+    Ok(())
+}
+
 pub async fn run(command: UnmeasuredDataCommand, env: &Env, config: &Config) -> Result<()> {
     let (args, operation, update) = match &command {
         UnmeasuredDataCommand::Update(a) => (&a.instance, "update", Some(a)),
         UnmeasuredDataCommand::Status(a) => (a, "status", None),
         UnmeasuredDataCommand::Discard(a) => (a, "discard", None),
     };
-    let access = super::session_access::resolve_disk_unlock_access(
+    let access = super::session_access::resolve_portal_target(
         &args.instance,
         args.target.as_deref(),
         &args.verification,
         env,
         config,
+        true,
     )
     .await?;
-    if access.verified_tls.manual_override().is_some() {
+    // Fetch the manifest over a read-only, attested connection. Only the
+    // connection verified with the manifest policy may carry owner requests.
+    let manifest_tls = access.verify_tls(&args.verification, env, None).await?;
+    if manifest_tls.manual_override().is_some() {
         bail!("unmeasured-data requires verified Portal TLS without a manual override");
     }
-    let client = access.verified_tls.client();
+    let client = manifest_tls.client();
     let host = if access.host.contains(':') {
         format!("[{}]", access.host)
     } else {
@@ -88,8 +105,7 @@ pub async fn run(command: UnmeasuredDataCommand, env: &Env, config: &Config) -> 
     // This runs for --check/status/discard too, before collecting files or signing.
     check_manifest_measurement_pins(
         &args.verification,
-        access
-            .verified_tls
+        manifest_tls
             .authority_kind()
             .context("verified Portal TLS has no verification authority")?,
         &inspected.pcr23_sha256,
@@ -127,6 +143,26 @@ pub async fn run(command: UnmeasuredDataCommand, env: &Env, config: &Config) -> 
     if workload_status["state"] != "Failed" {
         super::disk::check_inspected_workload_measurement(client, &base, &inspected).await?;
     }
+    // Explicit PCR23 pins were checked above. Otherwise the saved deployment
+    // authenticates the plain-SEV manifest, including when Failed resets PCR23.
+    if manifest_tls.identity().gcp_instance.is_some()
+        && super::session_access::trusted_workload_pcr23(&args.verification)?.is_none()
+    {
+        match_saved_manifest(
+            std::path::Path::new(&access.state.archive_path),
+            &access.state.archive_hash,
+            &inspected.manifest_hash,
+        )?;
+    }
+    let delivery_tls = access
+        .verify_tls(&args.verification, env, Some(&inspected))
+        .await?;
+    anyhow::ensure!(
+        delivery_tls.manual_override().is_none()
+            && delivery_tls.identity().cert_sha256 == manifest_tls.identity().cert_sha256,
+        "Portal TLS identity changed after manifest verification"
+    );
+    let client = delivery_tls.client();
     let policy = data::Policy::from_manifest(&bytes).map_err(anyhow::Error::msg)?;
     let mut archive = None;
     let mut preview = None;
@@ -208,7 +244,7 @@ pub async fn run(command: UnmeasuredDataCommand, env: &Env, config: &Config) -> 
         ),
     };
     let authorization = serde_json::to_vec(&authorization)?;
-    let fingerprint = hex::encode(access.verified_tls.identity().cert_sha256);
+    let fingerprint = hex::encode(delivery_tls.identity().cert_sha256);
     let (signature, recovery) = key.sign_prehash_recoverable(&data::request_digest(
         &fingerprint,
         operation,
@@ -299,6 +335,21 @@ pub async fn run(command: UnmeasuredDataCommand, env: &Env, config: &Config) -> 
 mod tests {
     use super::*;
 
+    #[test]
+    fn changing_the_platform_opt_in_changes_the_authenticated_manifest() {
+        let archive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/resume-no-gcp-sev.atawl");
+        let bytes = std::fs::read(&archive).unwrap();
+        let expected = hex::encode(Sha256::digest(&bytes));
+        let saved = atakit_workload::inspect_workload_archive_bytes(&bytes).unwrap();
+        match_saved_manifest(&archive, &expected, &saved.manifest_hash).unwrap();
+        assert!(match_saved_manifest(&archive, &"00".repeat(32), &saved.manifest_hash).is_err());
+        let mut changed: serde_json::Value = serde_json::from_str(&saved.manifest_raw).unwrap();
+        changed["config"]["attributes"][atakit_core::tee_attributes::PLATFORM_PROFILES_ALLOWED] =
+            serde_json::json!(["gcp-sev"]);
+        let fetched = atakit_workload::inspect::inspect_manifest_json(changed.to_string()).unwrap();
+        assert!(match_saved_manifest(&archive, &expected, &fetched.manifest_hash).is_err());
+    }
     fn pins() -> SessionVerificationArgs {
         SessionVerificationArgs {
             trusted_workload_pcr23_sha256: Some(format!("0x{}", "ab".repeat(32))),

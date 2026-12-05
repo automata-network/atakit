@@ -212,6 +212,7 @@ fn spec(kind: &str) -> crate::DiskSpec {
         size_gb: 8,
         disk_type: kind.into(),
         performance: None,
+        existing: false,
     }
 }
 fn volume(id: &str) -> Value {
@@ -1321,6 +1322,7 @@ async fn all_providers_resume_saved_resources_and_second_resume_only_checks() {
                         "zone".into(),
                     )),
                     DeployStep::CreateInstance {
+                        spot: false,
                         boot_disk_performance: None,
                         instance_name: "vm".into(),
                         machine_type: "n2d-standard-2".into(),

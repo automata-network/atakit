@@ -22,7 +22,7 @@ pub mod unmeasured_data;
 pub mod verify_session;
 
 use std::collections::BTreeMap;
-use std::io::{Read, Seek};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1152,33 +1152,43 @@ pub(crate) fn resolve_workload(
 fn inspect_workload_archive_snapshot(
     archive_path: &Path,
 ) -> Result<(atakit_workload::InspectResult, [u8; 32], u64)> {
-    let mut file = std::fs::File::open(archive_path)
-        .with_context(|| format!("failed to open archive {}", archive_path.display()))?;
-    let archive_size_bytes = file
-        .metadata()
-        .with_context(|| {
-            format!(
-                "failed to read archive metadata for {}",
-                archive_path.display()
-            )
-        })?
-        .len();
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 1024 * 1024];
-    loop {
-        let count = file
-            .read(&mut buffer)
-            .with_context(|| format!("failed to hash archive {}", archive_path.display()))?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
+    struct ArchiveReader {
+        file: std::fs::File,
+        hash: Sha256,
+        size: u64,
     }
-    let archive_sha256 = hasher.finalize().into();
-    file.rewind()
-        .with_context(|| format!("failed to rewind archive {}", archive_path.display()))?;
-    let inspection = atakit_workload::inspect_workload_archive_reader(file)?;
-    Ok((inspection, archive_sha256, archive_size_bytes))
+    impl Read for ArchiveReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.file.read(buffer)?;
+            self.hash.update(&buffer[..count]);
+            self.size += count as u64;
+            Ok(count)
+        }
+    }
+    let file = std::fs::File::open(archive_path)
+        .with_context(|| format!("failed to open archive {}", archive_path.display()))?;
+    let mut reader = ArchiveReader {
+        file,
+        hash: Sha256::new(),
+        size: 0,
+    };
+    let inspection = atakit_workload::inspect_workload_archive_reader(&mut reader)?;
+    // The tar decoder can stop before the last compressed byte. The deployment
+    // digest and length cover the entire file, including any trailing bytes.
+    std::io::copy(&mut reader, &mut std::io::sink())?;
+    Ok((inspection, reader.hash.finalize().into(), reader.size))
+}
+
+#[test]
+fn inspected_archive_hash_and_size_include_bytes_after_the_manifest() {
+    use std::io::Write;
+    let mut bytes = include_bytes!("../../../testdata/resume-no-gcp-sev.atawl").to_vec();
+    bytes.extend_from_slice(b"trailing archive data");
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&bytes).unwrap();
+    let (_, digest, size) = inspect_workload_archive_snapshot(file.path()).unwrap();
+    assert_eq!(digest.as_slice(), Sha256::digest(&bytes).as_slice());
+    assert_eq!(size, bytes.len() as u64);
 }
 
 /// The declared unmeasured-data file paths from the manifest, as deploy-relative
@@ -2239,6 +2249,7 @@ mod portal_endpoint_tests {
             automatic_disk_setup: Default::default(),
             disk_configuration: Default::default(),
             created_disks: Default::default(),
+            attached_disks: Default::default(),
             initialization: None,
             provisioning_complete: false,
             cloud_instance_id: None,

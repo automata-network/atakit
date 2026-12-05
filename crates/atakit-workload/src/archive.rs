@@ -112,13 +112,13 @@ pub(crate) fn open_decoder<'a, R>(
     mut reader: R,
 ) -> Result<Box<dyn std::io::Read + 'a>, WorkloadError>
 where
-    R: std::io::Read + std::io::Seek + 'a,
+    R: std::io::Read + 'a,
 {
-    use std::io::SeekFrom;
+    use std::io::Read;
 
     let mut magic = [0u8; 4];
     reader.read_exact(&mut magic).map_err(WorkloadError::Io)?;
-    reader.seek(SeekFrom::Start(0)).map_err(WorkloadError::Io)?;
+    let reader = std::io::Cursor::new(magic).chain(reader);
 
     if magic[..2] == [0x1F, 0x8B] {
         Ok(Box::new(flate2::read::GzDecoder::new(reader)))

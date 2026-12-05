@@ -103,6 +103,8 @@ pub struct ManifestConfig {
     pub cpuset_policy: Option<atakit_core::cpu_config::CpusetRules>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nofile: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<bool>,
     #[serde(default, rename = "cpu-idle", skip_serializing_if = "Option::is_none")]
     pub cpu_idle: Option<atakit_core::cpu_config::CpuIdleRules>,
     #[serde(
@@ -260,6 +262,8 @@ pub struct ManifestDependency {
     pub cpuset_policy: Option<atakit_core::cpu_config::CpusetRules>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nofile: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<bool>,
 
     #[serde(default)]
     pub readiness: Option<atakit_core::readiness::Readiness>,
@@ -366,6 +370,8 @@ pub struct ManifestBabyContainerSlot {
     pub cpuset_policy: Option<atakit_core::cpu_config::CpusetRules>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nofile: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<bool>,
 
     #[serde(default)]
     pub allowed_capabilities: Vec<String>,
@@ -907,6 +913,7 @@ pub fn build_manifest(
         )));
     }
     let w = &config.workload;
+    config.validate_gpu_format()?;
     atakit_core::nofile::validate_requests(
         config.format,
         w.nofile
@@ -1027,6 +1034,7 @@ pub fn build_manifest(
                         cpuset: dep.cpuset.clone(),
                         cpuset_policy: dep.cpuset_policy.clone(),
                         nofile: dep.nofile,
+                        gpu: dep.gpu,
                         depends_on: dep.depends_on.clone(),
                         measured_data: expand_data_mount(
                             &dep.measured_data,
@@ -1113,6 +1121,7 @@ pub fn build_manifest(
                             cpuset: slot.cpuset.clone(),
                             cpuset_policy: slot.cpuset_policy.clone(),
                             nofile: slot.nofile,
+                            gpu: slot.gpu,
                             parent_service: slot.parent_service.clone(),
                             gid_group: slot
                                 .gid_group
@@ -1190,7 +1199,9 @@ pub fn build_manifest(
 
     let mut manifest = Manifest {
         meta: ManifestMeta {
-            format: if config.format >= 16 {
+            format: if config.format == atakit_core::workload_manifest::GPU_FORMAT {
+                atakit_core::workload_manifest::GPU_FORMAT
+            } else if config.format >= 16 {
                 atakit_core::cpu::CPU_POLICY_FORMAT
             } else if config.format >= 15 {
                 crate::BABY_LOG_POLICY_FORMAT_VERSION
@@ -1233,6 +1244,7 @@ pub fn build_manifest(
             cpuset: w.cpuset.clone(),
             cpuset_policy: w.cpuset_policy.clone(),
             nofile: w.nofile,
+            gpu: w.gpu,
             cpu_idle: w.cpu_idle.clone(),
             cpu_frequency: w.cpu_frequency.clone(),
             depends_on: w.depends_on.clone(),

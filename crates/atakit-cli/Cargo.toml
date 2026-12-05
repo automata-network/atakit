@@ -53,3 +53,6 @@ tempfile.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+p256.workspace = true
+rcgen.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

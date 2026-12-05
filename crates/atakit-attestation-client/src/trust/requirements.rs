@@ -136,6 +136,9 @@ pub fn required_trust_inputs(cloud: &str, tee: &str) -> Vec<RequiredTrustInput> 
     let is_snp = tee.eq_ignore_ascii_case("sev-snp");
     let is_tdx = tee.eq_ignore_ascii_case("tdx");
 
+    if is_gcp && tee == "sev" {
+        return vec![RequiredTrustInput::GcpAkRoot];
+    }
     if !(is_gcp || is_azure || is_aws) || !(is_snp || is_tdx) {
         return Vec::new();
     }

@@ -159,7 +159,8 @@ fn parse_base_image_ref(value: &str) -> Result<AppRef, PortalVerificationError> 
         })
 }
 
-fn measurement_pack_paths(path: &Path) -> (PathBuf, PathBuf) {
+/// Return the JSON and signature files read for an explicit measurement pack.
+pub fn measurement_pack_paths(path: &Path) -> (PathBuf, PathBuf) {
     if path.is_dir() {
         return measurement_pack_dir_paths(path);
     }

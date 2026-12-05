@@ -81,6 +81,8 @@ pub enum DeployStep {
         resource_group: Option<String>,
     },
     CreateInstance {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        spot: bool,
         #[serde(default)]
         boot_disk_performance: Option<crate::disk_profiles::DiskPerformance>,
         instance_name: String,
@@ -188,7 +190,8 @@ pub enum DeployStep {
 pub struct DiskSpec {
     #[serde(default)]
     pub performance: Option<crate::disk_profiles::DiskPerformance>,
-    /// Cloud disk resource name (e.g. `{instance}-{disk_name}`).
+    /// Cloud disk resource name (e.g. `{instance}-{disk_name}`, or an
+    /// operator-supplied existing disk name when `existing` is true).
     pub name: String,
     /// Manifest disk name, used as device-name/serial for CVM agent discovery.
     pub device_name: String,
@@ -196,6 +199,10 @@ pub struct DiskSpec {
     pub index: u32,
     pub size_gb: u64,
     pub disk_type: String,
+    /// True when attaching a pre-existing operator-managed disk instead of
+    /// creating a fresh disk for this deployment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub existing: bool,
 }
 
 /// A destroy execution plan.

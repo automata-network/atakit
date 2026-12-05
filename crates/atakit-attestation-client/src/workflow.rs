@@ -111,6 +111,7 @@ impl SessionVerificationMode {
 /// Complete inputs for portal TLS and current-session verification.
 #[derive(Debug, Clone)]
 pub struct PortalSessionVerificationRequest {
+    pub expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
     pub host: String,
     pub status_port: u16,
     /// One address resolved and checked by a caller that accepts dynamic
@@ -143,6 +144,7 @@ pub struct PreparedPortalSessionVerification {
 /// A portal-session request whose portal TLS network and trust-data work is
 /// complete. Portal TLS cryptographic verification remains.
 pub struct PreparedPortalSessionTlsVerification {
+    expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
     host: String,
     status_port: u16,
     mode: SessionVerificationMode,
@@ -182,7 +184,9 @@ impl PreparedPortalSessionTlsVerification {
             status_port: self.status_port,
             mode: self.mode,
             required_binding: self.required_binding,
-            portal_tls: self.portal_tls.verify()?,
+            portal_tls: self
+                .portal_tls
+                .verify_target(self.expected_gcp_instance.as_ref())?,
         })
     }
 }
@@ -263,7 +267,18 @@ impl ParsedPortalSessionVerification {
 impl PreparedPortalSessionVerification {
     /// Complete synchronous cryptographic and policy verification.
     pub fn verify(self) -> Result<VerifiedPortalSession, PortalVerificationError> {
-        let session = self.session.verify().map_err(portal_session_error)?;
+        self.verify_at(std::time::SystemTime::now())
+    }
+
+    /// Complete synchronous cryptographic and policy verification at a caller-chosen instant.
+    pub fn verify_at(
+        self,
+        verification_time: std::time::SystemTime,
+    ) -> Result<VerifiedPortalSession, PortalVerificationError> {
+        let session = self
+            .session
+            .verify_at(verification_time)
+            .map_err(portal_session_error)?;
         Ok(VerifiedPortalSession {
             portal_tls: self.portal_tls,
             session,
@@ -308,6 +323,7 @@ pub async fn prepare_portal_session_tls_verification(
     request: PortalSessionVerificationRequest,
 ) -> Result<PreparedPortalSessionTlsVerification, PortalVerificationError> {
     let PortalSessionVerificationRequest {
+        expected_gcp_instance,
         host,
         status_port,
         resolved_address,
@@ -328,6 +344,7 @@ pub async fn prepare_portal_session_tls_verification(
     .await?;
 
     Ok(PreparedPortalSessionTlsVerification {
+        expected_gcp_instance,
         host,
         status_port,
         mode,

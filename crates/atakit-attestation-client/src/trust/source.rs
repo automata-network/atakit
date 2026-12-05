@@ -278,7 +278,12 @@ impl PackTrustSource {
     /// trust input. Exact AMD CPUID and Azure token-key selection still occur
     /// per verification.
     pub fn supported_platforms(&self) -> Vec<String> {
-        supported_platforms_for_anchors(&self.inner.collateral.trust_anchors)
+        let anchors = &self.inner.collateral.trust_anchors;
+        let mut platforms = supported_platforms_for_anchors(anchors);
+        if crate::trust::requirements::unsatisfied_trust_inputs("gcp", "sev", anchors).is_empty() {
+            platforms.push("gcp-sev".into());
+        }
+        platforms
     }
 
     /// Which packs supplied the collateral inputs.
@@ -479,6 +484,8 @@ pub enum TrustInputSource {
     },
     /// Fetched from a vendor endpoint and validated against source anchors.
     Vendor { endpoint: String },
+    /// Exact bytes provided by this request.
+    Request { sha256: String },
 }
 
 /// Per-input provenance for one verification.
@@ -513,6 +520,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn google_root_advertises_plain_sev_only_with_a_pack_workload_policy() {
+        let mut packed = PackTrustSource::new(vec![], vec![], Default::default()).unwrap();
+        assert!(!packed.supported_platforms().contains(&"gcp-sev".to_owned()));
+        let anchors = TrustAnchors {
+            gcp_roots: vec![vec![1]],
+            ..Default::default()
+        };
+        std::sync::Arc::get_mut(&mut packed.inner)
+            .unwrap()
+            .collateral
+            .trust_anchors = anchors.clone();
+        let explicit = ExplicitTrustSource::new(
+            TlsVerificationTrust {
+                trust_anchors: anchors,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let mut platforms = packed.supported_platforms();
+        platforms.retain(|s| s != "gcp-sev");
+        assert_eq!(platforms, explicit.supported_platforms());
+        assert!(packed.supported_platforms().contains(&"gcp-sev".to_owned()));
+    }
     #[test]
     fn explicit_mode_accepts_automata_onchain_pccs_collateral() {
         let source = ExplicitTrustSource::new(TlsVerificationTrust::default(), automata_onchain())

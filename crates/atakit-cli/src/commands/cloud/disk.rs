@@ -44,17 +44,15 @@ fn erase_last_character(secret: &mut Vec<u8>) {
 
 pub async fn run(args: DiskUnlockArgs, env: &Env, config: &Config) -> Result<()> {
     validate_disk_name(&args.disk)?;
-    let access = super::session_access::resolve_disk_unlock_access(
+    let access = super::session_access::resolve_portal_target(
         &args.instance,
         args.target.as_deref(),
         &args.verification,
         env,
         config,
+        true,
     )
     .await?;
-    if access.verified_tls.manual_override().is_some() {
-        bail!("disk unlock requires verified TLS attestation without a manual override");
-    }
     let target = config
         .cloud
         .targets
@@ -79,19 +77,17 @@ pub async fn run(args: DiskUnlockArgs, env: &Env, config: &Config) -> Result<()>
     )?
     .workload_id();
     let archive = std::path::Path::new(&access.state.archive_path);
-    let actual = atakit_workload::hash::hash_file(archive)?;
-    if access.state.archive_hash.is_empty()
-        || !atakit_workload::hex_equal(&actual, &access.state.archive_hash)
-    {
-        bail!("local workload archive does not match the saved deployment hash");
-    }
+    let inspected = saved_archive(archive, &access.state.archive_hash)?;
+    let verified = access
+        .verify_tls(&args.verification, env, Some(&inspected))
+        .await?;
     unlock_verified(
-        &access.verified_tls,
+        &verified,
         &access.host,
         access.status_port,
         &args.disk,
         &expected,
-        archive,
+        &inspected,
         &key,
     )
     .await
@@ -138,23 +134,27 @@ pub async fn run_host(
         None => bail!("provide --chain or --measurements to verify portal attestation"),
     };
     let host = args.host.trim_start_matches('[').trim_end_matches(']');
-    let verified = super::session_access::verify_disk_portal_tls(
+    let inspected = saved_archive(
+        &workload.archive_path,
+        &hex::encode(workload.archive_sha256),
+    )?;
+    let verified = super::session_access::verify_portal_tls_with_report(
         host,
         args.port,
         &args.verification,
         env,
         &chain,
-        &atakit_cloud::init::workload_tls_attestation_report_path(&env.cache_dir, host, args.port),
+        Some(&atakit_cloud::init::workload_tls_attestation_report_path(
+            &env.cache_dir,
+            host,
+            args.port,
+        )),
+        None,
+        Some(inspected.manifest.config.attributes.clone()),
     )
     .await?;
     unlock_verified(
-        &verified,
-        host,
-        args.port,
-        &args.disk,
-        &expected,
-        &workload.archive_path,
-        &key,
+        &verified, host, args.port, &args.disk, &expected, &inspected, &key,
     )
     .await
 }
@@ -187,13 +187,25 @@ pub(super) fn resolve_owner_key(key_name: &str, config: &Config) -> Result<Signi
     SigningKey::from_slice(&key_bytes).context("invalid owner key")
 }
 
+pub(super) fn saved_archive(
+    archive: &std::path::Path,
+    expected_hash: &str,
+) -> Result<atakit_workload::InspectResult> {
+    let (inspected, digest, _) = super::inspect_workload_archive_snapshot(archive)?;
+    anyhow::ensure!(
+        atakit_workload::hex_equal(&hex::encode(digest), expected_hash),
+        "local workload archive does not match the saved deployment hash"
+    );
+    Ok(inspected)
+}
+
 async fn unlock_verified(
     verified: &atakit_cloud::init::VerifiedPortalTls,
     host: &str,
     port: u16,
     disk: &str,
     expected: &str,
-    archive: &std::path::Path,
+    inspected: &atakit_workload::InspectResult,
     key: &SigningKey,
 ) -> Result<()> {
     if verified.manual_override().is_some() {
@@ -225,11 +237,33 @@ async fn unlock_verified(
         bail!("disk '{disk}' is not waiting for a passphrase");
     }
     let tls = hex::encode(verified.identity().cert_sha256);
-    check_workload_measurement(client, &base, archive).await?;
+    check_inspected_workload_measurement(client, &base, inspected).await?;
     tokio::select! {
         result = unlock_one(client, &base, &tls, disk, key) => result,
         _ = super::disk_progress::monitor(client, &base) => unreachable!(),
     }
+}
+
+pub(super) fn check_gcp_delivery(
+    verified: &atakit_cloud::init::VerifiedPortalTls,
+    attrs: &atakit_core::tee_attributes::AttributeRequirements,
+) -> Result<()> {
+    use atakit_core::tee_attributes::{
+        encode_requirement, workload_allows_platform_profile, PLATFORM_PROFILES_ALLOWED,
+    };
+    if verified.identity().gcp_instance.is_some() {
+        let values = attrs
+            .get(PLATFORM_PROFILES_ALLOWED)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let (_, allowed) =
+            encode_requirement(PLATFORM_PROFILES_ALLOWED, values).map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            workload_allows_platform_profile("sev", "gcp-sev", &allowed),
+            "workload must explicitly permit gcp-sev before delivery"
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn validate_workload_identity(status: &serde_json::Value, expected: &str) -> Result<()> {
@@ -246,25 +280,6 @@ pub(super) fn validate_workload_identity(status: &serde_json::Value, expected: &
 /// Read measurements through the attested portal's pinned TLS connection.
 /// This trusts the approved portal to report its supervisor's current PCRs;
 /// it does not treat an unauthenticated status response as attestation.
-pub(super) async fn check_workload_measurement(
-    client: &reqwest::Client,
-    base: &str,
-    archive: &std::path::Path,
-) -> Result<()> {
-    let expected =
-        atakit_workload::inspect::inspect_workload(&atakit_workload::inspect::InspectOptions {
-            publisher: None,
-            archive: Some(archive.to_path_buf()),
-            workload_dir: None,
-            engine: None,
-            verbose: false,
-            measured_data_root: None,
-            unmeasured_data_root: None,
-        })
-        .await?;
-    check_inspected_workload_measurement(client, base, &expected).await
-}
-
 pub(super) async fn check_inspected_workload_measurement(
     client: &reqwest::Client,
     base: &str,
@@ -402,6 +417,7 @@ pub(crate) async fn wait_for_running(
     verified: Option<&atakit_cloud::init::VerifiedPortalTls>,
     config: &atakit_cloud::init::InitConfig,
     archive: &std::path::Path,
+    expected_archive_sha256: &[u8; 32],
     on_transition: impl FnMut(&str),
 ) -> Result<atakit_cloud::init::PortalTerminalState, atakit_cloud::CloudError> {
     let waiting = atakit_cloud::init::wait_for_portal_terminal_until_with_client(
@@ -414,7 +430,7 @@ pub(crate) async fn wait_for_running(
     tokio::pin!(waiting);
     tokio::select! {
         result = &mut waiting => result,
-        result = unlock_waiting(client, host, port, verified, config, archive) => {
+        result = unlock_waiting(client, host, port, verified, config, archive, expected_archive_sha256) => {
             result.map_err(|error| atakit_cloud::CloudError::PortalInitFailed {
                 message: format!("{error}; initialization is not resent. Use atakit cloud disk unlock for a saved deployment, or atakit workload disk unlock HOST for an existing portal, to supply remaining passphrases"),
             })?;
@@ -430,6 +446,7 @@ async fn unlock_waiting(
     verified: Option<&atakit_cloud::init::VerifiedPortalTls>,
     config: &atakit_cloud::init::InitConfig,
     archive: &std::path::Path,
+    expected_archive_sha256: &[u8; 32],
 ) -> Result<()> {
     let host = if host.contains(':') {
         format!("[{host}]")
@@ -461,7 +478,9 @@ async fn unlock_waiting(
                 if verified.manual_override().is_some() {
                     bail!("disk unlock does not allow a TLS manual override");
                 }
-                check_workload_measurement(client, &base, archive).await?;
+                let inspected = saved_archive(archive, &hex::encode(expected_archive_sha256))?;
+                check_gcp_delivery(verified, &inspected.manifest.config.attributes)?;
+                check_inspected_workload_measurement(client, &base, &inspected).await?;
                 let text = config
                     .owner_key
                     .private_key

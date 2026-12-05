@@ -5,7 +5,7 @@ use std::path::PathBuf;
 pub use crate::TrustedWorkloadSessionPolicy;
 use atakit_attestation::{
     azure_maa_binding_from_session_bundle, select_azure_maa_manual_trust_key,
-    verify_session_bundle, AmdSnpVerificationCollateral, AzureMaaTrustCertificate,
+    verify_session_bundle_at, AmdSnpVerificationCollateral, AzureMaaTrustCertificate,
     AzureMaaTrustKey, BindingMode, CertificateTrust, IntelTdxDcapCollateral, SessionAttribute,
     SessionEvidenceBundle, SessionPcrPolicy, SessionPcrPolicy384, SessionPcrPolicyBlock,
     SessionPlatformTrust, SessionRequestBinding, SessionTrust, SessionVerificationInputs,
@@ -160,6 +160,7 @@ pub(crate) struct PortalSessionVerificationContext {
 /// replacing `identity` would select a different workload and measurement
 /// policy than the one that was verified.
 pub struct VerifiedPortalTls {
+    pub(crate) expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
     pub(crate) client: reqwest::Client,
     pub(crate) identity: VerifiedTlsIdentity,
     pub(crate) manual_override: Option<TlsManualOverride>,
@@ -272,6 +273,7 @@ impl ParsedCurrentSessionVerification {
         let trust = build_session_trust(
             context,
             &verified_tls.identity,
+            verified_tls.expected_gcp_instance.as_ref(),
             &self.bundle,
             self.workload,
             committed_maa_keys,
@@ -291,7 +293,14 @@ impl ParsedCurrentSessionVerification {
 
 impl PreparedCurrentSessionVerification {
     pub(crate) fn verify(self) -> Result<VerifiedSession, AttestationClientError> {
-        let verified = verify_session_bundle(self.verification_inputs)
+        self.verify_at(std::time::SystemTime::now())
+    }
+
+    pub(crate) fn verify_at(
+        self,
+        verification_time: std::time::SystemTime,
+    ) -> Result<VerifiedSession, AttestationClientError> {
+        let verified = verify_session_bundle_at(self.verification_inputs, verification_time)
             .map_err(|failure| AttestationClientError::SessionVerification(Box::new(failure)))?;
         enforce_required_binding(verified.binding_mode, self.required_binding)?;
         Ok(verified)
@@ -580,6 +589,7 @@ pub(crate) fn enforce_required_binding(
 fn build_session_trust(
     context: &PortalSessionVerificationContext,
     identity: &atakit_attestation::VerifiedTlsIdentity,
+    expected_instance: Option<&atakit_attestation::GcpInstanceIdentity>,
     bundle: &SessionEvidenceBundle,
     workload: TrustedWorkloadSessionPolicy,
     committed_maa_keys: Vec<AzureMaaTrustKey>,
@@ -613,6 +623,18 @@ fn build_session_trust(
         base_image_id,
         platform_profile_id,
         measurement_variant_id,
+        expected_instance,
+        if context.platform.cloud == "gcp" && context.platform.tee == "sev" {
+            Some(
+                identity
+                    .gcp_instance
+                    .as_ref()
+                    .ok_or_else(|| session_error("missing TLS-attested Google AK leaf"))?
+                    .ak_leaf_sha256,
+            )
+        } else {
+            None
+        },
     )
 }
 
@@ -631,6 +653,7 @@ pub(crate) fn build_supplied_session_trust(
     committed_maa_keys: Vec<AzureMaaTrustKey>,
     binding: Option<TrustedSessionBinding>,
     base_image_id: [u8; 32],
+    expected_instance: Option<&atakit_attestation::GcpInstanceIdentity>,
 ) -> Result<SessionTrust, AttestationClientError> {
     let (platform_profile_id, measurement_variant_id) =
         select_measurement_ids_for_platform(&context.measurement_policy, base_image_id, bundle)?;
@@ -643,6 +666,8 @@ pub(crate) fn build_supplied_session_trust(
         base_image_id,
         platform_profile_id,
         measurement_variant_id,
+        expected_instance,
+        None,
     )
 }
 
@@ -656,8 +681,18 @@ fn build_session_trust_with_ids(
     base_image_id: [u8; 32],
     platform_profile_id: [u8; 32],
     measurement_variant_id: [u8; 32],
+    expected_instance: Option<&atakit_attestation::GcpInstanceIdentity>,
+    tls_ak_leaf_sha256: Option<[u8; 32]>,
 ) -> Result<SessionTrust, AttestationClientError> {
     let platform = match (bundle.platform.cloud.as_str(), bundle.platform.tee.as_str()) {
+        ("gcp", "sev") => SessionPlatformTrust::GcpSev {
+            gcp_ak_roots: certificate_trust(
+                &context.trust_anchors.gcp_roots,
+                &context.trust_anchors.gcp_root_hashes,
+            ),
+            expected_instance: expected_instance.cloned(),
+            tls_ak_leaf_sha256,
+        },
         ("gcp", "tdx") => SessionPlatformTrust::GcpTdx {
             gcp_ak_roots: certificate_trust(
                 &context.trust_anchors.gcp_roots,
@@ -1345,7 +1380,7 @@ fn session_error(message: impl Into<String>) -> AttestationClientError {
     AttestationClientError::Verification(message.into())
 }
 
-fn random_challenge() -> Result<[u8; 32], AttestationClientError> {
+pub(crate) fn random_challenge() -> Result<[u8; 32], AttestationClientError> {
     let mut challenge = [0u8; 32];
     let mut source = std::fs::File::open("/dev/urandom")
         .map_err(|error| AttestationClientError::Challenge(error.to_string()))?;
@@ -1462,7 +1497,9 @@ mod tests {
 
     fn bundle_for_platform(cloud: &str, tee: &str, machine_type: &str) -> SessionEvidenceBundle {
         serde_json::from_value(serde_json::json!({
-            "format": 2,
+            "format": 3,
+        "gpu_attestation": null,
+        "provider_binding": null,
             "binding": {
                 "mode": "local",
                 "chain_id": 0,

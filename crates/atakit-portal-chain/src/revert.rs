@@ -204,6 +204,7 @@ fn tee_type_name(v: u8) -> String {
     match v {
         0 => "IntelTDX".to_string(),
         1 => "AmdSevSnp".to_string(),
+        2 => "AmdSev".to_string(),
         other => format!("Unknown({other})"),
     }
 }
@@ -1253,6 +1254,15 @@ mod tests {
         assert_eq!(data, [0x7f, 0xcd, 0xd1, 0xf4]);
         let s = decode_revert(&data).expect("decoded");
         assert!(s.starts_with("ProofInvalid()"));
+    }
+
+    #[test]
+    fn decodes_plain_sev() {
+        let data = UnsupportedTeeType { actual: 2 }.abi_encode();
+        assert_eq!(
+            decode_revert(&data).as_deref(),
+            Some("UnsupportedTeeType(actual=AmdSev)")
+        );
     }
 
     #[test]

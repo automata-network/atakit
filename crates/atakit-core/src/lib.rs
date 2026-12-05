@@ -26,7 +26,19 @@ pub mod storage_access;
 pub mod cpu;
 pub mod cpu_config;
 pub mod disk_config;
+pub mod gpu;
 pub mod nofile;
 pub mod runtime_config;
 pub mod unmeasured_data;
 pub mod workload_manifest;
+
+/// keccak256(abi.encode(keccak256(domain), keccak256(leaf DER))).
+/// Used only for plain SEV with a Google-certified attestation key.
+pub fn gcp_sev_ak_leaf_commitment(leaf_der: &[u8]) -> [u8; 32] {
+    use sha3::{Digest, Keccak256};
+    Keccak256::new()
+        .chain_update(Keccak256::digest(b"CVM_GCP_SEV_AK_CERT_V1"))
+        .chain_update(Keccak256::digest(leaf_der))
+        .finalize()
+        .into()
+}

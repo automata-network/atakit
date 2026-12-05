@@ -907,6 +907,7 @@ mod tests {
                 size_gb: 32,
                 disk_type: kind.into(),
                 performance: None,
+                existing: false,
             };
             create_instance(
                 "sub",

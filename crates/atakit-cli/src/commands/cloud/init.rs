@@ -504,20 +504,22 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
         )
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let verified_tls = init::bootstrap_portal_tls(
-            &portal_host,
-            status_port,
-            &tls_mode,
-            Some(workload_attributes),
-            args.trust_tls_cert_sha256.as_deref(),
-            Some(&init::cloud_tls_attestation_report_path(
-                &env.data_dir,
-                &target_name,
-                &instance_name,
-            )),
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let verified_tls =
+            atakit_attestation_client::portal::tls::bootstrap_portal_tls_with_target(
+                &portal_host,
+                status_port,
+                &tls_mode,
+                Some(workload_attributes),
+                super::session_access::saved_gcp_sev_instance(&state)?,
+                args.trust_tls_cert_sha256.as_deref(),
+                Some(&init::cloud_tls_attestation_report_path(
+                    &env.data_dir,
+                    &target_name,
+                    &instance_name,
+                )),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         if let Some(message) = init::tls_manual_override_message(&verified_tls) {
             eprintln!("{}", "overridden".yellow());
             eprintln!("{message}");
@@ -609,6 +611,7 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
         verified_tls.as_ref(),
         &init_config,
         &archive_path,
+        &archive_sha256,
         |state| eprintln!("      state: {state}"),
     )
     .await

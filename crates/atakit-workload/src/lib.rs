@@ -30,9 +30,9 @@ pub use repository::{
 pub use scaffold::create_workload;
 pub use store::{CachedChainSpec, WorkloadEntry, WorkloadMeta, WorkloadStore};
 
-/// Highest accepted source TOML format. New workloads use format 16 for v0.3.6.
+/// Highest accepted source TOML format. New workloads use format 17 for v0.4.0.
 /// Older source formats remain buildable for older base images.
-pub const SOURCE_FORMAT_VERSION: u32 = 16;
+pub const SOURCE_FORMAT_VERSION: u32 = atakit_core::workload_manifest::GPU_FORMAT;
 /// Baseline compiled format retained when building older source files.
 pub const FORMAT_VERSION: u32 = 11;
 /// Required for authenticated workload disks; older portals must reject it.

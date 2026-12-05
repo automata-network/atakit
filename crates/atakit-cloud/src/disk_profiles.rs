@@ -374,10 +374,13 @@ impl DiskPerformance {
                 }
             }
             (PlatformKind::Gcp, "hyperdisk-balanced") => {
-                if !(vm.starts_with("c3-standard-") || vm.starts_with("c4-standard-")) {
-                    return Err(fail("Hyperdisk Balanced is supported here only on C3/C4; other families may need provider enrollment"));
+                if !(vm.starts_with("c3-standard-")
+                    || vm.starts_with("c4-standard-")
+                    || vm == "g4-standard-48")
+                {
+                    return Err(fail("Hyperdisk Balanced is supported here only on C3, C4 and g4-standard-48; other families may need provider enrollment"));
                 }
-                if boot && !vm.starts_with("c4-standard-") {
+                if boot && !vm.starts_with("c4-standard-") && vm != "g4-standard-48" {
                     return Err(fail("use Persistent Disk for this VM's boot disk; Hyperdisk boot selection is supported on C4"));
                 }
                 if size < 4 {
@@ -411,6 +414,9 @@ impl DiskPerformance {
                 }
             }
             (PlatformKind::Gcp, "pd-balanced" | "pd-ssd") => {
+                if vm == "g4-standard-48" {
+                    return Err(fail("G4 requires Hyperdisk Balanced for these disks"));
+                }
                 if vm.starts_with("c4-") {
                     return Err(fail(
                         "C4 requires Hyperdisk; Persistent Disk is unsupported",
@@ -434,7 +440,9 @@ impl DiskPerformance {
 /// Provider-documented shared VM budgets, not a per-disk performance promise.
 pub fn gcp_hyperdisk_vm_limits(vm: &str) -> Option<(u64, u64)> {
     let size = vm.rsplit('-').next()?.parse::<u64>().ok()?;
-    if vm.starts_with("c4-standard-") {
+    if vm == "g4-standard-48" {
+        Some((75000, 1600))
+    } else if vm.starts_with("c4-standard-") {
         match size {
             2 | 4 => Some((50000, 400)),
             8 => Some((50000, 800)),

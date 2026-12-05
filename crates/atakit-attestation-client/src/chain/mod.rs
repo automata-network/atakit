@@ -935,7 +935,9 @@ fn infer_cloud_tee_from_profile_name(
             "cannot infer cloud from BaseImageRegistry platform profile name {name:?}"
         )));
     };
-    let tee = if normalized.contains("tdx") {
+    let tee = if name == "gcp-sev" {
+        "sev"
+    } else if normalized.contains("tdx") {
         "tdx"
     } else if normalized.contains("sev-snp") || normalized.contains("snp") {
         "sev-snp"
@@ -1523,6 +1525,7 @@ mod chain_measurement_policy_conversion {
     fn infers_cloud_and_tee_from_supported_profile_names() {
         for (name, expected) in [
             ("gcp-tdx", ("gcp", "tdx")),
+            ("gcp-sev", ("gcp", "sev")),
             ("gcp-sev-snp", ("gcp", "sev-snp")),
             ("azure_snp_westus", ("azure", "sev-snp")),
             ("aws-nitro", ("aws", "nitro")),

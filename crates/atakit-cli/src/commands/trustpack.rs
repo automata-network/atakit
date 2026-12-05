@@ -473,6 +473,7 @@ fn validate_collateral_config(config: &CollateralConfig) -> Result<()> {
     }
     for platform in &config.platforms {
         let (cloud, tee) = match platform.as_str() {
+            "gcp-sev" => ("gcp", "sev"),
             "gcp-tdx" => ("gcp", "tdx"),
             "gcp-sev-snp" => ("gcp", "sev-snp"),
             "azure-tdx" => ("azure", "tdx"),
@@ -692,6 +693,80 @@ mod tests {
         };
         let error = validate_collateral_config(&missing).unwrap_err();
         assert!(error.to_string().contains("amd-snp-security-policy"));
+    }
+
+    #[test]
+    fn gcp_sev_collateral_pack_round_trip_uses_only_the_google_ak_root() {
+        assert_eq!(
+            required_trust_inputs("gcp", "sev"),
+            [RequiredTrustInput::GcpAkRoot]
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_slice(&[0x21; 32]).unwrap();
+        let key_file = directory.path().join("pack.key");
+        std::fs::write(&key_file, hex::encode(key.to_bytes())).unwrap();
+        let mut config = Config::default();
+        config.keys.insert(
+            "pack-key".into(),
+            crate::config::KeySpec {
+                key_type: crate::config::KeyType::Es256k,
+                mode: crate::config::KeyMode::Provisioned,
+                file: Some(key_file.display().to_string()),
+                command: None,
+                env: None,
+                timeout_secs: None,
+            },
+        );
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../atakit-attestation-client/testdata/synthetic-g4-sessions.json"
+        ))
+        .unwrap();
+        std::fs::write(
+            directory.path().join("root.pem"),
+            fixture["root"].as_str().unwrap(),
+        )
+        .unwrap();
+        let path = directory.path().join("collateral.toml");
+        std::fs::write(
+            &path,
+            "platforms = ['gcp-sev']\ngcp_ak_root_cert = 'root.pem'",
+        )
+        .unwrap();
+        let output = directory.path().join("roots.atatp");
+        build_collateral(
+            CollateralBuildArgs {
+                config: path,
+                common: CommonBuildArgs {
+                    issuer: None,
+                    revision: 1,
+                    not_before: Some(100),
+                    not_after: Some(200),
+                    valid_for: None,
+                    signing_key: Some("pack-key".into()),
+                    out: output.clone(),
+                },
+            },
+            &config,
+        )
+        .unwrap();
+        let options = TrustPackReadOptions::new(
+            TrustPackKind::CollateralTrust,
+            key.verifying_key()
+                .to_encoded_point(false)
+                .as_bytes()
+                .to_vec(),
+            100,
+        );
+        let pack = read_trust_pack_file(&output, &options).unwrap();
+        assert_eq!(pack.payload.len(), 1);
+        assert_eq!(
+            validate_collateral_trust_pack(&pack)
+                .unwrap()
+                .trust_anchors
+                .gcp_roots
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]

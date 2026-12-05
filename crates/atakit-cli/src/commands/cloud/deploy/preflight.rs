@@ -147,6 +147,7 @@ async fn records(
     );
     let tee = match cc_type {
         CcType::Tdx => "tdx",
+        CcType::Sev => "sev",
         CcType::SevSnp => "sev-snp",
     };
     let profile_name = format!("{platform}-{tee}");

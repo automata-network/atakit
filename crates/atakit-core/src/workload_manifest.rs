@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{ser::SerializeStruct, Serialize, Serializer};
 use serde_json::Value;
 
+/// First manifest format with measured per-container GPU grants.
+pub const GPU_FORMAT: u32 = 17;
+
 /// The complete top-level workload manifest. The component-specific nested
 /// types keep their own parsing and validation; both writers use this output.
 pub struct ManifestSections<'a, M, C, D, I> {
@@ -82,6 +85,9 @@ fn service_defaults(format: u32, service: &mut Value) {
     }
     if format >= crate::nofile::NOFILE_FORMAT {
         insert_default(service, "nofile", Value::Null);
+    }
+    if format >= GPU_FORMAT {
+        insert_default(service, "gpu", Value::Bool(false));
     }
     // Format 13 introduced executable. Format 14 replaced it with access lists.
     if format == 13 {

@@ -255,6 +255,7 @@ async fn confirmation_is_scoped_and_cannot_override_creation_records() {
                 size_gb: 8,
                 disk_type: "pd-balanced".into(),
                 performance: None,
+                existing: false,
             },
             observed: crate::disk_inventory::ObservedDisk {
                 id,
