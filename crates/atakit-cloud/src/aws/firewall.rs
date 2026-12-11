@@ -112,6 +112,38 @@ pub async fn default_vpc_id(
     Ok(id.to_string())
 }
 
+/// Look up the VPC ID that owns a security group.
+pub async fn security_group_vpc_id(
+    region: &str,
+    group_id: &str,
+    runner: &dyn CommandRunner,
+) -> Result<String, CloudError> {
+    let output = runner
+        .run_capture(
+            "aws",
+            &[
+                "ec2",
+                "describe-security-groups",
+                "--region",
+                region,
+                "--group-ids",
+                group_id,
+                "--query",
+                "SecurityGroups[0].VpcId",
+                "--output",
+                "text",
+            ],
+        )
+        .await?;
+    let vpc = output.stdout.trim();
+    if vpc.is_empty() || vpc == "None" {
+        return Err(CloudError::FirewallError {
+            message: format!("AWS security group '{group_id}' in region '{region}' has no VPC ID"),
+        });
+    }
+    Ok(vpc.to_string())
+}
+
 /// Find a security group id by name, if it exists.
 pub async fn find_security_group(
     region: &str,

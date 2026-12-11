@@ -76,11 +76,16 @@ pub fn resolve(
         );
     }
 
-    let mut chain_requirements = Vec::new();
-    let mut packed_requirements = Vec::new();
+    let mut encoded_requirements = Vec::new();
     for (name, allowed_values) in &manifest.config.attributes {
         let (key, values) = atakit_core::tee_attributes::encode_requirement(name, allowed_values)
             .map_err(anyhow::Error::msg)?;
+        encoded_requirements.push((key, values));
+    }
+    encoded_requirements.sort_by_key(|(key, _)| *key);
+    let mut chain_requirements = Vec::new();
+    let mut packed_requirements = Vec::new();
+    for (key, values) in encoded_requirements {
         chain_requirements.push(AttributeRequirement {
             key: B256::from(key),
             allowedValues: values.iter().copied().map(B256::from).collect(),

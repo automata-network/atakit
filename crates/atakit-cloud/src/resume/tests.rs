@@ -112,6 +112,23 @@ fn status(record: &Initialization, state: &str, accepted: bool) -> serde_json::V
 }
 
 #[test]
+fn prepared_certificate_survives_reload_and_rejects_a_change() {
+    let (dir, mut state, _) = fixture();
+    record_prepared_certificate(&mut state, dir.path(), &[42; 32]).unwrap();
+    let saved = DeployState::load(dir.path(), "target", "vm").unwrap();
+    let record = saved.initialization.unwrap();
+    let hash = hex::encode([42; 32]);
+    assert_eq!(record.phase, InitializationPhase::Prepared);
+    assert_eq!(record.tls_sha256.as_deref(), Some(hash.as_str()));
+    let awaiting = status(&record, "AwaitingInit", false);
+    assert_eq!(
+        action(&record, &hash, &awaiting).unwrap(),
+        ResumeAction::Submit
+    );
+    assert!(action(&record, "changed", &awaiting).is_err());
+}
+
+#[test]
 fn interrupted_before_send_can_submit_but_uncertain_send_cannot() {
     let (dir, state, inputs) = fixture();
     let record = state.initialization.as_ref().unwrap();
@@ -200,7 +217,35 @@ fn resumed_request_requires_same_deployment_key_request_and_certificate() {
         wrong["init_auth"][field] = json!("other");
         assert!(action(record, "tls", &wrong).is_err(), "{field}");
     }
-    assert!(action(record, "new-certificate", &running).is_err());
+    assert_eq!(
+        action(record, "new-certificate", &running).unwrap(),
+        ResumeAction::VerifyComplete
+    );
+    assert_eq!(
+        action(
+            record,
+            "new-certificate",
+            &status(record, "Initializing", true)
+        )
+        .unwrap(),
+        ResumeAction::Wait
+    );
+    assert_eq!(
+        action(
+            record,
+            "new-certificate",
+            &status(record, "AwaitingDiskUnlock", true)
+        )
+        .unwrap(),
+        ResumeAction::DiskUnlock
+    );
+    for terminal in ["Failed", "CleanHalt"] {
+        assert!(action(record, "new-certificate", &status(record, terminal, false)).is_err());
+        assert!(matches!(
+            action(record, "new-certificate", &status(record, terminal, true)),
+            Ok(ResumeAction::Failed(_))
+        ));
+    }
     assert!(action(record, "tls", &status(record, "AwaitingInit", false)).is_err());
     assert!(action(record, "tls", &status(record, "Running", false)).is_err());
     assert_eq!(
@@ -621,7 +666,8 @@ async fn portal(
     tls_fingerprint: String,
 ) -> (
     u16,
-    reqwest::Client,
+    u16,
+    atakit_attestation_client::portal::channel::PortalHttpClient,
     Arc<Mutex<serde_json::Value>>,
     Arc<AtomicUsize>,
     tokio::task::JoinHandle<()>,
@@ -630,19 +676,22 @@ async fn portal(
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
     let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
-    .with_safe_default_protocol_versions()
+    .with_protocol_versions(&[&rustls::version::TLS13])
     .unwrap()
     .with_no_client_auth()
     .with_single_cert(vec![cert.cert.der().clone()], key.into())
     .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(server));
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .add_root_certificate(reqwest::Certificate::from_der(cert.cert.der()).unwrap())
-        .build()
-        .unwrap();
+    let client = atakit_attestation_client::portal::channel::PortalHttpClient::unverified(
+        atakit_attestation_client::portal::channel::probe_builder()
+            .no_proxy()
+            .build()
+            .unwrap(),
+    );
+    let init_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let init_port = init_listener.local_addr().unwrap().port();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let live = Arc::new(Mutex::new(status(&record, "AwaitingInit", false)));
@@ -650,7 +699,10 @@ async fn portal(
     let (live_server, count) = (live.clone(), requests.clone());
     let task = tokio::spawn(async move {
         loop {
-            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, init) = tokio::select! {
+                socket = listener.accept() => (socket.unwrap().0, false),
+                socket = init_listener.accept() => (socket.unwrap().0, true),
+            };
             let acceptor = acceptor.clone();
             let live = live_server.clone();
             let count = count.clone();
@@ -671,6 +723,16 @@ async fn portal(
                     headers.push(byte);
                 }
                 let headers = String::from_utf8(headers).unwrap();
+                if init
+                    != (headers.starts_with("GET /init/challenge ")
+                        || headers.starts_with("POST /init "))
+                {
+                    socket
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                    return;
+                }
                 let body = if headers.starts_with("GET /init/challenge ") {
                     let bootstrap = record.bootstrap.as_ref().unwrap();
                     serde_json::to_value(crate::init_auth::Challenge {
@@ -701,7 +763,7 @@ async fn portal(
             });
         }
     });
-    (port, client, live, requests, task)
+    (port, init_port, client, live, requests, task)
 }
 
 #[tokio::test]
@@ -709,7 +771,17 @@ async fn disconnected_upload_is_never_reposted_and_late_registration_is_observed
     for terminal in ["Failed", "Running"] {
         let (dir, state, mut inputs) = fixture();
         let record = state.initialization.as_ref().unwrap();
-        let (port, client, live, requests, server) = portal(record.clone(), "22".repeat(32)).await;
+        let (port, init_port, client, live, requests, server) =
+            portal(record.clone(), "22".repeat(32)).await;
+        assert_eq!(
+            client
+                .get(format!("https://localhost:{port}/init/challenge"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
         inputs.config.init_auth = Some(crate::init_auth::ClientAuth {
             key_file: state.init_auth_key_file.as_ref().unwrap().into(),
             workload_id: "11".repeat(32),
@@ -718,9 +790,10 @@ async fn disconnected_upload_is_never_reposted_and_late_registration_is_observed
         inputs.config.submission = Some(Submission::for_state(&state, dir.path()).unwrap());
         let mut posting = Box::pin(crate::init::post_portal_init_with_client(
             &client,
+            &client,
             "localhost",
             port,
-            port,
+            init_port,
             &inputs.archive_path,
             &inputs.archive_sha256,
             inputs.unmeasured_tar.as_ref(),

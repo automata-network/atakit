@@ -1305,6 +1305,7 @@ fn verify_amd_snp_crls(
     )
     .map_err(|error| format!("SNP ARK key is not RSA PKCS#1: {error}"))?;
     let mut matching_errors = Vec::new();
+    let mut valid_matching_crls = 0usize;
     for crl_der in crl_der_values {
         let (_, crl) = match parse_x509_crl(crl_der) {
             Ok(parsed) => parsed,
@@ -1352,6 +1353,9 @@ fn verify_amd_snp_crls(
                 intermediate_ca.raw_serial_as_string()
             ));
         }
+        valid_matching_crls += 1;
+    }
+    if valid_matching_crls > 0 {
         return Ok(());
     }
     let detail = if matching_errors.is_empty() {
@@ -1362,6 +1366,90 @@ fn verify_amd_snp_crls(
     Err(format!(
         "no valid AMD SNP CRL matched the trusted ARK: {detail}"
     ))
+}
+
+/// Verify that a DER-encoded root certificate is a valid, currently active,
+/// self-issued, self-signed CA certificate.
+pub(super) fn verify_self_signed_root_ca_der(
+    der: &[u8],
+    now_unix: u64,
+    is_amd_ark: bool,
+    label: &str,
+) -> std::result::Result<(), String> {
+    let (_, cert) =
+        X509Certificate::from_der(der).map_err(|e| format!("{label} did not parse: {e}"))?;
+    let now = ASN1Time::from_timestamp(
+        i64::try_from(now_unix).map_err(|_| format!("{label}: timestamp out of range"))?,
+    )
+    .map_err(|e| format!("{label}: invalid timestamp: {e}"))?;
+    if !cert.validity().is_valid_at(now) {
+        return Err(format!(
+            "{label} is not valid at verification time (notBefore={}, notAfter={})",
+            cert.validity().not_before,
+            cert.validity().not_after
+        ));
+    }
+    if cert.subject() != cert.issuer() {
+        return Err(format!("{label} is not self-issued"));
+    }
+    verify_ca_certificate_role(&cert, label, 0)?;
+    if is_amd_ark {
+        verify_amd_snp_cert_signature(der, &cert, &cert, &format!("{label} self-signature"))?;
+    } else {
+        cert.verify_signature(None)
+            .map_err(|e| format!("{label} self-signature verification failed: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Verify that a DER-encoded AMD SNP CRL is issued by `ark_der`, is currently
+/// valid (`thisUpdate <= now <= nextUpdate`), and carries a valid RSA-PSS/SHA-384
+/// signature from `ark_der`.
+pub(super) fn verify_amd_snp_crl_against_ark_der(
+    crl_der: &[u8],
+    ark_der: &[u8],
+    now_unix: u64,
+) -> std::result::Result<(), String> {
+    let (_, ark) =
+        X509Certificate::from_der(ark_der).map_err(|e| format!("SNP ARK did not parse: {e}"))?;
+    let (_, crl) =
+        parse_x509_crl(crl_der).map_err(|e| format!("AMD SNP CRL did not parse: {e}"))?;
+    if crl.issuer() != ark.subject() {
+        return Err("AMD SNP CRL issuer does not match the fetched ARK subject".to_string());
+    }
+    if crl.signature_algorithm.algorithm.to_id_string() != "1.2.840.113549.1.1.10"
+        || crl.tbs_cert_list.signature.algorithm.to_id_string() != "1.2.840.113549.1.1.10"
+    {
+        return Err("AMD SNP CRL does not declare RSA-PSS".to_string());
+    }
+    let current_time = ASN1Time::from_timestamp(
+        i64::try_from(now_unix).map_err(|_| "AMD SNP CRL: timestamp out of range".to_string())?,
+    )
+    .map_err(|e| format!("AMD SNP CRL: invalid timestamp: {e}"))?;
+    if crl.last_update() > current_time {
+        return Err("AMD SNP CRL is not valid yet".to_string());
+    }
+    let Some(next_update) = crl.next_update() else {
+        return Err("AMD SNP CRL is missing nextUpdate".to_string());
+    };
+    if current_time > next_update {
+        return Err("AMD SNP CRL is stale".to_string());
+    }
+    let public_key = ParsedRsaPublicKey::new(
+        &RSA_PSS_2048_8192_SHA384,
+        ark.tbs_certificate
+            .subject_pki
+            .subject_public_key
+            .data
+            .as_ref(),
+    )
+    .map_err(|e| format!("SNP ARK key is not RSA PKCS#1: {e}"))?;
+    public_key
+        .verify_sig(
+            crl.tbs_cert_list.as_ref(),
+            crl.signature_value.data.as_ref(),
+        )
+        .map_err(|e| format!("AMD SNP CRL signature verification failed: {e}"))
 }
 
 pub(super) fn verify_amd_snp_cert_signature(
@@ -3184,6 +3272,148 @@ mod tests {
         assert_eq!(
             tdx_dcap_verification_policy().tdx_tcb_revocation_policy,
             dcap_rs::TdxTcbRevocationPolicy::RejectRevokedSgxPcePartialMatch
+        );
+    }
+
+    #[test]
+    fn amd_snp_multi_crl_revocation_is_order_independent() {
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::rsa::{KeyPair as RsaKeyPair, KeySize};
+        use aws_lc_rs::signature::{KeyPair, RSA_PSS_SHA384};
+        use std::str::FromStr;
+        use std::time::Duration;
+        use x509_cert::crl::{CertificateList, RevokedCert, TbsCertList};
+        use x509_cert::der::asn1::{BitString, ObjectIdentifier};
+        use x509_cert::der::{Any, Encode};
+        use x509_cert::name::Name;
+        use x509_cert::serial_number::SerialNumber;
+        use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+        use x509_cert::time::{Time, Validity};
+        use x509_cert::{Certificate, TbsCertificate, Version};
+
+        let rng = SystemRandom::new();
+        let ark_key = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+        let ask_key = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+        let rsa_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+        let rsa_pss_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
+        let pss_alg = AlgorithmIdentifierOwned {
+            oid: rsa_pss_oid,
+            parameters: None,
+        };
+        let spki_for = |key: &RsaKeyPair| SubjectPublicKeyInfoOwned {
+            algorithm: AlgorithmIdentifierOwned {
+                oid: rsa_oid,
+                parameters: Some(Any::null()),
+            },
+            subject_public_key: BitString::from_bytes(key.public_key().as_ref()).unwrap(),
+        };
+        let sign_pss = |key: &RsaKeyPair, tbs: &[u8]| {
+            let mut sig = vec![0u8; key.public_modulus_len()];
+            key.sign(&RSA_PSS_SHA384, &rng, tbs, &mut sig).unwrap();
+            sig
+        };
+
+        let ark_name = Name::from_str("CN=ARK-Test").unwrap();
+        let ask_name = Name::from_str("CN=ASK-Test").unwrap();
+        let not_before = Time::from(
+            x509_cert::der::asn1::UtcTime::from_unix_duration(Duration::from_secs(1_700_000_000))
+                .unwrap(),
+        );
+        let not_after = Time::from(
+            x509_cert::der::asn1::UtcTime::from_unix_duration(Duration::from_secs(1_900_000_000))
+                .unwrap(),
+        );
+
+        let build_cert = |serial: u8, subject: Name, key: &RsaKeyPair| {
+            let tbs = TbsCertificate {
+                version: Version::V3,
+                serial_number: SerialNumber::from(serial),
+                signature: pss_alg.clone(),
+                issuer: ark_name.clone(),
+                validity: Validity {
+                    not_before,
+                    not_after,
+                },
+                subject,
+                subject_public_key_info: spki_for(key),
+                issuer_unique_id: None,
+                subject_unique_id: None,
+                extensions: None,
+            };
+            let tbs_der = tbs.to_der().unwrap();
+            let sig = sign_pss(&ark_key, &tbs_der);
+            Certificate {
+                tbs_certificate: tbs,
+                signature_algorithm: pss_alg.clone(),
+                signature: BitString::from_bytes(&sig).unwrap(),
+            }
+            .to_der()
+            .unwrap()
+        };
+
+        let ark_der = build_cert(1, ark_name.clone(), &ark_key);
+        let ask_serial: u8 = 0x42;
+        let ask_der = build_cert(ask_serial, ask_name, &ask_key);
+
+        let build_crl = |revoked: Option<Vec<RevokedCert>>| {
+            let tbs = TbsCertList {
+                version: Version::V2,
+                signature: pss_alg.clone(),
+                issuer: ark_name.clone(),
+                this_update: not_before,
+                next_update: Some(not_after),
+                revoked_certificates: revoked,
+                crl_extensions: None,
+            };
+            let tbs_der = tbs.to_der().unwrap();
+            let sig = sign_pss(&ark_key, &tbs_der);
+            CertificateList {
+                tbs_cert_list: tbs,
+                signature_algorithm: pss_alg.clone(),
+                signature: BitString::from_bytes(&sig).unwrap(),
+            }
+            .to_der()
+            .unwrap()
+        };
+
+        let clean_crl = build_crl(None);
+        let revoking_crl = build_crl(Some(vec![RevokedCert {
+            serial_number: SerialNumber::new(&[ask_serial]).unwrap(),
+            revocation_date: not_before,
+            crl_entry_extensions: None,
+        }]));
+
+        let (_, ark_cert) = X509Certificate::from_der(&ark_der).unwrap();
+        let (_, ask_cert) = X509Certificate::from_der(&ask_der).unwrap();
+        let now_unix = 1_800_000_000u64;
+        let now = ASN1Time::from_timestamp(now_unix as i64).unwrap();
+
+        verify_amd_snp_crl_against_ark_der(&clean_crl, &ark_der, now_unix).unwrap();
+        verify_amd_snp_crls(
+            &ark_cert,
+            &ask_cert,
+            "ASK",
+            std::slice::from_ref(&clean_crl),
+            now,
+        )
+        .unwrap();
+
+        let err_clean_first = verify_amd_snp_crls(
+            &ark_cert,
+            &ask_cert,
+            "ASK",
+            &[clean_crl.clone(), revoking_crl.clone()],
+            now,
+        )
+        .unwrap_err();
+        assert!(err_clean_first.contains("revoked"), "{err_clean_first}");
+
+        let err_revoking_first =
+            verify_amd_snp_crls(&ark_cert, &ask_cert, "ASK", &[revoking_crl, clean_crl], now)
+                .unwrap_err();
+        assert!(
+            err_revoking_first.contains("revoked"),
+            "{err_revoking_first}"
         );
     }
 }

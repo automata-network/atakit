@@ -1,4 +1,5 @@
 //! Display only public disk operation fields. Never print an entire response.
+use atakit_attestation_client::portal::channel::PortalHttpClient;
 use indicatif::{ProgressBar, ProgressStyle};
 use serde_json::Value;
 use std::{
@@ -94,7 +95,7 @@ impl Drop for Monitor {
         self.0.abort();
     }
 }
-pub(crate) fn start(client: &reqwest::Client, host: &str, port: u16) -> Monitor {
+pub(crate) fn start(client: &PortalHttpClient, host: &str, port: u16) -> Monitor {
     let client = client.clone();
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let host = if host.contains(':') {
@@ -103,13 +104,17 @@ pub(crate) fn start(client: &reqwest::Client, host: &str, port: u16) -> Monitor 
         host.to_string()
     };
     let base = format!("https://{host}:{port}");
-    Monitor(tokio::spawn(async move { monitor(&client, &base).await }))
+    Monitor(tokio::spawn(async move {
+        if let Err(error) = monitor(&client, &base).await {
+            eprintln!("{error}");
+        }
+    }))
 }
 
-pub(super) async fn monitor(client: &reqwest::Client, base: &str) {
+pub(super) async fn monitor(client: &PortalHttpClient, base: &str) -> anyhow::Result<()> {
     let mut display = Display::default();
     loop {
-        let status = super::disk::poll_status(client, &format!("{base}/status")).await;
+        let status = super::disk::poll_status(client, &format!("{base}/status")).await?;
         display.update(&status);
         tokio::time::sleep(Duration::from_secs(1)).await;
     }

@@ -141,6 +141,15 @@ struct AppState {
     runner: Arc<dyn VerificationRunner>,
 }
 
+struct VerifySessionBundleInput {
+    session_evidence: ChallengeBoundSessionEvidence,
+    expected_challenge: [u8; 32],
+    expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
+    gpu: GpuRequest,
+    base_image: AppRef,
+    workload: AppRef,
+}
+
 // async_trait generates a must_use future that Clippy already treats as must_use.
 #[allow(clippy::double_must_use)]
 #[async_trait]
@@ -157,12 +166,7 @@ trait VerificationRunner: Send + Sync {
 
     async fn verify_session_bundle(
         &self,
-        session_evidence: ChallengeBoundSessionEvidence,
-        expected_challenge: [u8; 32],
-        expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
-        gpu: GpuRequest,
-        base_image: AppRef,
-        workload: AppRef,
+        input: VerifySessionBundleInput,
         permit: OwnedSemaphorePermit,
     ) -> Result<VerifyResponse, ApiError>;
 }
@@ -410,14 +414,17 @@ impl VerificationRunner for RuntimeRunner {
 
     async fn verify_session_bundle(
         &self,
-        session_evidence: ChallengeBoundSessionEvidence,
-        expected_challenge: [u8; 32],
-        expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
-        gpu: GpuRequest,
-        base_image: AppRef,
-        workload: AppRef,
+        input: VerifySessionBundleInput,
         permit: OwnedSemaphorePermit,
     ) -> Result<VerifyResponse, ApiError> {
+        let VerifySessionBundleInput {
+            session_evidence,
+            expected_challenge,
+            expected_gcp_instance,
+            gpu,
+            base_image,
+            workload,
+        } = input;
         let expected_base_image_id = atakit_cvm_encoding::base_image_id(&base_image);
         let expected_workload_id = atakit_cvm_encoding::workload_id(&workload);
         let mode = self.session_verification_mode(&base_image, &workload)?;
@@ -575,12 +582,14 @@ async fn verify_session_bundle(
         state
             .runner
             .verify_session_bundle(
-                request.session_evidence,
-                expected_challenge,
-                request.expected_gcp_instance,
-                gpu,
-                base_image,
-                workload,
+                VerifySessionBundleInput {
+                    session_evidence: request.session_evidence,
+                    expected_challenge,
+                    expected_gcp_instance: request.expected_gcp_instance,
+                    gpu,
+                    base_image,
+                    workload,
+                },
                 permit,
             )
             .await
@@ -898,12 +907,7 @@ mod tests {
 
         async fn verify_session_bundle(
             &self,
-            _session_evidence: ChallengeBoundSessionEvidence,
-            _expected_challenge: [u8; 32],
-            _expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
-            _gpu: GpuRequest,
-            _base_image: AppRef,
-            _workload: AppRef,
+            _input: VerifySessionBundleInput,
             _permit: OwnedSemaphorePermit,
         ) -> Result<VerifyResponse, ApiError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -927,12 +931,7 @@ mod tests {
 
         async fn verify_session_bundle(
             &self,
-            _session_evidence: ChallengeBoundSessionEvidence,
-            _expected_challenge: [u8; 32],
-            _expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
-            _gpu: GpuRequest,
-            _base_image: AppRef,
-            _workload: AppRef,
+            _input: VerifySessionBundleInput,
             _permit: OwnedSemaphorePermit,
         ) -> Result<VerifyResponse, ApiError> {
             std::future::pending().await
@@ -969,12 +968,7 @@ mod tests {
 
         async fn verify_session_bundle(
             &self,
-            _session_evidence: ChallengeBoundSessionEvidence,
-            _expected_challenge: [u8; 32],
-            _expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
-            _gpu: GpuRequest,
-            _base_image: AppRef,
-            _workload: AppRef,
+            _input: VerifySessionBundleInput,
             _permit: OwnedSemaphorePermit,
         ) -> Result<VerifyResponse, ApiError> {
             Err(ApiError::bad_request("test runner"))
@@ -997,12 +991,7 @@ mod tests {
 
         async fn verify_session_bundle(
             &self,
-            _session_evidence: ChallengeBoundSessionEvidence,
-            _expected_challenge: [u8; 32],
-            _expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
-            _gpu: GpuRequest,
-            _base_image: AppRef,
-            _workload: AppRef,
+            _input: VerifySessionBundleInput,
             permit: OwnedSemaphorePermit,
         ) -> Result<VerifyResponse, ApiError> {
             let started = self.started.clone();
@@ -1326,22 +1315,19 @@ mod tests {
         }
         async fn verify_session_bundle(
             &self,
-            _: ChallengeBoundSessionEvidence,
-            _: [u8; 32],
-            _: Option<atakit_attestation::GcpInstanceIdentity>,
-            gpu: GpuRequest,
-            _: AppRef,
-            _: AppRef,
+            input: VerifySessionBundleInput,
             _: OwnedSemaphorePermit,
         ) -> Result<VerifyResponse, ApiError> {
-            gpu.finish(
-                std::time::UNIX_EPOCH + Duration::from_secs(1796220000),
-                self.0.clone(),
-                TrustProvenance::default(),
-                [0; 32],
-                [0; 32],
-            )
-            .await
+            input
+                .gpu
+                .finish(
+                    std::time::UNIX_EPOCH + Duration::from_secs(1796220000),
+                    self.0.clone(),
+                    TrustProvenance::default(),
+                    [0; 32],
+                    [0; 32],
+                )
+                .await
         }
     }
 

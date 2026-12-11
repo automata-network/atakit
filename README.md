@@ -187,6 +187,10 @@ atakit image ls
 # Include remote (GitHub Releases) images
 atakit image ls --remote
 
+# Inspect local publisher identity from baseimage.toml (unverified local metadata)
+atakit image inspect automata-linux:v0.3.7-debug
+atakit image inspect automata-linux:v0.3.7-debug --json
+
 # Query a specific GitHub repository
 atakit image ls --remote --repo automata-network/debug-linux
 
@@ -210,6 +214,11 @@ atakit workload create my-workload
 # Build a workload into a .atawl archive
 atakit workload build -d ./my-workload
 
+# Share one source tree across multiple workload configs.
+# --file is absolute or relative to --dir; image and data paths still use --dir.
+# Pass the built .atawl archive path explicitly to `workload publish` / `cloud deploy`.
+atakit workload build -d . --file workloads/validator/atakit-workload.toml
+
 # Package paths are logical absolute paths. By default, measured files are read
 # from ./my-workload/measured-data. The unmeasured root is used to expand or
 # validate unmeasured declarations; contents are not embedded in the archive.
@@ -230,6 +239,32 @@ atakit workload publish my-service:v0.0.1
 # Query on-chain workload spec
 atakit workload spec <workload-id>
 ```
+
+### Local emulator
+
+Run workloads locally against a native Portal Unix socket (local-bound by default,
+no Anvil or signing keys required; opt into `--registration required` for a local
+Anvil fork with mocked hardware verifiers). Supports format-17 source configs,
+direct `.atawl` archives, Compose parity, and all 11 `/baby-container/*` endpoints.
+
+```sh
+# Start local-bound emulator (default: --registration off, no Anvil)
+atakit emulator up --workload ./my-workload
+
+# Run a built .atawl archive directly
+atakit emulator up --workload ./my-workload-v0.0.1.atawl
+
+# Opt into chain-bound emulation against a local Anvil fork (gcp-tdx)
+atakit emulator up --registration required --target my-gcp --workload ./my-workload-v0.0.1.atawl
+
+# Run containers with Docker/Podman Compose, inspect status, rotate/revoke, or tear down
+atakit emulator workload-compose up -d
+atakit emulator status --json
+atakit emulator session rotate
+atakit emulator down
+```
+
+See [crates/atakit-emulator/README.md](crates/atakit-emulator/README.md) for details.
 
 ### Cloud deployment
 

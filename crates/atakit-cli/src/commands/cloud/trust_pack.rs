@@ -31,7 +31,7 @@ pub(super) fn load(
         bail!("trust-pack verification requires --collateral-trust-pack, --collateral-publisher-key, --workload-trust-pack and --workload-publisher-key");
     };
     if has_chain {
-        bail!("trust packs cannot be combined with a configured chain; remove the target/default chain and --chain to use trust-pack verification");
+        bail!("trust packs cannot be combined with a configured chain; remove the target/default chain and --chain (or pass --no-chain / set chain = \"\" on the target) to use trust-pack verification");
     }
     if args.measurements.is_some()
         || !args.measurement_publisher_key.is_empty()

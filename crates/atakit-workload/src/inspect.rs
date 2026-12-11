@@ -1,6 +1,9 @@
 use std::collections::BTreeSet;
-use std::io::{Cursor, Read};
+use std::io::{BufReader, Cursor, Read};
 use std::path::{Component, Path, PathBuf};
+
+/// Maximum accepted decompressed `manifest.json` size when inspecting an `.atawl` archive (16 MiB).
+pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
 use sha2::{Digest, Sha256, Sha384};
 
@@ -80,13 +83,19 @@ pub async fn inspect_workload(opts: &InspectOptions) -> Result<InspectResult, Wo
     }
 }
 
-/// Inspect from an `.atawl` archive: extract manifest, compute PCR23.
-fn inspect_archive(archive_path: &std::path::Path) -> Result<InspectResult, WorkloadError> {
+/// Inspect from an `.atawl` archive file in a single streaming pass without
+/// loading the whole archive into memory.
+pub fn inspect_workload_archive_file(archive_path: &Path) -> Result<InspectResult, WorkloadError> {
     let file = std::fs::File::open(archive_path).map_err(|e| WorkloadError::ReadFile {
         path: archive_path.to_path_buf(),
         source: e,
     })?;
-    inspect_workload_archive_reader(file)
+    inspect_workload_archive_reader(BufReader::new(file))
+}
+
+/// Inspect from an `.atawl` archive: extract manifest, compute PCR23.
+fn inspect_archive(archive_path: &std::path::Path) -> Result<InspectResult, WorkloadError> {
+    inspect_workload_archive_file(archive_path)
 }
 
 /// Inspect an `.atawl` archive from one immutable byte snapshot.
@@ -106,8 +115,16 @@ where
     let mut manifest_toml = false;
     let mut archive_root = None;
     let mut seen_paths = BTreeSet::new();
+    let mut entry_count = 0usize;
     for entry in archive.entries().map_err(WorkloadError::Io)? {
-        let mut entry = entry.map_err(WorkloadError::Io)?;
+        entry_count += 1;
+        if entry_count > crate::archive::MAX_EXTRACT_ENTRIES {
+            return Err(WorkloadError::Validation(format!(
+                "workload archive exceeds maximum entry count ({})",
+                crate::archive::MAX_EXTRACT_ENTRIES
+            )));
+        }
+        let entry = entry.map_err(WorkloadError::Io)?;
         let path = normalize_archive_path(&entry.path().map_err(WorkloadError::Io)?)?;
         if !seen_paths.insert(path.clone()) {
             return Err(WorkloadError::Validation(format!(
@@ -159,10 +176,26 @@ where
                     "workload archive manifest.json is not a regular file".into(),
                 ));
             }
-            let mut content = String::new();
+            if entry.size() > MAX_MANIFEST_BYTES {
+                return Err(WorkloadError::Validation(format!(
+                    "workload archive manifest.json exceeds maximum size ({MAX_MANIFEST_BYTES} bytes)"
+                )));
+            }
+            let mut raw = Vec::new();
             entry
-                .read_to_string(&mut content)
+                .take(MAX_MANIFEST_BYTES + 1)
+                .read_to_end(&mut raw)
                 .map_err(WorkloadError::Io)?;
+            if raw.len() as u64 > MAX_MANIFEST_BYTES {
+                return Err(WorkloadError::Validation(format!(
+                    "workload archive manifest.json exceeds maximum size ({MAX_MANIFEST_BYTES} bytes)"
+                )));
+            }
+            let content = String::from_utf8(raw).map_err(|_| {
+                WorkloadError::Validation(
+                    "workload archive manifest.json is not valid UTF-8".into(),
+                )
+            })?;
             manifest_json = Some(content);
         } else if path == Path::new(root).join("manifest.toml") {
             // A `manifest.toml` archive is format 1, which records no

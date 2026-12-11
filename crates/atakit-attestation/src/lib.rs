@@ -351,6 +351,27 @@ pub fn amd_snp_ark_from_cert_table(table: &[u8]) -> std::result::Result<Vec<u8>,
         .ok_or_else(|| "SNP certificate table is missing the ARK certificate".to_string())
 }
 
+/// Verify that a DER-encoded root certificate is a valid, currently active,
+/// self-issued, self-signed CA certificate.
+pub fn verify_self_signed_root_ca_der(
+    der: &[u8],
+    now_unix: u64,
+    is_amd_ark: bool,
+    label: &str,
+) -> std::result::Result<(), String> {
+    verification_core::verify_self_signed_root_ca_der(der, now_unix, is_amd_ark, label)
+}
+
+/// Verify that a DER-encoded AMD SNP CRL is issued by `ark_der`, currently valid,
+/// and carries a valid RSA-PSS/SHA-384 signature from `ark_der`.
+pub fn verify_amd_snp_crl_against_ark_der(
+    crl_der: &[u8],
+    ark_der: &[u8],
+    now_unix: u64,
+) -> std::result::Result<(), String> {
+    verification_core::verify_amd_snp_crl_against_ark_der(crl_der, ark_der, now_unix)
+}
+
 /// Select the manually trusted MAA key that signed an Azure binding and add
 /// the JWT metadata required by session verification.
 ///
@@ -888,8 +909,9 @@ pub struct PcrSpec384 {
     pub comparison: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VerificationInputs {
+    pub tls_ekm: [u8; 32],
     pub nonce: [u8; 32],
     pub live_peer_cert_der: Vec<u8>,
     pub response: TlsAttestationResponse,
@@ -979,6 +1001,8 @@ pub fn amd_snp_security_state(report: &[u8]) -> std::result::Result<AmdSnpSecuri
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifiedTlsIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ak_fingerprint: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gcp_instance: Option<VerifiedGcpInstance>,
     pub cert_der: Vec<u8>,
@@ -1355,8 +1379,11 @@ fn verify_tls_attestation_internal(
         &mut report,
         &mut errors,
         "response-format",
-        inputs.response.format == 2,
-        format!("expected 2, got {}", inputs.response.format),
+        inputs.response.format == 3,
+        format!(
+            "expected TLS attestation format 3, got {}",
+            inputs.response.format
+        ),
     );
 
     let response_nonce = decode_b64_32("nonce", &inputs.response.nonce);
@@ -1443,7 +1470,12 @@ fn verify_tls_attestation_internal(
     let live_sha: [u8; 32] = Sha256::digest(&inputs.live_peer_cert_der).into();
     report.evidence.live_tls_cert_sha256 = Some(hex0x(&live_sha));
 
-    if let (Some(cert_der), Some(expected_sha)) = (&response_cert_der, response_cert_sha) {
+    let expected_qd = response_cert_sha.map(|expected_sha| {
+        compute_tls_bootstrap_qualifying_data_v3(&inputs.nonce, &expected_sha, &inputs.tls_ekm)
+    });
+    if let (Some(cert_der), Some(expected_sha), Some(expected_qd)) =
+        (&response_cert_der, response_cert_sha, expected_qd)
+    {
         let actual_sha: [u8; 32] = Sha256::digest(cert_der).into();
         check(
             &mut report,
@@ -1460,7 +1492,6 @@ fn verify_tls_attestation_internal(
             "live peer certificate hash does not match attested hash".to_string(),
         );
 
-        let expected_qd = compute_tls_bootstrap_qualifying_data(&inputs.nonce, &expected_sha);
         match decode_hex_32("qualifyingData", &inputs.response.qualifying_data) {
             Ok(got_qd) => {
                 report.evidence.qualifying_data = Some(inputs.response.qualifying_data);
@@ -1469,7 +1500,8 @@ fn verify_tls_attestation_internal(
                     &mut errors,
                     "qualifying-data",
                     got_qd == expected_qd,
-                    "qualifyingData does not match nonce and TLS cert hash".to_string(),
+                    "qualifyingData does not match nonce, TLS cert hash and TLS exporter"
+                        .to_string(),
                 );
                 if let Some(tpm_quote_bytes) = &tpm_quote_bytes {
                     authenticated_pcrs = verification_core::verify_tpm_quote(
@@ -1747,11 +1779,9 @@ fn verify_tls_attestation_internal(
             inputs.response.ak_binding.as_ref(),
             inputs.response.tee_evidence.as_ref(),
             tpm_ak_public.as_deref(),
-            response_cert_sha,
+            expected_qd,
         ) {
-            (Some(binding), Some(evidence), Some(ak_public), Some(cert_sha)) => {
-                let expected_qualifying_data =
-                    compute_tls_bootstrap_qualifying_data(&inputs.nonce, &cert_sha);
+            (Some(binding), Some(evidence), Some(ak_public), Some(expected_qualifying_data)) => {
                 aws_nitrotpm::verify_aws_tls_attestation(
                     &mut report,
                     &mut errors,
@@ -2126,8 +2156,24 @@ fn verify_tls_attestation_internal(
         );
     }
 
+    let fingerprint = if errors.is_empty() {
+        match ak_fingerprint(
+            &inputs.response.platform.cloud,
+            inputs.response.ak_binding.as_ref(),
+            tpm_ak_public.as_deref().unwrap_or_default(),
+        ) {
+            Ok(value) => Some(value),
+            Err(detail) => {
+                fail(&mut report, &mut errors, "ak-fingerprint", detail);
+                None
+            }
+        }
+    } else {
+        None
+    };
     if errors.is_empty() {
         Ok(VerifiedTlsIdentity {
+            ak_fingerprint: fingerprint,
             gcp_instance,
             cert_der: response_cert_der.unwrap_or_default(),
             cert_sha256: response_cert_sha.unwrap_or(live_sha),
@@ -2939,15 +2985,46 @@ fn parse_measurement_attributes(
     Ok(attributes)
 }
 
-pub fn compute_tls_bootstrap_qualifying_data(
+fn ak_fingerprint(
+    cloud: &str,
+    binding: Option<&AkBinding>,
+    ak_public: &[u8],
+) -> std::result::Result<[u8; 32], String> {
+    if cloud == "azure" {
+        // aws-lc serializes the verified RSA modulus and exponent as canonical SPKI DER.
+        let key = verification_core::parse_azure_hclak_public_key(
+            binding.ok_or("missing Azure AK binding")?,
+        )?;
+        Ok(Sha256::digest(key.as_ref()).into())
+    } else {
+        let key = verification_core::parse_tpmt_public_ecc_p256(ak_public)?;
+        Ok(Sha256::digest(key.to_encoded_point(false).as_bytes()).into())
+    }
+}
+
+pub fn session_ak_fingerprint(
+    bundle: &SessionEvidenceBundle,
+) -> std::result::Result<[u8; 32], String> {
+    if bundle.platform.cloud == "azure" {
+        let binding = azure_maa_binding_from_session_bundle(bundle)?;
+        ak_fingerprint("azure", Some(&binding), &[])
+    } else {
+        let public =
+            decode_b64("ak_public", &bundle.ak_evidence.ak_public).map_err(|e| e.to_string())?;
+        ak_fingerprint(&bundle.platform.cloud, None, &public)
+    }
+}
+
+pub fn compute_tls_bootstrap_qualifying_data_v3(
     nonce: &[u8; 32],
     tls_cert_sha256: &[u8; 32],
+    tls_ekm: &[u8; 32],
 ) -> [u8; 32] {
-    let domain: [u8; 32] = Keccak256::digest(b"ATAKIT_TLS_BOOTSTRAP_V1").into();
-    let mut encoded = [0u8; 96];
-    encoded[0..32].copy_from_slice(&domain);
+    let mut encoded = [0u8; 128];
+    encoded[..32].copy_from_slice(&Keccak256::digest(b"ATAKIT_TLS_BOOTSTRAP_V3"));
     encoded[32..64].copy_from_slice(nonce);
     encoded[64..96].copy_from_slice(tls_cert_sha256);
+    encoded[96..].copy_from_slice(tls_ekm);
     Keccak256::digest(encoded).into()
 }
 
@@ -3380,9 +3457,13 @@ mod tests {
         report
     }
 
-    fn response_for(nonce: [u8; 32], cert: &[u8], cloud: &str) -> TlsAttestationResponse {
+    pub(super) fn response_for(
+        nonce: [u8; 32],
+        cert: &[u8],
+        cloud: &str,
+    ) -> TlsAttestationResponse {
         let cert_sha: [u8; 32] = Sha256::digest(cert).into();
-        let qd = compute_tls_bootstrap_qualifying_data(&nonce, &cert_sha);
+        let qd = compute_tls_bootstrap_qualifying_data_v3(&nonce, &cert_sha, &[0; 32]);
         let pcr = [0xaau8; 32];
         let pcr15 = if cloud == "gcp" {
             Some(expected_gcp_tdx_pcr15_for_uuid(&[0x42u8; 16]))
@@ -3407,7 +3488,7 @@ mod tests {
             });
         }
         TlsAttestationResponse {
-            format: 2,
+            format: 3,
             nonce: URL_SAFE_NO_PAD.encode(nonce),
             tls_cert_der: URL_SAFE_NO_PAD.encode(cert),
             tls_cert_sha256: hex0x(&cert_sha),
@@ -3443,7 +3524,7 @@ mod tests {
         cert: &[u8],
     ) -> (TlsAttestationResponse, Vec<Vec<u8>>) {
         let cert_sha: [u8; 32] = Sha256::digest(cert).into();
-        let qd = compute_tls_bootstrap_qualifying_data(&nonce, &cert_sha);
+        let qd = compute_tls_bootstrap_qualifying_data_v3(&nonce, &cert_sha, &[0; 32]);
         let pcr = [0xaau8; 32];
         let uuid = [0x42u8; 16];
         let pcr15 = expected_gcp_tdx_pcr15_for_uuid(&uuid);
@@ -3451,7 +3532,7 @@ mod tests {
         let (ak_public, signature, cert_chain, roots) = fake_gcp_ak_chain_and_signature(&quote);
         (
             TlsAttestationResponse {
-                format: 2,
+                format: 3,
                 nonce: URL_SAFE_NO_PAD.encode(nonce),
                 tls_cert_der: URL_SAFE_NO_PAD.encode(cert),
                 tls_cert_sha256: hex0x(&cert_sha),
@@ -3509,14 +3590,14 @@ mod tests {
     ) -> (TlsAttestationResponse, Vec<Vec<u8>>, Vec<u8>) {
         let (snp_report, ark, auxblob) = fixture_gcp_snp_report_and_certs();
         let cert_sha: [u8; 32] = Sha256::digest(cert).into();
-        let qd = compute_tls_bootstrap_qualifying_data(&nonce, &cert_sha);
+        let qd = compute_tls_bootstrap_qualifying_data_v3(&nonce, &cert_sha, &[0; 32]);
         let pcr = [0xaau8; 32];
         let pcr15 = expected_gcp_snp_pcr15(&snp_report).expect("fixture SNP PCR15");
         let quote = fake_tpm_quote(&qd, &[(4, pcr), (15, pcr15)]);
         let (ak_public, signature, cert_chain, roots) = fake_gcp_ak_chain_and_signature(&quote);
         (
             TlsAttestationResponse {
-                format: 2,
+                format: 3,
                 nonce: URL_SAFE_NO_PAD.encode(nonce),
                 tls_cert_der: URL_SAFE_NO_PAD.encode(cert),
                 tls_cert_sha256: hex0x(&cert_sha),
@@ -4409,6 +4490,7 @@ mod tests {
         let pcr = format!("0x{}", "aa".repeat(32));
         let (response, gcp_roots) = gcp_response_and_roots(nonce, cert);
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -4642,6 +4724,24 @@ mod tests {
     }
 
     #[test]
+    fn verify_self_signed_root_ca_and_amd_crl_helpers_validate_real_milan_fixture() {
+        let (_, ark, _) = fixture_gcp_snp_report_and_certs();
+        let crl = fixture_amd_milan_crl();
+        let now = snp_fixture_time()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        crate::verify_self_signed_root_ca_der(&ark, now, true, "AMD Milan ARK").unwrap();
+        crate::verify_amd_snp_crl_against_ark_der(&crl, &ark, now).unwrap();
+
+        let mut bad_crl = crl.clone();
+        *bad_crl.last_mut().unwrap() ^= 1;
+        assert!(crate::verify_amd_snp_crl_against_ark_der(&bad_crl, &ark, now).is_err());
+        assert!(crate::verify_amd_snp_crl_against_ark_der(&crl, &ark, 1_786_233_600).is_err());
+    }
+
+    #[test]
     fn rejects_gcp_snp_report_with_expired_vek_certificate() {
         let (report, ark, auxblob) = fixture_gcp_snp_report_and_certs();
         let after_vek_expiry = UNIX_EPOCH + std::time::Duration::from_secs(2_050_000_000);
@@ -4690,6 +4790,7 @@ mod tests {
         .expect("AMD SNP verification collateral");
 
         VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -4877,6 +4978,7 @@ mod tests {
         let cert = b"cert";
         let response = response_for(nonce, cert, "gcp");
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -4902,6 +5004,7 @@ mod tests {
         let gcp_root_hash: [u8; 32] = Keccak256::digest(&gcp_roots[0]).into();
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -4935,6 +5038,7 @@ mod tests {
         evidence.report = URL_SAFE_NO_PAD.encode(quote);
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response: response.clone(),
@@ -4963,6 +5067,7 @@ mod tests {
             "value": true,
         })];
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response: response.clone(),
@@ -4984,6 +5089,7 @@ mod tests {
         );
         let failure = verify_tls_attestation_with_workload_attributes(
             VerificationInputs {
+                tls_ekm: [0; 32],
                 nonce,
                 live_peer_cert_der: cert.to_vec(),
                 response: response.clone(),
@@ -5012,6 +5118,7 @@ mod tests {
         )]);
         let failure = verify_tls_attestation_with_workload_attributes(
             VerificationInputs {
+                tls_ekm: [0; 32],
                 nonce,
                 live_peer_cert_der: cert.to_vec(),
                 response: response.clone(),
@@ -5038,6 +5145,7 @@ mod tests {
         )]);
         let failure = verify_tls_attestation_with_workload_attributes(
             VerificationInputs {
+                tls_ekm: [0; 32],
                 nonce,
                 live_peer_cert_der: cert.to_vec(),
                 response,
@@ -5075,6 +5183,7 @@ mod tests {
         });
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response: response.clone(),
@@ -5113,6 +5222,7 @@ mod tests {
                 .push(serde_json::json!({"name": name, "value": true}));
         }
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response: response.clone(),
@@ -5136,6 +5246,7 @@ mod tests {
 
         let failure = verify_tls_attestation_with_workload_attributes(
             VerificationInputs {
+                tls_ekm: [0; 32],
                 nonce,
                 live_peer_cert_der: cert.to_vec(),
                 response: response.clone(),
@@ -5176,6 +5287,7 @@ mod tests {
         ]);
         let failure = verify_tls_attestation_with_workload_attributes(
             VerificationInputs {
+                tls_ekm: [0; 32],
                 nonce,
                 live_peer_cert_der: cert.to_vec(),
                 response,
@@ -5215,6 +5327,7 @@ mod tests {
             .sha256 = Some(format!("0x{}", "bb".repeat(32)));
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -5254,6 +5367,7 @@ mod tests {
             });
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -5332,6 +5446,7 @@ mod tests {
             .push_str("00");
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -5374,6 +5489,7 @@ mod tests {
         policy.pack.profiles_mut().push(duplicate);
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -5406,6 +5522,7 @@ mod tests {
         policy.pack.profiles_mut()[0].variants.push(duplicate);
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -5545,6 +5662,7 @@ mod tests {
             .clear();
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -5570,6 +5688,7 @@ mod tests {
         policy.pack.profiles_mut()[0].invariant_pcrs256.clear();
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -5596,6 +5715,7 @@ mod tests {
             dynamic_comparison256(DYNAMIC_SUBSET, vec![[0xaa; 32]]);
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -5623,6 +5743,7 @@ mod tests {
             dynamic_comparison256(DYNAMIC_SUBSEQUENCE, vec![[0xaa; 32]]);
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -5646,6 +5767,7 @@ mod tests {
         response.tpm.pcrs[0].sha256 = Some(format!("0x{}", "bb".repeat(32)));
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -5669,6 +5791,7 @@ mod tests {
         let nonce = [1u8; 32];
         let cert = b"cert";
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response: response_for(nonce, cert, "gcp"),
@@ -5699,6 +5822,7 @@ mod tests {
         policy.pack.profiles_mut()[0].variants[0].id = format!("0x{}", "44".repeat(32));
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -5723,6 +5847,7 @@ mod tests {
         response.tpm.pcrs[0].sha256 = Some(format!("0x{}", "bb".repeat(32)));
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -5747,6 +5872,7 @@ mod tests {
         response.tpm.pcrs[0].sha384 = Some(format!("0x{}", "bb".repeat(48)));
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -5897,6 +6023,7 @@ mod tests {
         });
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -5926,6 +6053,7 @@ mod tests {
         response.tpm.quote = URL_SAFE_NO_PAD.encode(&prefixed_quote[2..]);
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -5953,6 +6081,7 @@ mod tests {
         response.tpm.signature = URL_SAFE_NO_PAD.encode(signature);
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -5982,6 +6111,7 @@ mod tests {
         bind_azure_tdx_evidence_to_ak_binding(&mut response);
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -6028,6 +6158,7 @@ mod tests {
         response.ak_binding = Some(binding);
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -6065,6 +6196,7 @@ mod tests {
             Some(URL_SAFE_NO_PAD.encode(b"different HCL var_data"));
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -6102,6 +6234,7 @@ mod tests {
         bind_azure_snp_evidence_to_ak_binding(&mut response);
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -6157,6 +6290,7 @@ mod tests {
         );
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response: response.clone(),
@@ -6181,6 +6315,7 @@ mod tests {
             "value": true,
         })];
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -6608,6 +6743,7 @@ mod tests {
         evidence.report = URL_SAFE_NO_PAD.encode(snp_report);
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response: response.clone(),
@@ -6647,6 +6783,7 @@ mod tests {
                 .push(serde_json::json!({"name": name, "value": true}));
         }
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -7244,6 +7381,7 @@ mod tests {
         response.ak_binding = Some(binding);
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -7289,6 +7427,7 @@ mod tests {
         });
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -7320,6 +7459,7 @@ mod tests {
             URL_SAFE_NO_PAD.encode(fake_tpm_quote(&[0x55u8; 32], &[(4, [0xaau8; 32])]));
 
         let failure = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -7340,6 +7480,7 @@ mod tests {
     fn verifier_reports_wrong_nonce_and_cert() {
         let response = response_for([1u8; 32], b"cert-a", "gcp");
         let result = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce: [2u8; 32],
             live_peer_cert_der: b"cert-b".to_vec(),
             response,
@@ -7359,6 +7500,7 @@ mod tests {
         let cert = b"cert";
         let response = response_for(nonce, cert, "aws");
         let result = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,
@@ -7385,6 +7527,7 @@ mod tests {
         let cert = b"cert";
         let response = response_for(nonce, cert, "qemu");
         let result = verify_tls_attestation(VerificationInputs {
+            tls_ekm: [0; 32],
             nonce,
             live_peer_cert_der: cert.to_vec(),
             response,

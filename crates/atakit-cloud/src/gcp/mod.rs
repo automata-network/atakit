@@ -60,6 +60,10 @@ impl CloudProvider for GcpProvider {
     }
 
     async fn plan_deploy(&self, opts: &DeployOptions) -> Result<DeployPlan, CloudError> {
+        crate::init::validate_attach_disks_for_platform(
+            crate::PlatformKind::Gcp,
+            &opts.attached_disks,
+        )?;
         let names = ResourceNames::for_gcp(&opts.instance_name, &opts.image_ref);
         let mut steps = vec![DeployStep::CheckDeps];
 
@@ -308,6 +312,7 @@ impl CloudProvider for GcpProvider {
                                 name: disk.name.clone(),
                                 device_name: disk.device_name.clone(),
                                 id: Some(observed.id),
+                                index: Some(disk.index),
                             })
                             .await?;
                     } else {
@@ -742,6 +747,7 @@ mod tests {
                 name: "shared-models".into(),
                 device_name: "models".into(),
                 id: Some("4407688247581324541".into()),
+                index: Some(1),
             },
         );
         state.created_disks.insert(

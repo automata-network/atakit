@@ -74,7 +74,7 @@ impl CloudProvider for QemuProvider {
     async fn plan_deploy(&self, opts: &DeployOptions) -> Result<DeployPlan, CloudError> {
         if !opts.attached_disks.is_empty() {
             return Err(CloudError::Config {
-                message: "--attach-disk is currently supported only for GCP targets".into(),
+                message: "--attach-disk is supported only for AWS, Azure, and GCP targets".into(),
             });
         }
         // The base disk must be a local file — qemu can't "verify in cloud".

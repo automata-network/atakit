@@ -1249,7 +1249,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-attestation"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -1284,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-attestation-client"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "alloy",
  "alloy-ext",
@@ -1300,9 +1300,15 @@ dependencies = [
  "base64",
  "chrono",
  "dcap-rs",
+ "flate2",
  "futures-util",
  "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "k256",
+ "libc",
  "pccs-reader-rs",
  "pem",
  "rcgen",
@@ -1325,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-cli"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "alloy-ext",
  "anyhow",
@@ -1337,6 +1343,7 @@ dependencies = [
  "atakit-core",
  "atakit-cvm-encoding",
  "atakit-cvm-types",
+ "atakit-emulator",
  "atakit-image",
  "atakit-portal-chain",
  "atakit-workload",
@@ -1348,18 +1355,22 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "hyper",
+ "hyper-util",
  "indexmap 2.13.0",
  "indicatif",
  "k256",
  "nix",
  "owo-colors",
  "p256",
+ "pem",
  "rcgen",
  "reqwest",
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
  "sha2",
+ "sha3 0.10.8",
  "shell-escape",
  "tar",
  "tempfile",
@@ -1369,12 +1380,13 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "x509-cert",
  "zeroize",
 ]
 
 [[package]]
 name = "atakit-cloud"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "alloy",
  "async-trait",
@@ -1408,7 +1420,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-config"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "atakit-core",
  "indexmap 2.13.0",
@@ -1420,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64",
  "flate2",
@@ -1457,8 +1469,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "atakit-emulator"
+version = "0.8.1"
+dependencies = [
+ "alloy-primitives",
+ "alloy-sol-types",
+ "anyhow",
+ "atakit-attestation",
+ "atakit-core",
+ "atakit-cvm-encoding",
+ "atakit-cvm-types",
+ "atakit-portal-chain",
+ "atakit-workload",
+ "automata-tee-workload-measurement",
+ "axum",
+ "base64",
+ "bytes",
+ "chrono",
+ "clap",
+ "flate2",
+ "hex",
+ "k256",
+ "libc",
+ "p256",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sha2",
+ "sha3 0.10.8",
+ "tar",
+ "tempfile",
+ "tokio",
+ "toml",
+ "url",
+ "zstd",
+]
+
+[[package]]
 name = "atakit-github"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "atakit-core",
  "futures-util",
@@ -1472,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-image"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "atakit-core",
  "atakit-github",
@@ -1504,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-portal-chain"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -1547,7 +1597,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-workload"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "atakit-cloud",
  "atakit-core",
@@ -2832,6 +2882,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "h2"
+version = "0.4.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6cb093c84e8bd9b188d4c4a8cb6579fc016968d14c99882163cd3ff402a4f155"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap 2.13.0",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2997,6 +3066,7 @@ dependencies = [
  "bytes",
  "futures-channel",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "httparse",

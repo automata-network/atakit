@@ -1,5 +1,6 @@
 //! Interaction with the portal under verification.
 
+pub mod channel;
 pub mod session;
 pub mod status;
 pub mod tls;

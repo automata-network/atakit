@@ -18,6 +18,9 @@ use k256::ecdsa::{Signature, SigningKey};
 use owo_colors::OwoColorize;
 use serde::Deserialize;
 
+#[path = "trustpack_fetch_roots.rs"]
+pub mod fetch_roots;
+
 use crate::config::Config;
 
 /// ECDSA secp256k1, matching `ALGO_ID_ES256K` in the registry contracts.
@@ -29,6 +32,8 @@ pub enum TrustPackCommand {
     Build(BuildArgs),
     /// Verify a `.atatp` trust pack and print what it contains
     Inspect(InspectArgs),
+    /// Fetch official vendor trust roots and CRLs over HTTPS and print their fingerprints
+    FetchRoots(fetch_roots::FetchRootsArgs),
 }
 
 #[derive(Args)]

@@ -7,11 +7,12 @@
 //! re-exported below, so `atakit cloud verify-session`, `atakit cloud deploy`,
 //! and `atakit cloud session status` are unchanged.
 
+use atakit_attestation_client::portal::channel::{PortalCertificateChanged, PortalHttpClient};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use atakit_core::{NullReporter, ProgressHandle, ProgressReporter};
+use atakit_core::{ProgressHandle, ProgressReporter};
 use futures_util::TryStreamExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -86,7 +87,8 @@ pub async fn portal_tls_mode_for_init_chain(
             return Err(CloudError::Config {
                 message: format!(
                     "a configured chain resolves every trust input from the registry, so {} \
-                     cannot also be supplied; drop them, or verify explicitly without a chain",
+                     cannot also be supplied; drop them, or verify explicitly without a chain \
+                     (pass --no-chain or set chain = \"\" on the target)",
                     conflicting.join(", ")
                 ),
             });
@@ -215,9 +217,10 @@ pub fn parse_disk_setup(
 }
 
 /// Parse repeatable `--attach-disk NAME=DISK` arguments against the workload's
-/// declared disks. Each declared disk and each cloud disk name may appear at
-/// most once, and the cloud disk name must be a simple resource name (no path
-/// separators or cross-project/zone references).
+/// declared disks. Each declared disk and each cloud disk reference may appear
+/// at most once. Accepts a single resource identifier (GCP disk name or AWS
+/// `vol-...` ID) or a two-segment `RESOURCE_GROUP/DISK_NAME` reference (Azure);
+/// provider-specific syntax is enforced by [`validate_attach_disks_for_platform`].
 pub fn parse_attach_disks(
     raw: &[String],
     declared: &BTreeMap<String, Vec<String>>,
@@ -242,14 +245,20 @@ pub fn parse_attach_disks(
                 ),
             });
         }
-        if disk.is_empty()
-            || !disk
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        {
+        let valid_syntax = if let Some((rg, azure_name)) = disk.split_once('/') {
+            !azure_name.contains('/')
+                && crate::azure::disk::parse_existing_disk_ref(disk).is_ok()
+                && !rg.is_empty()
+        } else {
+            !disk.is_empty()
+                && disk
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        };
+        if !valid_syntax {
             return Err(CloudError::Config {
                 message: format!(
-                    "--attach-disk disk name '{disk}' for '{name}' must be a non-empty cloud disk name containing only ASCII letters, digits, '-' or '_'"
+                    "--attach-disk disk reference '{disk}' for '{name}' must be a cloud disk name (GCP), volume ID (AWS vol-...), or RESOURCE_GROUP/DISK_NAME (Azure)"
                 ),
             });
         }
@@ -267,6 +276,65 @@ pub fn parse_attach_disks(
         }
     }
     Ok(result)
+}
+
+/// Enforce provider-specific identifier syntax and uniqueness on parsed
+/// `--attach-disk` references.
+pub fn validate_attach_disks_for_platform(
+    platform: crate::PlatformKind,
+    attached: &BTreeMap<String, String>,
+) -> Result<(), CloudError> {
+    if attached.is_empty() {
+        return Ok(());
+    }
+    match platform {
+        crate::PlatformKind::Gcp => {
+            for (logical, disk) in attached {
+                if disk.is_empty()
+                    || !disk
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                {
+                    return Err(CloudError::Config {
+                        message: format!(
+                            "GCP --attach-disk disk name '{disk}' for '{logical}' must be a non-empty cloud disk name containing only ASCII letters, digits, '-' or '_'"
+                        ),
+                    });
+                }
+            }
+        }
+        crate::PlatformKind::Aws => {
+            for (logical, disk) in attached {
+                crate::aws::disk::validate_volume_id(disk).map_err(|e| CloudError::Config {
+                    message: format!("AWS --attach-disk for '{logical}': {e}"),
+                })?;
+            }
+        }
+        crate::PlatformKind::Azure => {
+            let mut seen_ci = std::collections::BTreeSet::new();
+            for (logical, disk) in attached {
+                let (rg, name) =
+                    crate::azure::disk::parse_existing_disk_ref(disk).map_err(|e| {
+                        CloudError::Config {
+                            message: format!("Azure --attach-disk for '{logical}': {e}"),
+                        }
+                    })?;
+                if !seen_ci.insert((rg.to_lowercase(), name.to_lowercase())) {
+                    return Err(CloudError::Config {
+                        message: format!(
+                            "--attach-disk specifies existing Azure disk '{disk}' for multiple workload disks"
+                        ),
+                    });
+                }
+            }
+        }
+        crate::PlatformKind::Qemu => {
+            return Err(CloudError::Config {
+                message: "--attach-disk is supported only for AWS, Azure, and GCP targets".into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Expand blanket operator permission into exact manifest disk names.
@@ -458,12 +526,11 @@ fn append_response_chunk_limited(
 /// This is intentionally explicit and should only be used by callers that have
 /// surfaced an unsafe operator override. It performs no TLS attestation, no
 /// certificate pinning, and no hostname validation.
-pub fn unsafe_portal_client(timeout: Duration) -> Result<reqwest::Client, CloudError> {
-    reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .danger_accept_invalid_hostnames(true)
+pub fn unsafe_portal_client(timeout: Duration) -> Result<PortalHttpClient, CloudError> {
+    atakit_attestation_client::portal::channel::probe_builder()
         .timeout(timeout)
         .build()
+        .map(PortalHttpClient::unverified)
         .map_err(|e| CloudError::Http {
             message: e.to_string(),
         })
@@ -475,19 +542,24 @@ pub async fn wait_for_portal(
     status_port: u16,
     timeout_secs: u64,
 ) -> Result<(), CloudError> {
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+    let client = atakit_attestation_client::portal::channel::probe_builder()
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| CloudError::Http {
             message: e.to_string(),
         })?;
 
-    wait_for_portal_with_client(&client, host, status_port, timeout_secs).await
+    wait_for_portal_with_client(
+        &PortalHttpClient::unverified(client),
+        host,
+        status_port,
+        timeout_secs,
+    )
+    .await
 }
 
 pub async fn wait_for_portal_with_client(
-    client: &reqwest::Client,
+    client: &PortalHttpClient,
     host: &str,
     status_port: u16,
     timeout_secs: u64,
@@ -507,6 +579,13 @@ pub async fn wait_for_portal_with_client(
                 tracing::debug!("portal not ready yet (status {})", resp.status());
             }
             Err(e) => {
+                if e.downcast_ref::<reqwest::Error>()
+                    .is_some_and(atakit_attestation_client::portal::channel::probe_handshake_failed)
+                {
+                    return Err(CloudError::Http {
+                        message: format!("{e:#}"),
+                    });
+                }
                 tracing::debug!("portal not reachable: {e}");
             }
         }
@@ -586,26 +665,8 @@ impl PortalInitDeadline {
 /// `on_transition` fires once per observed `state` change with the new
 /// state name, so callers can render progress. Library crates can't print
 /// directly; the CLI passes a closure that writes to stderr.
-pub async fn wait_for_portal_terminal(
-    host: &str,
-    status_port: u16,
-    timeout_secs: u64,
-    on_transition: impl FnMut(&str),
-) -> Result<PortalTerminalState, CloudError> {
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| CloudError::Http {
-            message: e.to_string(),
-        })?;
-
-    wait_for_portal_terminal_with_client(&client, host, status_port, timeout_secs, on_transition)
-        .await
-}
-
 pub async fn wait_for_portal_terminal_with_client(
-    client: &reqwest::Client,
+    client: &PortalHttpClient,
     host: &str,
     status_port: u16,
     timeout_secs: u64,
@@ -624,7 +685,7 @@ pub async fn wait_for_portal_terminal_with_client(
 /// Poll until the portal reaches a terminal state, without restarting the
 /// initialization timeout consumed by `POST /init`.
 pub async fn wait_for_portal_terminal_until_with_client(
-    client: &reqwest::Client,
+    client: &PortalHttpClient,
     host: &str,
     status_port: u16,
     init_deadline: PortalInitDeadline,
@@ -639,13 +700,19 @@ pub async fn wait_for_portal_terminal_until_with_client(
             address: format!("{host}:{status_port}"),
             timeout_secs: init_deadline.timeout.as_secs(),
         };
-        if tokio::time::Instant::now() >= init_deadline.deadline {
+        let remaining = init_deadline
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
             return Err(timeout_error());
         }
 
-        let response = tokio::time::timeout_at(init_deadline.deadline, client.get(&url).send())
-            .await
-            .map_err(|_| timeout_error())?;
+        let response = tokio::time::timeout_at(
+            init_deadline.deadline,
+            client.poll_get(&url, remaining.min(Duration::from_secs(15))),
+        )
+        .await
+        .map_err(|_| timeout_error())?;
         match response {
             Ok(resp) if resp.status().is_success() => {
                 let body = tokio::time::timeout_at(
@@ -692,6 +759,11 @@ pub async fn wait_for_portal_terminal_until_with_client(
             Ok(resp) => {
                 tracing::debug!("portal status not ready yet (HTTP {})", resp.status());
             }
+            Err(e) if e.is::<PortalCertificateChanged>() => {
+                return Err(CloudError::PortalInitFailed {
+                    message: e.to_string(),
+                });
+            }
             Err(e) => {
                 tracing::debug!("portal status not reachable: {e}");
             }
@@ -704,51 +776,11 @@ pub async fn wait_for_portal_terminal_until_with_client(
     }
 }
 
-/// POST /init to the portal with workload archive and configuration.
-///
-/// Always uses HTTPS. The portal serves a self-signed certificate,
-/// so we always accept invalid certs for the init request.
-pub async fn post_portal_init(
-    host: &str,
-    status_port: u16,
-    init_port: u16,
-    archive_path: &str,
-    unmeasured_tar: Option<&atakit_core::unmeasured_data::Archive>,
-    init_config: &InitConfig,
-) -> Result<(), CloudError> {
-    if init_config.init_auth.is_some() {
-        return Err(CloudError::Config { message: "authenticated initialization requires post_portal_init_with_client with a verified, certificate-pinned client".into() });
-    }
-    let archive_sha256 = hash_workload_archive(archive_path).await?;
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|e| CloudError::Http {
-            message: e.to_string(),
-        })?;
-    let progress = NullReporter;
-    post_portal_init_with_client(
-        &client,
-        host,
-        status_port,
-        init_port,
-        archive_path,
-        &archive_sha256,
-        unmeasured_tar,
-        init_config,
-        Duration::from_secs(300),
-        Duration::from_secs(300),
-        &progress,
-    )
-    .await
-    .map(|_| ())
-}
-
 // Keep transport, payload, timeout, and progress controls explicit for callers.
 #[allow(clippy::too_many_arguments)]
 pub async fn post_portal_init_with_client(
-    client: &reqwest::Client,
+    client: &PortalHttpClient,
+    init_client: &PortalHttpClient,
     host: &str,
     status_port: u16,
     init_port: u16,
@@ -791,6 +823,7 @@ pub async fn post_portal_init_with_client(
         .headers(archive_headers);
     submit_portal_init(
         client,
+        init_client,
         host,
         status_port,
         init_port,
@@ -811,7 +844,8 @@ pub async fn post_portal_init_with_client(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn post_portal_init_remote_with_client(
-    client: &reqwest::Client,
+    client: &PortalHttpClient,
+    init_client: &PortalHttpClient,
     host: &str,
     status_port: u16,
     init_port: u16,
@@ -840,6 +874,7 @@ pub async fn post_portal_init_remote_with_client(
         })?;
     submit_portal_init(
         client,
+        init_client,
         host,
         status_port,
         init_port,
@@ -860,7 +895,8 @@ pub async fn post_portal_init_remote_with_client(
 
 #[allow(clippy::too_many_arguments)]
 async fn submit_portal_init(
-    client: &reqwest::Client,
+    client: &PortalHttpClient,
+    init_client: &PortalHttpClient,
     host: &str,
     status_port: u16,
     init_port: u16,
@@ -904,7 +940,7 @@ async fn submit_portal_init(
             init_timeout: init_timeout.as_secs(),
         };
         Some(
-            crate::init_auth::authorize(client, host, status_port, auth, intent)
+            crate::init_auth::authorize(init_client, host, init_port, auth, intent)
                 .await
                 .map_err(|message| CloudError::PortalInitFailed { message })?,
         )
@@ -976,7 +1012,7 @@ async fn submit_portal_init(
         transfer_id.clone(),
         Arc::clone(&progress_handle),
     )));
-    let mut request = client.post(&url);
+    let mut request = init_client.post(&url);
     if let Some(authorization) = authorization {
         request = request.header(atakit_init_auth::HEADER, authorization);
     }
@@ -1130,7 +1166,7 @@ impl<T> Drop for TransferProgressTask<T> {
 /// A lost response never causes a second POST. Ask the same pinned portal
 /// whether it accepted this exact transfer before continuing status polling.
 async fn reconcile_init_response(
-    client: &reqwest::Client,
+    client: &PortalHttpClient,
     host: &str,
     status_port: u16,
     auth: &crate::init_auth::ClientAuth,
@@ -1274,16 +1310,6 @@ async fn open_validated_workload_archive(
     Ok((archive_file, archive_size))
 }
 
-async fn hash_workload_archive(archive_path: &str) -> Result<[u8; 32], CloudError> {
-    let mut archive_file = tokio::fs::File::open(archive_path)
-        .await
-        .map_err(|source| CloudError::IoPath {
-            path: archive_path.into(),
-            source,
-        })?;
-    hash_open_file(&mut archive_file, archive_path).await
-}
-
 async fn hash_open_file(
     archive_file: &mut tokio::fs::File,
     archive_path: &str,
@@ -1350,7 +1376,7 @@ fn validate_remote_bytes32(name: &str, value: &str) -> Result<(), CloudError> {
 }
 
 async fn poll_atawl_transfer_progress(
-    client: reqwest::Client,
+    client: PortalHttpClient,
     host: String,
     status_port: u16,
     transfer_id: String,
@@ -1360,12 +1386,7 @@ async fn poll_atawl_transfer_progress(
     let mut last_received = 0_u64;
     let mut observed = false;
     loop {
-        if let Ok(response) = client
-            .get(&url)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-        {
+        if let Ok(response) = client.poll_get(&url, Duration::from_secs(5)).await {
             if response.status().is_success() {
                 if let Ok(body) = read_response_bytes_limited(
                     response,
@@ -1423,7 +1444,7 @@ fn atawl_transfer_has_finished(status: &serde_json::Value, observed: bool) -> bo
 }
 
 async fn verify_portal_init_schema(
-    client: &reqwest::Client,
+    client: &PortalHttpClient,
     host: &str,
     status_port: u16,
 ) -> Result<(), CloudError> {
@@ -1432,7 +1453,7 @@ async fn verify_portal_init_schema(
 }
 
 async fn verify_portal_remote_atawl_support(
-    client: &reqwest::Client,
+    client: &PortalHttpClient,
     host: &str,
     status_port: u16,
 ) -> Result<(), CloudError> {
@@ -1456,14 +1477,13 @@ async fn verify_portal_remote_atawl_support(
 }
 
 pub async fn read_portal_status(
-    client: &reqwest::Client,
+    client: &PortalHttpClient,
     host: &str,
     status_port: u16,
 ) -> Result<serde_json::Value, CloudError> {
     let url = format!("https://{host}:{status_port}/status");
     let response = client
-        .get(&url)
-        .send()
+        .poll_get(&url, Duration::from_secs(30))
         .await
         .map_err(|error| CloudError::PortalInitFailed {
             message: format!("read portal init schema from {url}: {error}"),
@@ -1931,7 +1951,8 @@ mod tests {
         assert!(error.to_string().contains("16384 bytes"));
 
         let error = post_portal_init_remote_with_client(
-            &reqwest::Client::new(),
+            &PortalHttpClient::unverified(reqwest::Client::new()),
+            &PortalHttpClient::unverified(reqwest::Client::new()),
             "127.0.0.1",
             9,
             9,
@@ -1940,7 +1961,7 @@ mod tests {
             &sample_config(),
             Duration::from_secs(47),
             Duration::from_secs(47),
-            &NullReporter,
+            &atakit_core::NullReporter,
         )
         .await
         .unwrap_err();
@@ -2165,5 +2186,50 @@ mod portal_tls_mode_tests {
                 .is_err()
         );
         assert!(parse_attach_disks(&["models=".into()], &declared).is_err());
+
+        // Accept AWS volume IDs and Azure RG/DISK references at parse time.
+        let aws_parsed =
+            parse_attach_disks(&["models=vol-0123456789abcdef0".into()], &declared).unwrap();
+        assert_eq!(aws_parsed["models"], "vol-0123456789abcdef0");
+        let azure_parsed =
+            parse_attach_disks(&["models=old-vm-rg/old-vm-models".into()], &declared).unwrap();
+        assert_eq!(azure_parsed["models"], "old-vm-rg/old-vm-models");
+
+        // Enforce provider-specific identifier rules.
+        assert!(validate_attach_disks_for_platform(crate::PlatformKind::Gcp, &parsed).is_ok());
+        assert!(
+            validate_attach_disks_for_platform(crate::PlatformKind::Gcp, &azure_parsed).is_err()
+        );
+        assert!(validate_attach_disks_for_platform(crate::PlatformKind::Aws, &aws_parsed).is_ok());
+        assert!(validate_attach_disks_for_platform(crate::PlatformKind::Aws, &parsed).is_err());
+        assert!(
+            validate_attach_disks_for_platform(crate::PlatformKind::Aws, &azure_parsed).is_err()
+        );
+        assert!(validate_attach_disks_for_platform(
+            crate::PlatformKind::Aws,
+            &BTreeMap::from([("models".into(), "vol-ABCDEF01".into())]),
+        )
+        .is_err());
+        assert!(
+            validate_attach_disks_for_platform(crate::PlatformKind::Azure, &azure_parsed).is_ok()
+        );
+        assert!(validate_attach_disks_for_platform(crate::PlatformKind::Azure, &parsed).is_err());
+        assert!(validate_attach_disks_for_platform(
+            crate::PlatformKind::Azure,
+            &BTreeMap::from([
+                ("models".into(), "Shared-RG/Models".into()),
+                ("runtime".into(), "shared-rg/models".into()),
+            ]),
+        )
+        .is_err());
+        assert!(validate_attach_disks_for_platform(
+            crate::PlatformKind::Azure,
+            &BTreeMap::from([
+                ("models".into(), "Équipe/data".into()),
+                ("runtime".into(), "équipe/data".into()),
+            ]),
+        )
+        .is_err());
+        assert!(validate_attach_disks_for_platform(crate::PlatformKind::Qemu, &parsed).is_err());
     }
 }

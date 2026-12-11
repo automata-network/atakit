@@ -1,3 +1,4 @@
+use atakit_attestation_client::portal::channel::PortalHttpClient;
 use std::{path::Path, time::Duration};
 
 use anyhow::{bail, Context, Result};
@@ -201,25 +202,31 @@ async fn resume_locked(target: &str, instance: &str, env: &Env, config: &Config)
         Path::new(&inputs.archive_path),
         inputs.archive_sha256,
     )?;
+    let report_path = init::cloud_tls_attestation_report_path(&env.data_dir, target, instance);
     let verified = super::session_access::verify_portal_tls_with_report(
         &host,
         status_port,
         &verification,
         env,
         &inputs.config.chain,
-        Some(&init::cloud_tls_attestation_report_path(
-            &env.data_dir,
-            target,
-            instance,
-        )),
-        super::session_access::saved_gcp_sev_instance(&state)?,
-        workload_attributes,
+        super::session_access::PortalTlsOptions {
+            report: Some(&report_path),
+            gcp_sev: super::session_access::saved_gcp_sev_instance(&state)?,
+            attributes: workload_attributes,
+        },
     )
     .await?;
+    if record.phase == InitializationPhase::Prepared && record.tls_sha256.is_none() {
+        resume::record_prepared_certificate(
+            &mut state,
+            &env.data_dir,
+            &verified.identity().cert_sha256,
+        )?;
+    }
     let mut last_state = String::new();
-    let _disk_progress = super::disk_progress::start(verified.client(), &host, status_port);
+    let _disk_progress = super::disk_progress::start(verified.transport(), &host, status_port);
     loop {
-        let status = init::read_portal_status(verified.client(), &host, status_port)
+        let status = init::read_portal_status(verified.transport(), &host, status_port)
             .await
             .map_err(anyhow::Error::msg)?;
         let record = state
@@ -238,6 +245,7 @@ async fn resume_locked(target: &str, instance: &str, env: &Env, config: &Config)
         }
         match action {
             ResumeAction::Submit => {
+                anyhow::ensure!(!verified.transport().is_closed(), "status connection closed before initialization; resume again to authorize submission");
                 restore_keys(&mut inputs, &state, config)?;
                 let workload = workload_ref(&state)?;
                 inputs.config.pcr_policy = super::resolve_init_pcr_policy(
@@ -252,7 +260,8 @@ async fn resume_locked(target: &str, instance: &str, env: &Env, config: &Config)
                 });
                 inputs.config.submission = Some(Submission::for_state(&state, &env.data_dir)?);
                 eprintln!("Submit the recorded initialization request...");
-                let submitted = submit(&inputs, verified.client(), &host, status_port, init_port).await;
+                let init_tls = verified.attest_init_port(init_port).await?;
+                let submitted = submit(&inputs, verified.transport(), init_tls.transport(), &host, status_port, init_port).await;
                 state = DeployState::load(&env.data_dir, target, instance)?;
                 // A lost response can still be reconciled with the recorded ID.
                 if let Err(error) = submitted { eprintln!("Initialization response unavailable: {error}"); }
@@ -295,7 +304,8 @@ fn resume_workload_attributes(
 
 async fn submit(
     inputs: &InitializationInputs,
-    client: &reqwest::Client,
+    client: &PortalHttpClient,
+    init_client: &PortalHttpClient,
     host: &str,
     status: u16,
     init_port: u16,
@@ -305,6 +315,7 @@ async fn submit(
     if let Some(source) = &inputs.remote_source {
         init::post_portal_init_remote_with_client(
             client,
+            init_client,
             host,
             status,
             init_port,
@@ -319,6 +330,7 @@ async fn submit(
     } else {
         init::post_portal_init_with_client(
             client,
+            init_client,
             host,
             status,
             init_port,
@@ -354,7 +366,8 @@ pub(crate) async fn complete(
     inputs: &InitializationInputs,
     verification: &SessionVerificationArgs,
 ) -> Result<()> {
-    let status = init::read_portal_status(verified.client(), host, status_port)
+    let verified = verified.for_observation(status_port).await?;
+    let status = init::read_portal_status(verified.transport(), host, status_port)
         .await
         .map_err(anyhow::Error::msg)?;
     let record = state
@@ -394,7 +407,7 @@ pub(crate) async fn complete(
         state: state.clone(),
         host: host.into(),
         status_port,
-        chain_name: Some(state.init_env.chain.clone()),
+        chain_name: (!state.init_env.chain.is_empty()).then(|| state.init_env.chain.clone()),
         verified_tls: verified,
         registration: inputs.config.chain.registration.clone(),
     };

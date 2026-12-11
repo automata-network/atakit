@@ -61,8 +61,16 @@ pub struct WorkloadDiskUnlockArgs {
     /// Provisioned ES256K owner key from [keys]
     #[arg(long)]
     pub owner_key: String,
+    /// Read the disk passphrase from a private file (permissions 0600 or 0400) instead of /dev/tty
+    #[arg(long, value_name = "PATH", conflicts_with = "passphrase_fd")]
+    pub passphrase_file: Option<PathBuf>,
+    /// Read the disk passphrase from an open file descriptor (e.g. 0 or 3) instead of /dev/tty
+    #[arg(long, value_name = "FD", conflicts_with = "passphrase_file")]
+    pub passphrase_fd: Option<u32>,
     #[command(flatten)]
     pub verification: atakit_cloud::cli::SessionVerificationArgs,
+    #[command(flatten)]
+    pub trust_pack: atakit_cloud::cli::TrustPackArgs,
 }
 
 /// Arguments for `workload create`.
@@ -78,6 +86,10 @@ pub struct BuildArgs {
     /// Workload directory (default: current directory)
     #[arg(short, long)]
     pub dir: Option<PathBuf>,
+    /// Config file, absolute or relative to --dir (default: atakit-workload.toml).
+    /// Image and package data paths remain relative to --dir.
+    #[arg(short, long, value_name = "PATH")]
+    pub file: Option<PathBuf>,
     /// Named ES256K key whose owner fingerprint is the publisher. The workload
     /// identifier is derived from it, so it cannot be computed without one.
     /// Defaults to [publish] owner_key.
@@ -353,8 +365,12 @@ pub struct InitArgs {
     pub platform: String,
 
     /// Chain config name override (references [chains.<name>])
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_chain")]
     pub chain: Option<String>,
+
+    /// Ignore any configured default chain (for explicit verification)
+    #[arg(long, conflicts_with = "chain")]
+    pub no_chain: bool,
 
     /// PCR collection policy used only when effective chain registration is off.
     #[arg(long, value_name = "PATH")]
@@ -400,6 +416,14 @@ pub struct InitArgs {
     /// Removed: use the per-boot disk-unlock command instead.
     #[arg(long, value_name = "NAME=VALUE", hide = true)]
     pub disk_passphrase: Vec<String>,
+
+    /// Supply a disk passphrase from a private file (0600 or 0400) during post-/init unlock: NAME=PATH
+    #[arg(long = "disk-passphrase-file", value_name = "NAME=PATH")]
+    pub disk_passphrase_file: Vec<String>,
+
+    /// Supply a disk passphrase from an open file descriptor during post-/init unlock: NAME=FD
+    #[arg(long = "disk-passphrase-fd", value_name = "NAME=FD")]
+    pub disk_passphrase_fd: Vec<String>,
 
     /// Optional expected base-image assertion for portal TLS attestation.
     #[arg(long, value_name = "NAME:VERSION")]
@@ -584,5 +608,124 @@ mod tests {
             TestCli::try_parse_from(["test", "init", "127.0.0.1", "--atawl-sha256", &hash,])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn workload_init_and_disk_unlock_accept_no_chain_and_conflict_with_chain() {
+        let init = TestCli::try_parse_from(["test", "init", "127.0.0.1", "--no-chain"])
+            .expect("workload init --no-chain");
+        let WorkloadCommand::Init(init) = init.command else {
+            panic!("expected workload init");
+        };
+        assert!(init.no_chain);
+        assert!(init.chain.is_none());
+        assert!(TestCli::try_parse_from([
+            "test",
+            "init",
+            "127.0.0.1",
+            "--chain",
+            "hoodi",
+            "--no-chain",
+        ])
+        .is_err());
+
+        let unlock = TestCli::try_parse_from([
+            "test",
+            "disk",
+            "unlock",
+            "127.0.0.1",
+            "--disk",
+            "data",
+            "--workload",
+            "w.atawl",
+            "--owner-key",
+            "owner",
+            "--no-chain",
+        ])
+        .expect("workload disk unlock --no-chain");
+        let WorkloadCommand::Disk(super::WorkloadDiskCommand::Unlock(unlock)) = unlock.command
+        else {
+            panic!("expected workload disk unlock");
+        };
+        assert!(unlock.verification.no_chain);
+        assert!(TestCli::try_parse_from([
+            "test",
+            "disk",
+            "unlock",
+            "127.0.0.1",
+            "--disk",
+            "data",
+            "--workload",
+            "w.atawl",
+            "--owner-key",
+            "owner",
+            "--chain",
+            "hoodi",
+            "--no-chain",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn workload_disk_unlock_and_init_accept_passphrase_file_and_fd_flags() {
+        let unlock = TestCli::try_parse_from([
+            "test",
+            "disk",
+            "unlock",
+            "127.0.0.1",
+            "--disk",
+            "data",
+            "--workload",
+            "w.atawl",
+            "--owner-key",
+            "owner",
+            "--passphrase-file",
+            "/run/secrets/data.pass",
+        ])
+        .expect("workload disk unlock --passphrase-file");
+        let WorkloadCommand::Disk(super::WorkloadDiskCommand::Unlock(unlock)) = unlock.command
+        else {
+            panic!("expected workload disk unlock");
+        };
+        assert_eq!(
+            unlock.passphrase_file,
+            Some(std::path::PathBuf::from("/run/secrets/data.pass"))
+        );
+        assert!(TestCli::try_parse_from([
+            "test",
+            "disk",
+            "unlock",
+            "127.0.0.1",
+            "--disk",
+            "data",
+            "--workload",
+            "w.atawl",
+            "--owner-key",
+            "owner",
+            "--passphrase-file",
+            "/run/secrets/data.pass",
+            "--passphrase-fd",
+            "3",
+        ])
+        .is_err());
+
+        let init = TestCli::try_parse_from([
+            "test",
+            "init",
+            "127.0.0.1",
+            "--disk-passphrase-file",
+            "data=/run/secrets/data.pass",
+            "--disk-passphrase-fd",
+            "logs=4",
+        ])
+        .expect("workload init passphrase sources");
+        let WorkloadCommand::Init(init) = init.command else {
+            panic!("expected workload init");
+        };
+        assert_eq!(
+            init.disk_passphrase_file,
+            vec!["data=/run/secrets/data.pass"]
+        );
+        assert_eq!(init.disk_passphrase_fd, vec!["logs=4"]);
     }
 }

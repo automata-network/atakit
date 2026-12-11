@@ -14,8 +14,11 @@ use crate::WorkloadError;
 
 /// Options for `build_workload`.
 pub struct BuildOptions {
-    /// Directory containing `atakit-workload.toml`.
+    /// Root directory for image build contexts and package data.
     pub workload_dir: PathBuf,
+    /// Config file, absolute or relative to `workload_dir`.
+    /// Defaults to `atakit-workload.toml` within that directory.
+    pub config_file: Option<PathBuf>,
     /// Fingerprint of the publishing key: `0x` followed by 64 lowercase
     /// hexadecimal characters.
     ///
@@ -61,13 +64,35 @@ pub async fn build_workload(
     opts: &BuildOptions,
     progress: &dyn ProgressReporter,
 ) -> Result<BuildResult, WorkloadError> {
+    build_workload_with_builder(opts, progress, None).await
+}
+
+/// Build a workload using an explicitly selected Docker builder.
+pub async fn build_workload_with_builder(
+    opts: &BuildOptions,
+    progress: &dyn ProgressReporter,
+    builder: Option<&str>,
+) -> Result<BuildResult, WorkloadError> {
+    // 1. Parse config
+    let handle = progress.create("Reading workload config...", 0);
+    let config = match &opts.config_file {
+        Some(file) => WorkloadConfig::from_file(&opts.workload_dir.join(file))?,
+        None => WorkloadConfig::from_dir(&opts.workload_dir)?,
+    };
+    handle.finish();
+
+    build_workload_with_config(opts, config, progress, builder).await
+}
+
+/// Build a workload from an already parsed configuration and optional Docker builder.
+pub async fn build_workload_with_config(
+    opts: &BuildOptions,
+    config: WorkloadConfig,
+    progress: &dyn ProgressReporter,
+    builder: Option<&str>,
+) -> Result<BuildResult, WorkloadError> {
     let workload_dir = &opts.workload_dir;
     let output_dir = opts.output_dir.as_deref().unwrap_or(workload_dir);
-
-    // 1. Parse config
-    let handle = progress.create("Reading atakit-workload.toml...", 0);
-    let config = WorkloadConfig::from_dir(workload_dir)?;
-    handle.finish();
 
     let name = config.workload.name.clone();
     let version = config.workload.version.clone();
@@ -114,12 +139,13 @@ pub async fn build_workload(
             let handle = progress.create(&format!("Building {resolved_image}..."), 0);
             let context = workload_dir.join(build);
             engine
-                .build_image(
+                .build_image_with_builder(
                     &context,
                     containerfile.as_deref(),
                     &resolved_image,
                     args,
                     opts.verbose,
+                    builder,
                 )
                 .await?;
             engine
@@ -166,12 +192,13 @@ pub async fn build_workload(
                     progress.create(&format!("Building {dep_resolved} ({dep_name})..."), 0);
                 let context = workload_dir.join(build);
                 engine
-                    .build_image(
+                    .build_image_with_builder(
                         &context,
                         containerfile.as_deref(),
                         &dep_resolved,
                         args,
                         opts.verbose,
+                        builder,
                     )
                     .await?;
                 engine

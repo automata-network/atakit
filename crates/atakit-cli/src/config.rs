@@ -405,6 +405,9 @@ impl Config {
         }
 
         for (name, chain) in &self.chains {
+            if name.trim().is_empty() {
+                bail!("chain name in [chains] cannot be empty or whitespace");
+            }
             if !matches!(chain.tee_backend.as_str(), "auto" | "solidity" | "zk") {
                 bail!(
                     "chain '{name}' has invalid tee_backend '{}'; expected auto, solidity, or zk",
@@ -2312,6 +2315,66 @@ mod tests {
             Some("off")
         );
         assert!(config.cloud.targets["offchain"].chain.is_none());
+    }
+
+    #[test]
+    fn target_empty_chain_clears_inherited_default_chain_and_validates() {
+        let config = Config::load_from_str(
+            r#"
+            [chains.hoodi]
+            rpc_url = "https://rpc.test"
+            session_registry = "0x1111111111111111111111111111111111111111"
+
+            [cloud.defaults]
+            chain = "hoodi"
+
+            [cloud.providers.gcp]
+            platform = "gcp"
+            region = "us-central1-a"
+            project = "test"
+
+            [cloud.targets.inherits]
+            provider = "gcp"
+            vmtype = "c3-standard-4"
+            registration = "off"
+
+            [cloud.targets.explicit_off]
+            provider = "gcp"
+            vmtype = "c3-standard-4"
+            registration = "off"
+            chain = ""
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.cloud.targets["inherits"].chain.as_deref(),
+            Some("hoodi")
+        );
+        assert_eq!(config.cloud.targets["explicit_off"].chain, None);
+
+        let err = Config::load_from_str(
+            r#"
+            [chains.hoodi]
+            rpc_url = "https://rpc.test"
+            session_registry = "0x1111111111111111111111111111111111111111"
+
+            [cloud.defaults]
+            chain = "hoodi"
+
+            [cloud.providers.gcp]
+            platform = "gcp"
+            region = "us-central1-a"
+            project = "test"
+
+            [cloud.targets.unknown]
+            provider = "gcp"
+            vmtype = "c3-standard-4"
+            chain = "missing"
+            "#,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("references unknown chain 'missing'"));
     }
 
     #[test]

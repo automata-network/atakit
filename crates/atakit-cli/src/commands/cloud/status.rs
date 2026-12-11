@@ -371,8 +371,7 @@ fn parse_portal_state(body: &[u8]) -> Result<String, &'static str> {
 
 async fn read_portal_status(host: &str, port: u16, seconds: u64) -> Result<Value, &'static str> {
     // Advisory only: this does not establish workload identity or authorize actions.
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+    let client = atakit_attestation_client::portal::channel::probe_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(seconds))
         .build()
@@ -393,7 +392,13 @@ async fn read_portal_status_with_client(
         .get(url)
         .send()
         .await
-        .map_err(|_| "portal request failed")?
+        .map_err(|err| {
+            if atakit_attestation_client::portal::channel::probe_handshake_failed(&err) {
+                atakit_attestation_client::portal::channel::PORTAL_TLS_REQUIREMENTS
+            } else {
+                "portal request failed"
+            }
+        })?
         .error_for_status()
         .map_err(|_| "portal returned an HTTP error")?;
     if !response.status().is_success() {

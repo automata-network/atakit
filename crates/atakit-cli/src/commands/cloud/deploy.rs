@@ -42,12 +42,21 @@ type UploadEntry = (
 /// targets → fan out into a concurrent deploy (one async future per target,
 /// joined via `join_all`).
 pub async fn run(mut args: DeployArgs, env: &Env, config: &Config, verbose: bool) -> Result<()> {
+    super::disk::protect_named_passphrase_fds(&args.disk_passphrase_fd);
     let targets = std::mem::take(&mut args.target);
     match targets.len() {
         0 => bail!("--target is required (specify a target from [cloud.targets] in config)"),
         1 => {
             args.target = targets;
-            run_one(args, env, config, verbose, false).await
+            run_one(
+                args,
+                env,
+                config,
+                verbose,
+                false,
+                std::sync::Arc::new(super::disk::DiskPassphrases::default()),
+            )
+            .await
         }
         _ => {
             if args.name.is_some() {
@@ -59,6 +68,8 @@ pub async fn run(mut args: DeployArgs, env: &Env, config: &Config, verbose: bool
             if !args.attach_disk.is_empty() {
                 bail!("--attach-disk cannot be combined with multiple --target");
             }
+            let mut preloaded_passphrases =
+                std::sync::Arc::new(super::disk::DiskPassphrases::default());
             // Select operator input once, before checks and concurrent deploys.
             if !args.image_only {
                 let resolved = resolve_workload(
@@ -71,6 +82,34 @@ pub async fn run(mut args: DeployArgs, env: &Env, config: &Config, verbose: bool
                         .as_deref()
                         .or(args.unmeasured_data_dir.as_deref()),
                 )?;
+                let declared: BTreeMap<String, Vec<String>> = resolved
+                    .disks
+                    .iter()
+                    .map(|(name, (_, _, methods))| (name.clone(), methods.clone()))
+                    .collect();
+                if !args.skip_init {
+                    if args.check_only {
+                        super::disk::validate_named_passphrase_specs(
+                            &args.disk_passphrase_file,
+                            &args.disk_passphrase_fd,
+                            &declared,
+                            args.yes,
+                            true,
+                        )?;
+                    } else {
+                        preloaded_passphrases = std::sync::Arc::new(
+                            super::disk::load_named_passphrases(
+                                &args.disk_passphrase_file,
+                                &args.disk_passphrase_fd,
+                                &declared,
+                                args.yes,
+                            )?
+                            .with_expected_archive_sha256(resolved.archive_sha256),
+                        );
+                    }
+                    args.disk_passphrase_file.clear();
+                    args.disk_passphrase_fd.clear();
+                }
                 let source = super::unmeasured::resolve_source(
                     &resolved.unmeasured_data_paths,
                     args.unmeasured_data_root.as_ref(),
@@ -90,7 +129,15 @@ pub async fn run(mut args: DeployArgs, env: &Env, config: &Config, verbose: bool
                 if check.image_only {
                     check.name = Some(format!("measure-{target_name}"));
                 }
-                run_one(check, env, config, verbose, !args.check_only && !args.yes).await?;
+                run_one(
+                    check,
+                    env,
+                    config,
+                    verbose,
+                    !args.check_only && !args.yes,
+                    std::sync::Arc::clone(&preloaded_passphrases),
+                )
+                .await?;
             }
             if args.check_only {
                 return Ok(());
@@ -220,6 +267,7 @@ pub async fn run(mut args: DeployArgs, env: &Env, config: &Config, verbose: bool
             args.force_image = false;
             let futures = targets.iter().cloned().map(|t| {
                 let mut single = args.clone();
+                let passphrases = std::sync::Arc::clone(&preloaded_passphrases);
                 single.target = vec![t.clone()];
                 // Image-only requires --name in single-target mode (no
                 // workload-name default). Auto-generate per target here so
@@ -229,7 +277,7 @@ pub async fn run(mut args: DeployArgs, env: &Env, config: &Config, verbose: bool
                     single.name = Some(format!("measure-{t}"));
                 }
                 async move {
-                    let res = run_one(single, env, config, verbose, false).await;
+                    let res = run_one(single, env, config, verbose, false, passphrases).await;
                     (t, res)
                 }
             });
@@ -260,16 +308,22 @@ async fn run_one(
     config: &Config,
     verbose: bool,
     confirm_policy_warnings: bool,
+    preloaded_passphrases: std::sync::Arc<super::disk::DiskPassphrases>,
 ) -> Result<()> {
     let image_only = args.image_only;
-    if !image_only && !args.skip_init && args.unsafe_skip_tls_attestation {
-        bail!("initialization requires verified portal TLS; remove --unsafe-skip-tls-attestation");
+    if args.unsafe_skip_tls_attestation {
+        bail!("cloud deploy requires verified portal TLS; remove --unsafe-skip-tls-attestation");
     }
     if image_only && (args.atawl_uri.is_some() || args.atawl_sha256.is_some()) {
         bail!("--atawl-uri and --atawl-sha256 cannot be used with --image-only");
     }
     if args.skip_init && (args.atawl_uri.is_some() || args.atawl_sha256.is_some()) {
         bail!("--atawl-uri and --atawl-sha256 cannot be used with --skip-init");
+    }
+    if (image_only || args.skip_init)
+        && (!args.disk_passphrase_file.is_empty() || !args.disk_passphrase_fd.is_empty())
+    {
+        bail!("--disk-passphrase-file and --disk-passphrase-fd cannot be used with --image-only or --skip-init");
     }
     let portal_ports = resolve_portal_ports(args.status_port, args.init_port)?;
 
@@ -281,6 +335,7 @@ async fn run_one(
     let archive_size_bytes: Option<u64>;
     let workload_manifest;
     let attached_disks: BTreeMap<String, String>;
+    let mut disk_passphrases = preloaded_passphrases;
     let (
         archive_path,
         workload_publisher,
@@ -368,6 +423,30 @@ async fn run_one(
             .map(|(name, (_, _, methods))| (name.clone(), methods.clone()))
             .collect();
         init::disk_init_without_passphrases(&args.disk_passphrase)?;
+        disk_passphrases.verify_archive_sha256(&resolved.archive_sha256)?;
+        if disk_passphrases.is_empty()
+            && (!args.disk_passphrase_file.is_empty() || !args.disk_passphrase_fd.is_empty())
+        {
+            if args.check_only {
+                super::disk::validate_named_passphrase_specs(
+                    &args.disk_passphrase_file,
+                    &args.disk_passphrase_fd,
+                    &declared,
+                    args.yes,
+                    true,
+                )?;
+            } else {
+                disk_passphrases = std::sync::Arc::new(
+                    super::disk::load_named_passphrases(
+                        &args.disk_passphrase_file,
+                        &args.disk_passphrase_fd,
+                        &declared,
+                        args.yes,
+                    )?
+                    .with_expected_archive_sha256(resolved.archive_sha256),
+                );
+            }
+        }
         disk_setup =
             init::resolve_disk_setup(&args.disk_setup, &declared, args.overwrite_all_disks)?;
         attached_disks = init::parse_attach_disks(&args.attach_disk, &declared)?;
@@ -479,9 +558,10 @@ async fn run_one(
     let boot_disk_size_gb = Some(resolved_boot_disk_size_gb);
 
     // 4. Instance name.
-    if !attached_disks.is_empty() && provider_config.platform != PlatformKind::Gcp {
-        bail!("--attach-disk is currently supported only for GCP targets");
-    }
+    atakit_cloud::init::validate_attach_disks_for_platform(
+        provider_config.platform,
+        &attached_disks,
+    )?;
     for (logical, cloud_disk) in &attached_disks {
         if target
             .disks
@@ -553,6 +633,7 @@ async fn run_one(
     // target-owned: chain is required only when registration is active.
     let init_env_resolver = InitEnvResolver {
         cli_chain: args.chain.as_deref(),
+        cli_no_chain: args.no_chain,
         cli_owner_key: args.owner_key.as_deref(),
         cli_gas_wallet: args.gas_wallet.as_deref(),
         target: &target,
@@ -572,19 +653,9 @@ async fn run_one(
         if !registration_off {
             bail!("trust-pack deployment requires registration = \"off\"; registration defaults are unchanged");
         }
-        if image_only || args.skip_init || args.unsafe_skip_tls_attestation {
+        if image_only || args.skip_init {
             bail!("trust-pack deployment cannot skip workload initialization or TLS attestation");
         }
-    }
-    if registration_off
-        && !is_qemu
-        && args.unsafe_skip_tls_attestation
-        && !image_only
-        && !args.skip_init
-    {
-        bail!(
-            "registration-off deployment requires full TLS attestation; remove --unsafe-skip-tls-attestation"
-        );
     }
     init_env.prover_credential = super::effective_prover_credential(
         config,
@@ -594,6 +665,12 @@ async fn run_one(
     )?;
     if !image_only && !args.skip_init && !matches!(provider_config.platform, PlatformKind::Qemu) {
         if init_env.chain.is_empty() && !registration_off {
+            if args.no_chain {
+                bail!(
+                    "--no-chain requires target registration = \"off\"; \
+                     on-chain registration needs a chain"
+                );
+            }
             bail!(
                 "chain must be set on target or via --chain when /init is sent \
                  (set registration = \"off\" on the target to disable on-chain registration)"
@@ -747,7 +824,10 @@ async fn run_one(
         // interaction, so a missing chain is represented by the
         // synthesized off-chain payload.
         let chain_name = &init_env.chain;
-        let init_chain = match config.chains.get(chain_name) {
+        let init_chain = match (!chain_name.is_empty())
+            .then(|| config.chains.get(chain_name))
+            .flatten()
+        {
             Some(chain) => {
                 let prover = chain
                     .prover
@@ -775,14 +855,51 @@ async fn run_one(
         // signing is load-bearing.
         let owner_key_name = &init_env.owner_key;
         let registration_off = registration_is_off(registration);
+        let requires_provisioned_owner_key = workload_manifest.as_ref().is_some_and(|manifest| {
+            manifest.disks.values().any(|disk| {
+                disk.encryption
+                    .unlock_method
+                    .iter()
+                    .any(|method| method == "passphrase")
+            })
+        });
         let owner_init = match config.keys.get(owner_key_name) {
             Some(spec) => init_key_from_config(owner_key_name, spec, false)?,
-            None if registration_off => synthesize_self_generated_key(),
+            None if registration_off && !requires_provisioned_owner_key => {
+                synthesize_self_generated_key()
+            }
             None if owner_key_name.is_empty() => {
+                if requires_provisioned_owner_key {
+                    bail!(
+                        "passphrase disks require a provisioned es256k owner key \
+                         (configure owner_key on the target or pass --owner-key)"
+                    )
+                }
                 bail!("owner_key must be set on target or via --owner-key")
             }
             None => bail!("key '{owner_key_name}' not found in [keys]"),
         };
+        if requires_provisioned_owner_key {
+            if owner_init.mode != "provisioned" || owner_init.key_type != "es256k" {
+                bail!(
+                    "passphrase disks require a provisioned es256k owner key \
+                     (configure owner_key on the target or pass --owner-key)"
+                );
+            }
+            let key_text = owner_init.private_key.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("passphrase disks require provisioned owner key material")
+            })?;
+            let key_bytes = zeroize::Zeroizing::new(
+                hex::decode(key_text.trim().trim_start_matches("0x"))
+                    .context("invalid owner key encoding for passphrase disk unlock")?,
+            );
+            anyhow::ensure!(
+                key_bytes.len() == 32,
+                "invalid es256k owner key length for passphrase disk unlock: expected 32 bytes"
+            );
+            k256::ecdsa::SigningKey::from_slice(&key_bytes)
+                .context("invalid es256k owner key for passphrase disk unlock")?;
+        }
         let gas_wallet_name = &init_env.gas_wallet;
         let gas_init = match config.keys.get(gas_wallet_name) {
             Some(spec) => init_key_from_config(gas_wallet_name, spec, false)?,
@@ -901,34 +1018,164 @@ async fn run_one(
             );
         }
     }
-    if provider_config.platform == PlatformKind::Gcp && !attached_disks.is_empty() {
-        let project = provider_config
-            .project
-            .as_deref()
-            .context("GCP project missing for --attach-disk preflight")?;
-        for step in &plan.steps {
-            if let DeployStep::CreateInstance { disks, .. } = step {
-                for spec in disks.iter().filter(|d| d.existing) {
-                    let observed = atakit_cloud::gcp::disk::validate_existing_disk(
-                        project,
+    let mut capability_disk_configuration = disk_configuration.clone();
+    if !attached_disks.is_empty() {
+        let runner = atakit_cloud::diagnose::DiagnosticRunner;
+        match provider_config.platform {
+            PlatformKind::Gcp => {
+                let project = provider_config
+                    .project
+                    .as_deref()
+                    .context("GCP project missing for --attach-disk preflight")?;
+                for step in &plan.steps {
+                    if let DeployStep::CreateInstance { disks, .. } = step {
+                        for spec in disks.iter().filter(|d| d.existing) {
+                            let observed = atakit_cloud::gcp::disk::validate_existing_disk(
+                                project,
+                                &provider_config.region,
+                                spec,
+                                None,
+                                &runner,
+                            )
+                            .await?;
+                            eprintln!(
+                                "  PASS: attached disk '{}' -> existing GCP disk '{}' ({}GB, {}, READY)",
+                                spec.device_name, spec.name, observed.size_gb, observed.disk_type
+                            );
+                        }
+                    }
+                }
+            }
+            PlatformKind::Aws => {
+                let mut required_zone: Option<String> = None;
+                let mut security_group_name: Option<String> = None;
+                for step in &plan.steps {
+                    if let DeployStep::CreateInstanceAws {
+                        disks,
+                        security_group,
+                        ..
+                    } = step
+                    {
+                        security_group_name = Some(security_group.clone());
+                        for spec in disks.iter().filter(|d| d.existing) {
+                            let (observed, zone) =
+                                atakit_cloud::aws::disk::validate_existing_volume(
+                                    &provider_config.region,
+                                    spec,
+                                    None,
+                                    &runner,
+                                )
+                                .await?;
+                            if let Some(ref existing_zone) = required_zone {
+                                if *existing_zone != zone {
+                                    bail!(
+                                        "existing AWS volumes must be in the same availability zone; '{}' is in '{}' while another attached volume is in '{}'",
+                                        spec.name,
+                                        zone,
+                                        existing_zone
+                                    );
+                                }
+                            } else {
+                                required_zone = Some(zone.clone());
+                            }
+                            eprintln!(
+                                "  PASS: attached disk '{}' -> existing AWS volume '{}' ({}GB, {}, {}, available)",
+                                spec.device_name,
+                                spec.name,
+                                observed.size_gb,
+                                observed.disk_type,
+                                zone
+                            );
+                        }
+                    }
+                }
+                if let Some(ref zone) = required_zone {
+                    let existing_sg = match security_group_name.as_deref() {
+                        Some(sg_name) => {
+                            atakit_cloud::aws::firewall::find_security_group(
+                                &provider_config.region,
+                                sg_name,
+                                &runner,
+                            )
+                            .await?
+                        }
+                        None => None,
+                    };
+                    let vpc_id = match existing_sg.as_deref() {
+                        Some(sg_id) => {
+                            atakit_cloud::aws::firewall::security_group_vpc_id(
+                                &provider_config.region,
+                                sg_id,
+                                &runner,
+                            )
+                            .await?
+                        }
+                        None => {
+                            atakit_cloud::aws::firewall::default_vpc_id(
+                                &provider_config.region,
+                                &runner,
+                            )
+                            .await?
+                        }
+                    };
+                    let subnet = atakit_cloud::aws::instance::find_subnet_in_zone(
                         &provider_config.region,
-                        spec,
-                        None,
-                        &atakit_cloud::diagnose::DiagnosticRunner,
+                        Some(zone),
+                        Some(&vpc_id),
+                        &runner,
                     )
                     .await?;
                     eprintln!(
-                        "  PASS: attached disk '{}' -> existing GCP disk '{}' ({}GB, {}, READY)",
-                        spec.device_name, spec.name, observed.size_gb, observed.disk_type
+                        "  PASS: AWS subnet '{subnet}' available in zone '{zone}' (VPC '{vpc_id}') for attached volume(s)"
                     );
                 }
             }
+            PlatformKind::Azure => {
+                let subscription = provider_config
+                    .subscription
+                    .as_deref()
+                    .context("Azure subscription missing for --attach-disk preflight")?;
+                for step in &plan.steps {
+                    if let DeployStep::CreateInstanceAzure {
+                        disks,
+                        availability_zone,
+                        ..
+                    } = step
+                    {
+                        for spec in disks.iter().filter(|d| d.existing) {
+                            let observed = atakit_cloud::azure::disk::validate_existing_disk(
+                                subscription,
+                                &provider_config.region,
+                                availability_zone.as_deref(),
+                                spec,
+                                None,
+                                &runner,
+                            )
+                            .await?;
+                            capability_disk_configuration.disks.insert(
+                                spec.device_name.clone(),
+                                atakit_cloud::disk_profiles::DiskPerformance {
+                                    profile: None,
+                                    disk_type: observed.disk_type.clone(),
+                                    iops: None,
+                                    throughput_mibps: None,
+                                },
+                            );
+                            eprintln!(
+                                "  PASS: attached disk '{}' -> existing Azure disk '{}' ({}GB, {}, Unattached)",
+                                spec.device_name, spec.name, observed.size_gb, observed.disk_type
+                            );
+                        }
+                    }
+                }
+            }
+            PlatformKind::Qemu => {}
         }
     }
     for check in atakit_cloud::disk_profiles::check_capabilities(
         provider_config,
         &target,
-        &disk_configuration,
+        &capability_disk_configuration,
         &atakit_cloud::diagnose::DiagnosticRunner,
     )
     .await?
@@ -1139,12 +1386,28 @@ async fn run_one(
             } else {
                 format!("{:<15}", "")
             };
+            let setup = match prepared_init.as_ref() {
+                None => String::new(),
+                Some((init_config, _)) => {
+                    let description = match init_config.disk_setup.get(name).map(String::as_str) {
+                        Some("create") => "create (initialize only if empty)"
+                            .yellow()
+                            .bold()
+                            .to_string(),
+                        Some("overwrite") => {
+                            "overwrite (ERASE EXISTING DATA)".red().bold().to_string()
+                        }
+                        _ => "no formatting authorized".yellow().to_string(),
+                    };
+                    format!("; {description}")
+                }
+            };
             if let Some(existing) = attached_disks.get(name) {
                 eprintln!(
-                    "  {label}- {name} ({gb}GB min, existing disk '{existing}', LUN {index}, preserved on destroy)"
+                    "  {label}- {name} ({gb}GB min, existing disk '{existing}', LUN {index}, preserved on destroy){setup}"
                 );
             } else {
-                eprintln!("  {label}- {name} ({gb}GB, {disk_type}, LUN {index})");
+                eprintln!("  {label}- {name} ({gb}GB, {disk_type}, LUN {index}){setup}");
             }
         }
     }
@@ -1313,12 +1576,17 @@ async fn run_one(
         .collect();
     state.automatic_disk_setup = automatic_disk_setup;
     for (logical, cloud_disk) in &attached_disks {
+        let index = workload_disks
+            .iter()
+            .find(|(name, _, _)| name == logical)
+            .map(|(_, idx, _)| *idx);
         state.attached_disks.insert(
             logical.clone(),
             atakit_cloud::disk_inventory::AttachedDisk {
                 name: cloud_disk.clone(),
                 device_name: logical.clone(),
                 id: None,
+                index,
             },
         );
     }
@@ -1410,10 +1678,7 @@ async fn run_one(
                     anyhow::anyhow!("workload initialization is missing its inspected archive hash")
                 })?;
 
-                let verified_tls = if args.unsafe_skip_tls_attestation {
-                    super::warn_unsafe_skip_tls_attestation();
-                    None
-                } else {
+                let verified = {
                     let tls_mode = if let Some(source) = &pack_source {
                         super::trust_pack::tls_mode(source.clone(), Some(base_image_ref), None)?
                     } else {
@@ -1492,15 +1757,15 @@ async fn run_one(
                     if let Some(message) = init::tls_manual_override_message(&verified_tls) {
                         eprintln!("{message}");
                     }
-                    Some(verified_tls)
+                    verified_tls
                 };
-                let portal_client = match &verified_tls {
-                    Some(verified) => verified.client().clone(),
-                    None => init::unsafe_portal_client(std::time::Duration::from_secs(
-                        init::PORTAL_READINESS_TIMEOUT_SECONDS,
-                    ))
-                    .map_err(|e| anyhow::anyhow!("{e}"))?,
-                };
+                atakit_cloud::resume::record_prepared_certificate(
+                    &mut state,
+                    &env.data_dir,
+                    &verified.identity().cert_sha256,
+                )?;
+                let portal_client = verified.transport().clone();
+                let init_tls = verified.attest_init_port(init_port).await?;
                 let workload_app_ref = workload_app_ref.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("workload initialization is missing its workload identity")
                 })?;
@@ -1508,17 +1773,12 @@ async fn run_one(
                     args.pcr_policy.as_deref(),
                     &init_config,
                     registration_off,
-                    verified_tls.as_ref(),
+                    Some(&verified),
                     workload_app_ref,
                 )
                 .await?;
 
                 if let Some(key_file) = &init_auth_key_file {
-                    let verified = verified_tls.as_ref().ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "authenticated init requires verified or explicitly pinned portal TLS"
-                        )
-                    })?;
                     init_config.init_auth = Some(atakit_cloud::init_auth::ClientAuth {
                         key_file: key_file.clone(),
                         workload_id: format!(
@@ -1536,6 +1796,7 @@ async fn run_one(
                 let init_result = if let Some(source) = &remote_atawl_source {
                     init::post_portal_init_remote_with_client(
                         &portal_client,
+                        init_tls.transport(),
                         &ip,
                         status_port,
                         init_port,
@@ -1550,6 +1811,7 @@ async fn run_one(
                 } else {
                     init::post_portal_init_with_client(
                         &portal_client,
+                        init_tls.transport(),
                         &ip,
                         status_port,
                         init_port,
@@ -1575,41 +1837,41 @@ async fn run_one(
                             &ip,
                             status_port,
                             init_deadline,
-                            verified_tls.as_ref(),
+                            init_tls.manual_override().is_none().then_some(&verified),
                             &init_config,
                             std::path::Path::new(ap),
                             expected_archive_sha256,
+                            &disk_passphrases,
                             |s| eprintln!("      state: {s}"),
                         )
                         .await;
                         eprint!("  ");
                         match outcome {
                             Ok(PortalTerminalState::Running) => {
-                                if let Some(verified) = verified_tls {
-                                    if state
-                                        .initialization
-                                        .as_ref()
-                                        .is_some_and(|r| r.bootstrap.is_some())
-                                        && verified.manual_override().is_none()
-                                    {
-                                        let inputs = atakit_cloud::resume::load_inputs(
-                                            &env.data_dir,
-                                            state.initialization.as_ref().unwrap(),
-                                        )?;
-                                        let verification =
-                                            serde_json::from_value(inputs.verification.clone())?;
-                                        super::resume::complete(
-                                            &mut state,
-                                            env,
-                                            config,
-                                            verified,
-                                            &ip,
-                                            status_port,
-                                            &inputs,
-                                            &verification,
-                                        )
-                                        .await?;
-                                    }
+                                if state
+                                    .initialization
+                                    .as_ref()
+                                    .is_some_and(|r| r.bootstrap.is_some())
+                                    && verified.manual_override().is_none()
+                                    && init_tls.manual_override().is_none()
+                                {
+                                    let inputs = atakit_cloud::resume::load_inputs(
+                                        &env.data_dir,
+                                        state.initialization.as_ref().unwrap(),
+                                    )?;
+                                    let verification =
+                                        serde_json::from_value(inputs.verification.clone())?;
+                                    super::resume::complete(
+                                        &mut state,
+                                        env,
+                                        config,
+                                        verified,
+                                        &ip,
+                                        status_port,
+                                        &inputs,
+                                        &verification,
+                                    )
+                                    .await?;
                                 }
                                 eprintln!("{}", "done".green());
                             }

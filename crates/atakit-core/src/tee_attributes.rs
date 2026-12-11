@@ -446,7 +446,7 @@ pub fn encode_requirement(
                 "unknown attribute name `{name}` in the reserved namespace"
             ));
         }
-        let encoded = values
+        let mut encoded = values
             .iter()
             .map(|value| match value {
                 AttributeValue::String(value) => Ok(attribute_string_value(value)),
@@ -455,6 +455,8 @@ pub fn encode_requirement(
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
+        encoded.sort_unstable();
+        encoded.dedup();
         return Ok((key, encoded));
     };
 

@@ -1,7 +1,7 @@
 //! Exercise all three secret-delivery commands against a loopback Portal.
 //! The test CA signs a plain-SEV AK. Every quote signs the fresh TLS challenge.
 use atakit_attestation::{
-    compute_base_image_id, compute_platform_profile_id, compute_tls_bootstrap_qualifying_data,
+    compute_base_image_id, compute_platform_profile_id, compute_tls_bootstrap_qualifying_data_v3,
     compute_variant_id, MeasurementPackArtifact, BASE_IMAGE_MEASUREMENT_PACK_SCHEMA,
 };
 use atakit_cloud::state::{DeployState, NewDeployParams, QemuResources};
@@ -20,10 +20,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::TcpListener,
-};
+use tokio::net::TcpListener;
 use tokio_rustls::{rustls, TlsAcceptor};
 
 const PCR0: [u8; 32] = [0x42; 32];
@@ -127,11 +124,12 @@ impl QuoteSigner {
         Self { key, public, chain }
     }
 
-    fn response(&self, nonce: &str, cert: &[u8], pcr23: &str) -> Value {
+    fn response(&self, nonce: &str, cert: &[u8], ekm: &[u8; 32], pcr23: &str) -> Value {
         let cert_hash = Sha256::digest(cert).into();
-        let challenge = compute_tls_bootstrap_qualifying_data(
+        let challenge = compute_tls_bootstrap_qualifying_data_v3(
             &B64.decode(nonce).unwrap().try_into().unwrap(),
             &cert_hash,
+            ekm,
         );
         // TPMS_ATTEST quote with empty qualifiedSigner, clockInfo and firmwareVersion.
         let mut quote = hex::decode("ff54434780180000").unwrap();
@@ -148,7 +146,7 @@ impl QuoteSigner {
         signature_bytes.extend(sized(&signature.r().to_bytes()));
         signature_bytes.extend(sized(&signature.s().to_bytes()));
         json!({
-            "format": 2, "nonce": nonce, "tlsCertDer": B64.encode(cert),
+            "format": 3, "nonce": nonce, "tlsCertDer": B64.encode(cert),
             "tlsCertSha256": hex::encode(cert_hash), "qualifyingData": hex::encode(challenge),
             "platform": {"cloud": "gcp", "tee": "sev", "machineType": "machine"},
             "teeEvidence": {"kind": "gcp-sev", "report": ""},
@@ -172,26 +170,39 @@ fn sized(bytes: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-fn serve(
-    listener: TcpListener,
-    dir: &Path,
-    manifest: &atakit_workload::InspectResult,
-) -> Arc<Mutex<Vec<String>>> {
+fn test_identity() -> (TlsAcceptor, rustls::pki_types::CertificateDer<'static>) {
     let tls = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let cert = tls.cert.der().clone();
-    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![cert.clone()],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
-    )
-    .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(server));
-    let signer = QuoteSigner::new(dir);
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
+        )
+        .unwrap();
+    server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    (TlsAcceptor::from(Arc::new(server)), cert)
+}
+
+#[derive(Clone, Copy)]
+enum AttestationReply {
+    Verified,
+    OtherConnection([u8; 32]),
+    FormatTwo,
+    Unavailable,
+}
+
+fn serve(
+    listener: TcpListener,
+    (acceptor, cert): (TlsAcceptor, rustls::pki_types::CertificateDer<'static>),
+    signer: Arc<QuoteSigner>,
+    manifest: &atakit_workload::InspectResult,
+    evidence: AttestationReply,
+) -> (Arc<Mutex<Vec<String>>>, tokio::sync::broadcast::Sender<()>) {
     let sha256 = manifest.pcr23_sha256.clone();
     let measurements =
         json!({"pcrs":[{"index":23,"sha256":sha256,"sha384":manifest.pcr23_sha384}]}).to_string();
@@ -204,33 +215,69 @@ fn serve(
     let status = json!({"state":"Running","workload_id":hex::encode(id),"disks":{"data":{"state":"awaiting_passphrase"}}}).to_string();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let log = requests.clone();
+    let handler = Arc::new(move |path: &str, method: &hyper::Method, ekm: &[u8; 32]| {
+        log.lock().unwrap().push(format!("{method} {path}"));
+        if let Some(nonce) = path.strip_prefix("/tls-attestation?nonce=") {
+            let signed_ekm = match &evidence {
+                AttestationReply::OtherConnection(other) => other,
+                _ => ekm,
+            };
+            let mut quote = signer.response(nonce, &cert, signed_ekm, &sha256);
+            if matches!(evidence, AttestationReply::FormatTwo) {
+                quote["format"] = 2.into();
+            }
+            quote.to_string()
+        } else {
+            match path {
+                "/workload/manifest" => manifest.clone(),
+                "/status" => status.clone(),
+                "/platform-measurements" => measurements.clone(),
+                _ => "{}".into(),
+            }
+        }
+    });
+    let (disconnect, _) = tokio::sync::broadcast::channel(1);
+    let control = disconnect.clone();
     tokio::spawn(async move {
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
-            let mut tls = BufReader::new(acceptor.accept(tcp).await.unwrap());
-            let mut line = String::new();
-            tls.read_line(&mut line).await.unwrap();
-            let path = line.split_whitespace().nth(1).unwrap();
-            log.lock().unwrap().push(line.trim_end().to_string());
-            let body = if let Some(nonce) = path.strip_prefix("/tls-attestation?nonce=") {
-                signer.response(nonce, &cert, &sha256).to_string()
-            } else {
-                match path {
-                    "/workload/manifest" => manifest.clone(),
-                    "/status" => status.clone(),
-                    "/platform-measurements" => measurements.clone(),
-                    _ => "{}".into(),
+            let mut shutdown = control.subscribe();
+            let acceptor = acceptor.clone();
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let tls = acceptor.accept(tcp).await.unwrap();
+                let ekm = tls
+                    .get_ref()
+                    .1
+                    .export_keying_material([0; 32], b"EXPORTER-Channel-Binding", Some(&[]))
+                    .unwrap();
+                let service = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let body = handler(
+                            req.uri().path_and_query().unwrap().as_str(),
+                            req.method(),
+                            &ekm,
+                        );
+                        let mut response = hyper::Response::new(reqwest::Body::from(body));
+                        if req.uri().path() == "/tls-attestation"
+                            && matches!(evidence, AttestationReply::Unavailable)
+                        {
+                            *response.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
+                        }
+                        std::future::ready(Ok::<_, std::convert::Infallible>(response))
+                    },
+                );
+                let http = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                );
+                tokio::select! {
+                    _ = shutdown.recv() => (),
+                    _ = http.serve_connection(hyper_util::rt::TokioIo::new(tls), service) => (),
                 }
-            };
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            tls.write_all(response.as_bytes()).await.unwrap();
-            tls.shutdown().await.unwrap();
+            });
         }
     });
-    requests
+    (requests, disconnect)
 }
 
 #[tokio::test]
@@ -241,7 +288,13 @@ async fn missing_publisher_attribute_blocks_disk_unlock_and_unmeasured_data_uplo
     let signed = signed_measurements(root, &manifest.pcr23_sha256);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let requests = serve(listener, root, &manifest);
+    let (requests, _disconnect) = serve(
+        listener,
+        test_identity(),
+        Arc::new(QuoteSigner::new(root)),
+        &manifest,
+        AttestationReply::Verified,
+    );
     fs::create_dir(root.join("config")).unwrap();
     fs::write(root.join("owner.key"), hex::encode([1; 32])).unwrap();
     fs::write(
@@ -386,4 +439,347 @@ file="{}"
             if is_upload { 2 } else { 1 }
         );
     }
+}
+
+async fn test_connection_exporter(
+    acceptor: &TlsAcceptor,
+    cert: &rustls::pki_types::CertificateDer<'static>,
+) -> [u8; 32] {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.clone()).unwrap();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config.resumption = rustls::client::Resumption::disabled();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let (a, b) = tokio::io::duplex(65536);
+    let (client, server) = tokio::join!(
+        connector.connect("127.0.0.1".try_into().unwrap(), a),
+        acceptor.accept(b)
+    );
+    let label = b"EXPORTER-Channel-Binding";
+    let ekm = server
+        .unwrap()
+        .get_ref()
+        .1
+        .export_keying_material([0; 32], label, Some(&[]))
+        .unwrap();
+    assert_eq!(
+        ekm,
+        client
+            .unwrap()
+            .get_ref()
+            .1
+            .export_keying_material([0; 32], label, Some(&[]))
+            .unwrap()
+    );
+    ekm
+}
+
+#[tokio::test]
+async fn copied_tls_key_cannot_reuse_a_signed_quote_on_a_second_handshake() {
+    use atakit_attestation::{
+        verify_gcp_sev_tls_attestation, GcpInstanceIdentity, MeasurementPolicy, TrustAnchors,
+        VerificationInputs,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let signer = QuoteSigner::new(dir.path());
+    let (acceptor, cert) = test_identity();
+    let ekm1 = test_connection_exporter(&acceptor, &cert).await;
+    let ekm2 = test_connection_exporter(&acceptor, &cert).await;
+    assert_ne!(ekm1, ekm2);
+    let pcr = "11".repeat(32);
+    let pack = signed_measurements(dir.path(), &pcr);
+    let nonce = [42; 32];
+    let mut inputs = VerificationInputs {
+        nonce,
+        tls_ekm: ekm2,
+        live_peer_cert_der: cert.to_vec(),
+        response: serde_json::from_value(signer.response(&B64.encode(nonce), &cert, &ekm2, &pcr))
+            .unwrap(),
+        trust_anchors: TrustAnchors {
+            gcp_roots: vec![fs::read(dir.path().join("root.der")).unwrap()],
+            ..Default::default()
+        },
+        measurement_policy: Some(MeasurementPolicy {
+            source: "test".into(),
+            pack: serde_json::from_slice(&pack.json).unwrap(),
+        }),
+        intel_tdx_dcap_collateral: None,
+        amd_snp_collateral: None,
+    };
+    let expected = GcpInstanceIdentity {
+        project: "p".into(),
+        zone: "z".into(),
+        instance_id: 1,
+    };
+    verify_gcp_sev_tls_attestation(inputs.clone(), &expected).unwrap();
+    inputs.tls_ekm = ekm1;
+    let failure = verify_gcp_sev_tls_attestation(inputs, &expected).unwrap_err();
+    for check in ["qualifying-data", "tpm-quote-challenge"] {
+        assert!(failure.errors.iter().any(|e| e.check == check));
+    }
+}
+
+fn verification_mode(
+    dir: &Path,
+    signed: &MeasurementPackArtifact,
+) -> atakit_attestation_client::portal::tls::PortalTlsVerificationMode {
+    use atakit_attestation_client::{
+        portal::tls::PortalTlsVerificationMode,
+        trust::{files::TlsVerificationTrust, source::ExplicitTrustSource},
+    };
+    let mut trust = TlsVerificationTrust::default();
+    trust
+        .trust_anchors
+        .gcp_roots
+        .push(fs::read(dir.join("root.der")).unwrap());
+    PortalTlsVerificationMode::Explicit {
+        source: ExplicitTrustSource::new(trust, Default::default()).unwrap(),
+        measurement_policy: Box::new(atakit_attestation::MeasurementPolicy {
+            source: "test".into(),
+            pack: serde_json::from_slice(&signed.json).unwrap(),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_rejects_evidence_bound_to_another_live_tls_connection() {
+    use atakit_attestation_client::portal::tls::bootstrap_portal_tls_with_target;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, manifest) = workload(dir.path());
+    let signer = Arc::new(QuoteSigner::new(dir.path()));
+    let mode = verification_mode(
+        dir.path(),
+        &signed_measurements(dir.path(), &manifest.pcr23_sha256),
+    );
+    let identity = test_identity();
+    let other_ekm = test_connection_exporter(&identity.0, &identity.1).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (requests, _) = serve(
+        listener,
+        identity,
+        signer,
+        &manifest,
+        AttestationReply::OtherConnection(other_ekm),
+    );
+    let error = bootstrap_portal_tls_with_target("127.0.0.1", port, &mode, None, None, None, None)
+        .await
+        .expect_err("bootstrap must reject a quote from another connection")
+        .to_string();
+    for check in ["qualifying-data", "tpm-quote-challenge"] {
+        assert!(error.contains(check), "{error}");
+    }
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("GET /tls-attestation?nonce="));
+}
+
+#[tokio::test]
+async fn clean_status_attestation_with_pin_rejects_init_exporter_mismatch() {
+    use atakit_attestation_client::portal::tls::bootstrap_portal_tls_with_target;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, manifest) = workload(dir.path());
+    let signer = Arc::new(QuoteSigner::new(dir.path()));
+    let mode = verification_mode(
+        dir.path(),
+        &signed_measurements(dir.path(), &manifest.pcr23_sha256),
+    );
+    let identity = test_identity();
+    let pin = format!("0x{}", hex::encode_upper(Sha256::digest(&identity.1)));
+    let status = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let status_port = status.local_addr().unwrap().port();
+    let _ = serve(
+        status,
+        identity.clone(),
+        signer.clone(),
+        &manifest,
+        AttestationReply::Verified,
+    );
+    let status_report = dir.path().join("report.json");
+    fs::write(&status_report, b"original status report").unwrap();
+    let verified = bootstrap_portal_tls_with_target(
+        "127.0.0.1",
+        status_port,
+        &mode,
+        None,
+        None,
+        Some(&pin),
+        Some(&status_report),
+    )
+    .await
+    .unwrap();
+    assert!(verified.manual_override().is_none());
+    let other_ekm = test_connection_exporter(&identity.0, &identity.1).await;
+    let init = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let init_port = init.local_addr().unwrap().port();
+    let (requests, _) = serve(
+        init,
+        identity,
+        signer,
+        &manifest,
+        AttestationReply::OtherConnection(other_ekm),
+    );
+    let error = verified
+        .attest_init_port(init_port)
+        .await
+        .expect_err("init attestation must reject a quote from another connection")
+        .to_string();
+    assert!(error.contains("qualifying-data"), "{error}");
+    assert_eq!(fs::read(status_report).unwrap(), b"original status report");
+    let init_report = fs::read_to_string(dir.path().join("report-init.json")).unwrap();
+    assert!(init_report.contains("tpm-quote-challenge"));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("GET /tls-attestation?nonce="));
+}
+
+#[tokio::test]
+async fn disconnected_sender_stays_closed_while_polling_attests_a_new_connection() {
+    use atakit_attestation_client::portal::{
+        channel::PortalConnectionClosed, tls::bootstrap_portal_tls_with_target,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (_, manifest) = workload(dir.path());
+    let signed = signed_measurements(dir.path(), &manifest.pcr23_sha256);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let signer = Arc::new(QuoteSigner::new(dir.path()));
+    let identity = test_identity();
+    let (requests, disconnect) = serve(
+        listener,
+        identity.clone(),
+        signer.clone(),
+        &manifest,
+        AttestationReply::Verified,
+    );
+    let mode = verification_mode(dir.path(), &signed);
+    let expected = atakit_attestation::GcpInstanceIdentity {
+        project: "p".into(),
+        zone: "z".into(),
+        instance_id: 1,
+    };
+    let verified = bootstrap_portal_tls_with_target(
+        "127.0.0.1",
+        port,
+        &mode,
+        None,
+        Some(expected),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let init = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let init_port = init.local_addr().unwrap().port();
+    let (init_log, _) = serve(
+        init,
+        identity.clone(),
+        signer.clone(),
+        &manifest,
+        AttestationReply::Verified,
+    );
+    let delivery = verified.attest_init_port(init_port).await.unwrap();
+    let init_url = format!("https://127.0.0.1:{init_port}/init");
+    assert!(verified.transport().post(&init_url).send().await.is_err());
+    delivery
+        .transport()
+        .get(format!("{init_url}/challenge"))
+        .send()
+        .await
+        .unwrap();
+    delivery
+        .transport()
+        .post(&init_url)
+        .body("test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        &init_log.lock().unwrap()[1..],
+        ["GET /init/challenge", "POST /init"]
+    );
+
+    // Targeted verification cannot override. Non-targeted init requires the same
+    // pinned leaf even if either endpoint fails before it can return a valid AK.
+    let pin = format!(
+        "0x{}",
+        hex::encode_upper(Sha256::digest(identity.1.as_ref()))
+    );
+    for reply in [AttestationReply::Unavailable, AttestationReply::FormatTwo] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (log, _) = serve(listener, identity.clone(), signer.clone(), &manifest, reply);
+        let overridden = bootstrap_portal_tls_with_target(
+            "127.0.0.1",
+            port,
+            &mode,
+            None,
+            None,
+            Some(&pin),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(overridden.manual_override().is_some());
+        let delivery = overridden.attest_init_port(port).await.unwrap();
+        assert!(delivery.manual_override().is_some());
+        delivery
+            .transport()
+            .post(format!("https://127.0.0.1:{port}/init"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(log.lock().unwrap().len(), 3);
+        let replacement = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let replacement_port = replacement.local_addr().unwrap().port();
+        let _ = serve(
+            replacement,
+            test_identity(),
+            signer.clone(),
+            &manifest,
+            reply,
+        );
+        assert!(overridden.attest_init_port(replacement_port).await.is_err());
+    }
+    let client = verified.transport();
+    disconnect.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !client.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let url = format!("https://127.0.0.1:{port}/status");
+    assert!(client
+        .post(&url)
+        .send()
+        .await
+        .unwrap_err()
+        .is::<PortalConnectionClosed>());
+    assert!(client
+        .poll_get(&url, Duration::from_secs(5))
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    assert!(client
+        .post(&url)
+        .send()
+        .await
+        .unwrap_err()
+        .is::<PortalConnectionClosed>());
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].starts_with("GET /tls-attestation?nonce="));
+    assert!(requests[1].starts_with("GET /tls-attestation?nonce="));
+    assert_ne!(requests[0], requests[1]);
+    assert_eq!(requests[2], "GET /status");
 }

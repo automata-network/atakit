@@ -27,6 +27,8 @@ pub struct AttachedDisk {
     pub device_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
 }
 
 fn error(message: impl Into<String>) -> CloudError {
@@ -187,6 +189,41 @@ fn aws_attachment(vm: &Value, device: &str) -> Result<String, CloudError> {
     if entries.len() != 1 {
         return Err(error(format!("expected one AWS disk at {device}")));
     }
+    if let Some(status) = entries[0]["Ebs"]["Status"].as_str() {
+        if status != "attached" {
+            return Err(error(format!(
+                "AWS disk at {device} is not attached (status: {status})"
+            )));
+        }
+    }
+    entries[0]["Ebs"]["VolumeId"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| error("AWS attachment has no volume ID"))
+}
+
+fn aws_attached_volume(vm: &Value, device: &str) -> Result<String, CloudError> {
+    let mappings = vm["BlockDeviceMappings"]
+        .as_array()
+        .ok_or_else(|| error("AWS instance has no disk attachment list"))?;
+    let entries: Vec<_> = mappings
+        .iter()
+        .filter(|v| v["DeviceName"].as_str() == Some(device))
+        .collect();
+    if entries.len() != 1 {
+        return Err(error(format!("expected one AWS disk at {device}")));
+    }
+    if entries[0]["Ebs"]["Status"].as_str() != Some("attached") {
+        return Err(error(format!(
+            "AWS attached disk at {device} is not attached (status: {:?})",
+            entries[0]["Ebs"]["Status"].as_str()
+        )));
+    }
+    if entries[0]["Ebs"]["DeleteOnTermination"] != false {
+        return Err(error(format!(
+            "AWS attached disk at {device} must have DeleteOnTermination=false"
+        )));
+    }
     entries[0]["Ebs"]["VolumeId"]
         .as_str()
         .map(str::to_owned)
@@ -252,10 +289,7 @@ pub async fn verify(
                 .ok_or_else(|| error("missing AWS instance"))?;
             let vm = aws_instance(&resources.region, instance, runner).await?;
             for (name, record) in &state.created_disks {
-                let device = format!(
-                    "/dev/sd{}",
-                    (b'f' + record.specification.index as u8) as char
-                );
+                let device = crate::aws::disk::device_name(record.specification.index)?;
                 let id = aws_attachment(&vm, &device)?;
                 if id != record.observed.id {
                     return Err(error(format!(
@@ -264,6 +298,35 @@ pub async fn verify(
                 }
                 let actual = aws_observation(&aws_volume(&resources.region, &id, runner).await?)?;
                 validate(&record.specification, &actual)?;
+                if actual.id != id {
+                    return Err(error("AWS volume identity mismatch"));
+                }
+                observations.insert(name.clone(), actual);
+            }
+            for (name, attached) in &state.attached_disks {
+                let index = attached.index.ok_or_else(|| {
+                    error(format!(
+                        "AWS attached disk {name:?} is missing its device slot index"
+                    ))
+                })?;
+                let expected_id = attached.id.as_deref().ok_or_else(|| {
+                    error(format!(
+                        "AWS attached disk {name:?} has no recorded provider identity"
+                    ))
+                })?;
+                let device = crate::aws::disk::device_name(index)?;
+                let id = aws_attached_volume(&vm, &device)?;
+                if id != attached.name {
+                    return Err(error(format!(
+                        "AWS attached disk {name:?} attachment changed"
+                    )));
+                }
+                if id != expected_id {
+                    return Err(error(format!(
+                        "attached disk {name:?} was replaced; refusing initialization"
+                    )));
+                }
+                let actual = aws_observation(&aws_volume(&resources.region, &id, runner).await?)?;
                 if actual.id != id {
                     return Err(error("AWS volume identity mismatch"));
                 }
@@ -377,12 +440,15 @@ pub async fn verify(
                     )
                     .await?;
                 let actual = gcp_observation(&serde_json::from_str(&out.stdout)?)?;
-                if let Some(expected_id) = &attached.id {
-                    if actual.id != *expected_id {
-                        return Err(error(format!(
-                            "attached disk {name:?} was replaced; refusing initialization"
-                        )));
-                    }
+                let expected_id = attached.id.as_deref().ok_or_else(|| {
+                    error(format!(
+                        "GCP attached disk {name:?} has no recorded provider identity"
+                    ))
+                })?;
+                if actual.id != expected_id {
+                    return Err(error(format!(
+                        "attached disk {name:?} was replaced; refusing initialization"
+                    )));
                 }
                 observations.insert(name.clone(), actual);
             }
@@ -438,7 +504,7 @@ pub async fn verify(
                 if slot.len() != 1
                     || !slot[0]["managedDisk"]["id"]
                         .as_str()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(&resource))
+                        .is_some_and(|s| crate::azure::disk::eq_ignore_case(s, &resource))
                 {
                     return Err(error(format!("Azure disk {name:?} attachment changed")));
                 }
@@ -452,6 +518,39 @@ pub async fn verify(
                 crate::azure::disk::verify_id(&value, &resource, &record.observed.id)?;
                 let actual = azure_observation(&value)?;
                 validate_azure(&record.specification, &value)?;
+                observations.insert(name.clone(), actual);
+            }
+            for (name, attached) in &state.attached_disks {
+                let index = attached.index.ok_or_else(|| {
+                    error(format!(
+                        "Azure attached disk {name:?} is missing its LUN index"
+                    ))
+                })?;
+                let (disk_rg, disk_name) =
+                    crate::azure::disk::parse_existing_disk_ref(&attached.name)?;
+                let resource = crate::azure::disk::resource_id(&r.subscription, disk_rg, disk_name);
+                let slot: Vec<_> = attachments
+                    .iter()
+                    .filter(|a| a["lun"].as_u64() == Some(index as u64))
+                    .collect();
+                if slot.len() != 1
+                    || !slot[0]["managedDisk"]["id"]
+                        .as_str()
+                        .is_some_and(|s| crate::azure::disk::eq_ignore_case(s, &resource))
+                {
+                    return Err(error(format!(
+                        "Azure attached disk {name:?} attachment changed"
+                    )));
+                }
+                let value =
+                    crate::azure::disk::show(&r.subscription, disk_rg, disk_name, runner).await?;
+                let expected_id = attached.id.as_deref().ok_or_else(|| {
+                    error(format!(
+                        "Azure attached disk {name:?} has no recorded provider identity"
+                    ))
+                })?;
+                crate::azure::disk::verify_id(&value, &resource, expected_id)?;
+                let actual = azure_observation(&value)?;
                 observations.insert(name.clone(), actual);
             }
         }
@@ -1352,5 +1451,141 @@ mod tests {
             result["maximum_throughput_mibps"].as_f64(),
             Some(1000.0 * 1_000_000.0 / 1_048_576.0)
         );
+    }
+
+    #[tokio::test]
+    async fn verify_checks_aws_and_azure_attached_disks_and_rejects_replacement() {
+        let mut aws_state = state();
+        aws_state.platform = PlatformKind::Aws;
+        aws_state.created_disks.clear();
+        aws_state.resources.aws = Some(crate::AwsResources {
+            region: "us-east-2".into(),
+            instance: Some("i-aws".into()),
+            ..Default::default()
+        });
+        aws_state.attached_disks.insert(
+            "models".into(),
+            AttachedDisk {
+                name: "vol-0123456789abcdef0".into(),
+                device_name: "models".into(),
+                id: Some("vol-0123456789abcdef0".into()),
+                index: Some(0),
+            },
+        );
+        let aws_vm = json!({
+            "Reservations": [{"Instances": [{"InstanceId": "i-aws", "BlockDeviceMappings": [
+                {"DeviceName": "/dev/sdf", "Ebs": {"VolumeId": "vol-0123456789abcdef0", "Status": "attached", "DeleteOnTermination": false}}
+            ]}]}]
+        });
+        let aws_vol = json!({
+            "Volumes": [{"VolumeId": "vol-0123456789abcdef0", "VolumeType": "gp3", "Size": 100}]
+        });
+        let obs = verify(&aws_state, &Runner::new(vec![aws_vm.clone(), aws_vol]))
+            .await
+            .unwrap();
+        assert_eq!(obs["models"].id, "vol-0123456789abcdef0");
+
+        let delete_on_term_aws_vm = json!({
+            "Reservations": [{"Instances": [{"InstanceId": "i-aws", "BlockDeviceMappings": [
+                {"DeviceName": "/dev/sdf", "Ebs": {"VolumeId": "vol-0123456789abcdef0", "Status": "attached", "DeleteOnTermination": true}}
+            ]}]}]
+        });
+        assert!(
+            verify(&aws_state, &Runner::new(vec![delete_on_term_aws_vm]))
+                .await
+                .is_err()
+        );
+
+        let missing_status_aws_vm = json!({
+            "Reservations": [{"Instances": [{"InstanceId": "i-aws", "BlockDeviceMappings": [
+                {"DeviceName": "/dev/sdf", "Ebs": {"VolumeId": "vol-0123456789abcdef0", "DeleteOnTermination": false}}
+            ]}]}]
+        });
+        assert!(
+            verify(&aws_state, &Runner::new(vec![missing_status_aws_vm]))
+                .await
+                .is_err()
+        );
+
+        let wrong_aws_vm = json!({
+            "Reservations": [{"Instances": [{"InstanceId": "i-aws", "BlockDeviceMappings": [
+                {"DeviceName": "/dev/sdf", "Ebs": {"VolumeId": "vol-fffffffffffffffff"}}
+            ]}]}]
+        });
+        assert!(verify(&aws_state, &Runner::new(vec![wrong_aws_vm]))
+            .await
+            .is_err());
+
+        let mut az_state = state();
+        az_state.platform = PlatformKind::Azure;
+        az_state.created_disks.clear();
+        az_state.cloud_instance_id = Some("vm-uid".into());
+        az_state.resources.azure = Some(crate::AzureResources {
+            subscription: "sub-1".into(),
+            region: "eastus".into(),
+            resource_group: Some("deploy-rg".into()),
+            instance: Some("vm1".into()),
+            ..Default::default()
+        });
+        az_state.attached_disks.insert(
+            "models".into(),
+            AttachedDisk {
+                name: "shared-rg/shared-models".into(),
+                device_name: "models".into(),
+                id: Some("disk-uid-1".into()),
+                index: Some(0),
+            },
+        );
+        let disk_id = "/subscriptions/sub-1/resourceGroups/shared-rg/providers/Microsoft.Compute/disks/shared-models";
+        let az_vm = json!({
+            "vmId": "vm-uid",
+            "storageProfile": {
+                "dataDisks": [{"lun": 0, "managedDisk": {"id": disk_id}}]
+            }
+        });
+        let az_disk = json!({
+            "id": disk_id,
+            "uniqueId": "disk-uid-1",
+            "diskSizeGb": 128,
+            "sku": {"name": "Premium_LRS"}
+        });
+        let obs = verify(&az_state, &Runner::new(vec![az_vm.clone(), az_disk]))
+            .await
+            .unwrap();
+        assert_eq!(obs["models"].id, "disk-uid-1");
+
+        let replaced_az_disk = json!({
+            "id": disk_id,
+            "uniqueId": "disk-uid-other",
+            "diskSizeGb": 128,
+            "sku": {"name": "Premium_LRS"}
+        });
+        assert!(verify(
+            &az_state,
+            &Runner::new(vec![az_vm.clone(), replaced_az_disk])
+        )
+        .await
+        .is_err());
+
+        // Missing recorded identity fails closed on both AWS and Azure.
+        let mut missing_id_az = az_state.clone();
+        missing_id_az.attached_disks.get_mut("models").unwrap().id = None;
+        let az_disk_again = json!({
+            "id": disk_id,
+            "uniqueId": "disk-uid-1",
+            "diskSizeGb": 128,
+            "sku": {"name": "Premium_LRS"}
+        });
+        assert!(
+            verify(&missing_id_az, &Runner::new(vec![az_vm, az_disk_again]))
+                .await
+                .is_err()
+        );
+
+        let mut missing_id_aws = aws_state.clone();
+        missing_id_aws.attached_disks.get_mut("models").unwrap().id = None;
+        assert!(verify(&missing_id_aws, &Runner::new(vec![aws_vm]))
+            .await
+            .is_err());
     }
 }
