@@ -222,6 +222,7 @@ pub(crate) fn persist_portal_terminal_failure(
 /// Resolve init env references with precedence: CLI > target config.
 pub struct InitEnvResolver<'a> {
     pub cli_chain: Option<&'a str>,
+    pub cli_no_chain: bool,
     pub cli_owner_key: Option<&'a str>,
     pub cli_gas_wallet: Option<&'a str>,
     pub target: &'a CloudTarget,
@@ -229,6 +230,9 @@ pub struct InitEnvResolver<'a> {
 
 impl<'a> InitEnvResolver<'a> {
     pub fn chain_optional(&self) -> Option<String> {
+        if self.cli_no_chain {
+            return None;
+        }
         self.cli_chain
             .map(String::from)
             .or_else(|| self.target.chain.clone())
@@ -907,26 +911,7 @@ fn resolve_store_image(
 }
 
 fn read_measured_base_image_ref(store: &ImageStore, image_ref: &ImageRef) -> Result<String> {
-    let path = store
-        .base_dir()
-        .join(&image_ref.repository)
-        .join(&image_ref.tag)
-        .join("baseimage.toml");
-    let content = std::fs::read_to_string(&path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    let document: toml::Value =
-        toml::from_str(&content).with_context(|| format!("failed to parse {}", path.display()))?;
-    let value = document
-        .get("meta")
-        .and_then(|meta| meta.get("base-image-ref"))
-        .and_then(toml::Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("{} does not define meta.base-image-ref", path.display()))?;
-    let measured: AppRef = value.parse().with_context(|| {
-        format!(
-            "{}.meta.base-image-ref is not a publisher-qualified base-image reference",
-            path.display()
-        )
-    })?;
+    let (measured, _) = super::image::inspect::read_base_image_identity(store, image_ref)?;
     Ok(measured.to_string())
 }
 
@@ -2427,5 +2412,38 @@ mod tls_measurement_policy_tests {
             error.to_string(),
             "--measurement-publisher-key requires --measurements"
         );
+    }
+
+    #[test]
+    fn init_env_resolver_no_chain_ignores_target_chain() {
+        let target: atakit_cloud::config::CloudTarget = toml::from_str(
+            r#"
+            provider = "gcp"
+            vmtype = "c3-standard-4"
+            chain = "example-chain"
+            registration = "off"
+            "#,
+        )
+        .unwrap();
+
+        let inherited = InitEnvResolver {
+            cli_chain: None,
+            cli_no_chain: false,
+            cli_owner_key: None,
+            cli_gas_wallet: None,
+            target: &target,
+        };
+        assert_eq!(inherited.chain_optional().as_deref(), Some("example-chain"));
+        assert_eq!(inherited.build_optional().chain, "example-chain");
+
+        let cleared = InitEnvResolver {
+            cli_chain: None,
+            cli_no_chain: true,
+            cli_owner_key: None,
+            cli_gas_wallet: None,
+            target: &target,
+        };
+        assert_eq!(cleared.chain_optional(), None);
+        assert_eq!(cleared.build_optional().chain, "");
     }
 }

@@ -269,7 +269,7 @@ pub async fn run(args: ConfigureArgs, env: &Env, config: &Config) -> Result<()> 
         access.host.clone()
     };
     let base = format!("https://{host}:{}", access.status_port);
-    let client = access.verified_tls.client();
+    let client = access.verified_tls.transport();
     let status = super::disk::read_json(
         client
             .get(format!("{base}/status"))

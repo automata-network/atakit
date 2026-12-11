@@ -25,8 +25,7 @@ pub async fn read_untrusted_portal_base_image_id(
     host: &str,
     status_port: u16,
 ) -> Result<[u8; 32], PortalVerificationError> {
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+    let client = crate::portal::channel::probe_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()
@@ -40,7 +39,11 @@ pub async fn read_untrusted_portal_base_image_id(
         .await
         .map_err(
             |error| PortalVerificationError::PortalTlsAttestationFailed {
-                message: format!("read untrusted base_image_id from {url}: {error}"),
+                message: if super::channel::probe_handshake_failed(&error) {
+                    super::channel::PORTAL_TLS_REQUIREMENTS.into()
+                } else {
+                    format!("read untrusted base_image_id from {url}: {error}")
+                },
             },
         )?
         .error_for_status()

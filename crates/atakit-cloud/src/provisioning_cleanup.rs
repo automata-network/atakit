@@ -386,7 +386,8 @@ pub async fn report_remaining(
             let resources = resources
                 .as_array()
                 .ok_or_else(|| error("invalid Azure resource inventory"))?;
-            let mut present = 0;
+            let mut other_present = 0;
+            let mut attached_present = 0;
             for resource in resources {
                 let id = identity(&resource["id"])?;
                 // Azure can briefly list a disk after its DELETE has
@@ -410,7 +411,11 @@ pub async fn report_remaining(
                         Ok(_) => {}
                     }
                 }
-                present += 1;
+                if !deletion_completed && azure_attached_disk_matches(state, &a.subscription, &id) {
+                    attached_present += 1;
+                    continue;
+                }
+                other_present += 1;
                 let name = resource["name"].as_str().unwrap_or("");
                 let kept = !deletion_completed
                     && ((preserve.iter().any(|p| p == "disks")
@@ -423,8 +428,10 @@ pub async fn report_remaining(
             }
             state.cleanup.remaining.insert(
                 format!("resource group {group}"),
-                if present == 0 {
+                if other_present == 0 && attached_present == 0 {
                     "empty group retained; Atakit does not cascade-delete resource groups".into()
+                } else if other_present == 0 {
+                    "group retained with preserved attached disk(s); Atakit does not cascade-delete resource groups".into()
                 } else {
                     "group retained with the resources listed above".into()
                 },
@@ -432,6 +439,19 @@ pub async fn report_remaining(
         }
     }
     Ok(())
+}
+
+fn azure_attached_disk_matches(state: &DeployState, subscription: &str, id: &str) -> bool {
+    state.attached_disks.values().any(|d| {
+        crate::azure::disk::parse_existing_disk_ref(&d.name)
+            .ok()
+            .is_some_and(|(rg, name)| {
+                crate::azure::disk::eq_ignore_case(
+                    id,
+                    &crate::azure::disk::resource_id(subscription, rg, name),
+                )
+            })
+    })
 }
 
 fn firewall_deletion_completed(state: &DeployState, name: &str) -> bool {
@@ -528,6 +548,10 @@ pub async fn record_attachments(
                 if disk["DeviceName"] == vm["RootDeviceName"] {
                     boot_name = Some(id);
                 } else if !state.created_disks.values().any(|d| d.observed.id == id)
+                    && !state
+                        .attached_disks
+                        .values()
+                        .any(|d| d.name == id || d.id.as_deref() == Some(id.as_str()))
                     && !state.cleanup.confirmed_disks.contains_key(&id)
                 {
                     state.cleanup.retained_disks.insert(id, "attached disk has no creation record; retained; storage charges may continue".into());
@@ -569,10 +593,17 @@ pub async fn record_attachments(
                 .ok_or_else(|| error("missing Azure disk list"))?
             {
                 let id = identity(&disk["managedDisk"]["id"])?;
+                let azure_sub = state
+                    .resources
+                    .azure
+                    .as_ref()
+                    .map(|a| a.subscription.as_str())
+                    .unwrap_or("");
                 if !state
                     .created_disks
                     .values()
                     .any(|d| disk["name"] == d.specification.name)
+                    && !azure_attached_disk_matches(state, azure_sub, &id)
                     && !state
                         .cleanup
                         .confirmed_disks
@@ -1684,5 +1715,177 @@ pub async fn stop_verified_vm(
             Ok("deallocated".into())
         }
         PlatformKind::Qemu => Err(error("not a cloud VM")),
+    }
+}
+
+#[cfg(test)]
+mod attach_disk_cleanup_tests {
+    use super::*;
+    use crate::exec::CommandOutput;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    struct QueueRunner {
+        responses: Mutex<VecDeque<CommandOutput>>,
+    }
+
+    impl QueueRunner {
+        fn new(responses: Vec<Value>) -> Self {
+            Self {
+                responses: Mutex::new(
+                    responses
+                        .into_iter()
+                        .map(|v| CommandOutput {
+                            status: 0,
+                            stdout: v.to_string(),
+                            stderr: String::new(),
+                        })
+                        .collect(),
+                ),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for QueueRunner {
+        async fn run_capture(
+            &self,
+            _program: &str,
+            _args: &[&str],
+        ) -> Result<CommandOutput, CloudError> {
+            Ok(self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected command"))
+        }
+
+        async fn run_stream(
+            &self,
+            _program: &str,
+            _args: &[&str],
+            _verbose: bool,
+        ) -> Result<CommandOutput, CloudError> {
+            unreachable!()
+        }
+    }
+
+    fn base_state(platform: PlatformKind) -> DeployState {
+        DeployState::new(crate::state::NewDeployParams {
+            instance_name: "vm1".into(),
+            workload_publisher: "0x11".into(),
+            workload_name: "w".into(),
+            workload_version: "v1".into(),
+            target_name: "t".into(),
+            provider_name: "p".into(),
+            platform,
+            image_ref: "img:v1".into(),
+            base_image_ref: None,
+            archive_path: String::new(),
+            archive_hash: String::new(),
+            init_env: Default::default(),
+            portal_ports: Default::default(),
+            total_steps: 3,
+        })
+    }
+
+    #[tokio::test]
+    async fn aws_record_attachments_excludes_attached_volumes_from_retained_disks() {
+        let mut state = base_state(PlatformKind::Aws);
+        state.cloud_instance_id = Some("i-aws".into());
+        state.created_boot_disk = Some(crate::disk_inventory::ObservedDisk {
+            id: "vol-boot".into(),
+            disk_type: "gp3".into(),
+            size_gb: 20,
+            iops: None,
+            throughput_mibps: None,
+        });
+        state.resources.aws = Some(crate::AwsResources {
+            region: "us-east-2".into(),
+            instance: Some("i-aws".into()),
+            ..Default::default()
+        });
+        state.attached_disks.insert(
+            "models".into(),
+            crate::disk_inventory::AttachedDisk {
+                name: "vol-0123456789abcdef0".into(),
+                device_name: "models".into(),
+                id: Some("vol-0123456789abcdef0".into()),
+                index: Some(0),
+            },
+        );
+        let runner = QueueRunner::new(vec![json!({
+            "Reservations": [{"Instances": [{"InstanceId": "i-aws", "RootDeviceName": "/dev/xvda", "BlockDeviceMappings": [
+                {"DeviceName": "/dev/xvda", "Ebs": {"VolumeId": "vol-boot"}},
+                {"DeviceName": "/dev/sdf", "Ebs": {"VolumeId": "vol-0123456789abcdef0"}}
+            ]}]}]
+        })]);
+        assert!(record_attachments(&mut state, &runner).await.unwrap());
+        assert!(state.cleanup.retained_disks.is_empty());
+        report_remaining(&mut state, &[], &QueueRunner::new(vec![]))
+            .await
+            .unwrap();
+        assert!(state
+            .cleanup
+            .remaining
+            .contains_key("attached disk vol-0123456789abcdef0"));
+    }
+
+    #[tokio::test]
+    async fn azure_attached_disk_in_same_rg_is_preserved_without_unplanned_leftovers() {
+        let mut state = base_state(PlatformKind::Azure);
+        state.cloud_instance_id = Some("vm-uid".into());
+        state.created_boot_disk = Some(crate::disk_inventory::ObservedDisk {
+            id: "boot-uid".into(),
+            disk_type: "Premium_LRS".into(),
+            size_gb: 32,
+            iops: None,
+            throughput_mibps: None,
+        });
+        state.resources.azure = Some(crate::AzureResources {
+            subscription: "sub-1".into(),
+            region: "eastus".into(),
+            resource_group: Some("vm1-rg".into()),
+            instance: Some("vm1".into()),
+            ..Default::default()
+        });
+        state.attached_disks.insert(
+            "models".into(),
+            crate::disk_inventory::AttachedDisk {
+                name: "vm1-rg/vm1-models".into(),
+                device_name: "models".into(),
+                id: Some("models-uid".into()),
+                index: Some(0),
+            },
+        );
+        let disk_id =
+            "/subscriptions/sub-1/resourceGroups/vm1-rg/providers/Microsoft.Compute/disks/vm1-models";
+        let vm_runner = QueueRunner::new(vec![json!({
+            "vmId": "vm-uid",
+            "storageProfile": {
+                "osDisk": {"name": "vm1-os"},
+                "dataDisks": [{"name": "vm1-models", "lun": 0, "managedDisk": {"id": disk_id}}]
+            }
+        })]);
+        assert!(record_attachments(&mut state, &vm_runner).await.unwrap());
+        assert!(state.cleanup.retained_disks.is_empty());
+
+        let list_runner = QueueRunner::new(vec![json!([
+            {"id": disk_id, "name": "vm1-models"}
+        ])]);
+        report_remaining(&mut state, &[], &list_runner)
+            .await
+            .unwrap();
+        assert!(!state.cleanup.remaining.contains_key(disk_id));
+        assert!(state
+            .cleanup
+            .remaining
+            .contains_key("attached disk vm1-rg/vm1-models"));
+        assert!(state
+            .cleanup
+            .remaining
+            .get("resource group vm1-rg")
+            .is_some_and(|r| r.starts_with("group retained with preserved attached disk")));
     }
 }

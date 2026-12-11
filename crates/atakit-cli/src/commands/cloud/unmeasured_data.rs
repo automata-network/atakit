@@ -82,7 +82,7 @@ pub async fn run(command: UnmeasuredDataCommand, env: &Env, config: &Config) -> 
     if manifest_tls.manual_override().is_some() {
         bail!("unmeasured-data requires verified Portal TLS without a manual override");
     }
-    let client = manifest_tls.client();
+    let client = manifest_tls.transport();
     let host = if access.host.contains(':') {
         format!("[{}]", access.host)
     } else {
@@ -158,11 +158,11 @@ pub async fn run(command: UnmeasuredDataCommand, env: &Env, config: &Config) -> 
         .verify_tls(&args.verification, env, Some(&inspected))
         .await?;
     anyhow::ensure!(
-        delivery_tls.manual_override().is_none()
-            && delivery_tls.identity().cert_sha256 == manifest_tls.identity().cert_sha256,
-        "Portal TLS identity changed after manifest verification"
+        manifest_tls.manual_override().is_none() && delivery_tls.manual_override().is_none(),
+        "unmeasured-data requires verified TLS attestation"
     );
-    let client = delivery_tls.client();
+    manifest_tls.require_same_identity(&delivery_tls)?;
+    let client = delivery_tls.transport();
     let policy = data::Policy::from_manifest(&bytes).map_err(anyhow::Error::msg)?;
     let mut archive = None;
     let mut preview = None;

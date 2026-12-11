@@ -604,6 +604,126 @@ mod tests {
     use super::*;
 
     #[test]
+    fn format_three_checks_the_same_exporter_in_quote_and_signed_document() {
+        use p256::pkcs8::{DecodePrivateKey, EncodePublicKey};
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
+        use signature::Signer;
+        let nonce = [1; 32];
+        let mut response = crate::tests::response_for(nonce, b"cert", "aws");
+        response.platform.tee = "sev-snp".into();
+        let ak = verification_core::parse_tpmt_public_ecc_p256(
+            &URL_SAFE_NO_PAD.decode(&response.tpm.ak_public).unwrap(),
+        )
+        .unwrap();
+        let mut snp = vec![0; SNP_REPORT_SIZE];
+        snp[SNP_REPORT_DATA_OFFSET..SNP_REPORT_DATA_OFFSET + 32].copy_from_slice(
+            &compute_key_fingerprint(2, ak.to_encoded_point(false).as_bytes()),
+        );
+        let tee = response.tee_evidence.as_mut().unwrap();
+        tee.kind = "configfs-tsm".into();
+        tee.report = URL_SAFE_NO_PAD.encode(snp);
+
+        let mut ca = CertificateParams::new(vec![]).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let ca_key = KeyPair::generate().unwrap();
+        let root = ca.self_signed(&ca_key).unwrap();
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let leaf = CertificateParams::new(vec![])
+            .unwrap()
+            .signed_by(&leaf_key, &root, &ca_key)
+            .unwrap();
+        let signer = p384::ecdsa::SigningKey::from_pkcs8_der(&leaf_key.serialize_der()).unwrap();
+        let pcrs = (0..24u8)
+            .map(|i| {
+                let value = if i == 15 {
+                    Sha384::digest([0; 96]).to_vec()
+                } else {
+                    vec![0; 48]
+                };
+                (Value::from(i), Value::Bytes(value))
+            })
+            .collect();
+        let payload = Value::Map(vec![
+            ("module_id".into(), "test".into()),
+            ("digest".into(), "SHA384".into()),
+            ("timestamp".into(), 1_800_000_000_000u64.into()),
+            ("certificate".into(), Value::Bytes(leaf.der().to_vec())),
+            (
+                "cabundle".into(),
+                Value::Array(vec![Value::Bytes(root.der().to_vec())]),
+            ),
+            (
+                "public_key".into(),
+                Value::Bytes(ak.to_public_key_der().unwrap().as_bytes().to_vec()),
+            ),
+            ("nitrotpm_pcrs".into(), Value::Map(pcrs)),
+            (
+                "nonce".into(),
+                Value::Bytes(
+                    decode_hex_32("qualifyingData", &response.qualifying_data)
+                        .unwrap()
+                        .to_vec(),
+                ),
+            ),
+        ]);
+        let encode = |v: &Value| {
+            let mut bytes = vec![];
+            ciborium::ser::into_writer(v, &mut bytes).unwrap();
+            bytes
+        };
+        let bytes = encode(&payload);
+        let signature: P384Signature = signer.sign(&signature_structure(&bytes));
+        let document = Value::Array(vec![
+            Value::Bytes(PROTECTED_HEADER.to_vec()),
+            Value::Map(vec![]),
+            Value::Bytes(bytes),
+            Value::Bytes(signature.to_bytes().to_vec()),
+        ]);
+        response.ak_binding = Some(AkBinding {
+            kind: "aws-nitro-doc".into(),
+            data: URL_SAFE_NO_PAD.encode(encode(&document)),
+        });
+        let mut inputs = VerificationInputs {
+            nonce,
+            tls_ekm: [0; 32],
+            response,
+            live_peer_cert_der: b"cert".to_vec(),
+            measurement_policy: None,
+            intel_tdx_dcap_collateral: None,
+            amd_snp_collateral: None,
+            trust_anchors: TrustAnchors {
+                aws_nitro_roots: vec![root.der().to_vec()],
+                aws_document_maximum_age_seconds: Some(60),
+                aws_document_allowed_future_clock_difference_seconds: Some(0),
+                ..Default::default()
+            },
+        };
+        // Isolate the two authenticated challenges. The synthetic SNP report has no vendor signature.
+        for valid in [true, false] {
+            let failure = verify_tls_attestation_at(
+                inputs.clone(),
+                UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000),
+            )
+            .unwrap_err();
+            for check in [
+                "qualifying-data",
+                "tpm-quote-challenge",
+                "aws-nitrotpm-binding",
+            ] {
+                let checked = failure
+                    .report
+                    .checks
+                    .iter()
+                    .find(|c| c.name == check)
+                    .unwrap();
+                assert_eq!(checked.result == CheckResult::Pass, valid, "{checked:?}");
+            }
+            inputs.tls_ekm[0] ^= 1;
+        }
+    }
+
+    #[test]
     fn offline_pcr_commitment_matches_dual_bank_quote_and_rejects_swapped_quote() {
         let pcrs = vec![
             PcrEvidence {

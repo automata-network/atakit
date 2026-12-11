@@ -302,7 +302,8 @@ state. Workload-declared ports are added only for workload deploys.
 
 ## Deploy flow
 
-A single-target deploy performs these logical stages:
+`cloud deploy` rejects `--unsafe-skip-tls-attestation` for every deployment mode.
+A single-target deploy follows these steps.
 
 1. Resolve and validate the workload archive, manifest policy, image, target,
    provider, CC type, disk secrets, registration policy, keys, and prover.
@@ -311,9 +312,9 @@ A single-target deploy performs these logical stages:
 4. Upload/register the image when it is not already present.
 5. Create firewall/security-group rules, data disks, and the VM.
 6. Wait for `GET /status` on the configured status port.
-7. Unless `--unsafe-skip-tls-attestation` is explicitly set, read the portal's
-   unauthenticated `GET /status.base_image_id` as an untrusted lookup key. Fetch
-   that exact base-image policy from `BaseImageRegistry`, verify the portal TLS
+7. For initialization, read `base_image_id` from the unauthenticated `GET /status`
+   response as an untrusted lookup key. Fetch that exact base-image policy from
+   `BaseImageRegistry`, verify the portal TLS
    certificate and fresh attestation against the fetched policy, and accept the
    claimed base-image identity only after verification succeeds. An explicit
    `--measurements` value selects the offline policy path instead.

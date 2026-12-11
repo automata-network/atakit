@@ -545,7 +545,8 @@ async fn run_one_with_prompt(
         !resource.starts_with("reserved IP ")
             && !resource.starts_with("attached disk ")
             && !(resource.starts_with("resource group ")
-                && reason.starts_with("empty group retained"))
+                && (reason.starts_with("empty group retained")
+                    || reason.starts_with("group retained with preserved attached disk")))
     });
     if !needs_tracking {
         DeployState::delete(&env.data_dir, &target_name, &instance_name)?;

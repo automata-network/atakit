@@ -104,48 +104,66 @@ async fn resolve_static_ip_address_for_instance(
 /// Find a subnet to launch into, preferring a default-for-AZ subnet so the
 /// instance receives an auto-assigned public IP.
 pub async fn find_subnet(region: &str, runner: &dyn CommandRunner) -> Result<String, CloudError> {
-    let default = runner
-        .run_capture(
-            "aws",
-            &[
-                "ec2",
-                "describe-subnets",
-                "--region",
-                region,
-                "--filters",
-                "Name=default-for-az,Values=true",
-                "--query",
-                "Subnets[0].SubnetId",
-                "--output",
-                "text",
-            ],
-        )
-        .await?;
+    find_subnet_in_zone(region, None, None, runner).await
+}
+
+/// Find a subnet to launch into, optionally restricted to a specific
+/// availability zone and VPC (required when attaching pre-existing EBS volumes
+/// so the subnet matches both the volumes' AZ and the security group's VPC).
+pub async fn find_subnet_in_zone(
+    region: &str,
+    zone: Option<&str>,
+    vpc_id: Option<&str>,
+    runner: &dyn CommandRunner,
+) -> Result<String, CloudError> {
+    let az_filter = zone.map(|az| format!("Name=availability-zone,Values={az}"));
+    let vpc_filter = vpc_id.map(|vpc| format!("Name=vpc-id,Values={vpc}"));
+    let mut default_args = vec![
+        "ec2",
+        "describe-subnets",
+        "--region",
+        region,
+        "--filters",
+        "Name=default-for-az,Values=true",
+    ];
+    if let Some(ref filter) = az_filter {
+        default_args.push(filter);
+    }
+    if let Some(ref filter) = vpc_filter {
+        default_args.push(filter);
+    }
+    default_args.extend(["--query", "Subnets[0].SubnetId", "--output", "text"]);
+    let default = runner.run_capture("aws", &default_args).await?;
     let id = default.stdout.trim();
     if !id.is_empty() && id != "None" {
         return Ok(id.to_string());
     }
 
-    // Fall back to any subnet in the region.
-    let any = runner
-        .run_capture(
-            "aws",
-            &[
-                "ec2",
-                "describe-subnets",
-                "--region",
-                region,
-                "--query",
-                "Subnets[0].SubnetId",
-                "--output",
-                "text",
-            ],
-        )
-        .await?;
+    // Fall back to any subnet in the region (and requested availability zone / VPC).
+    let mut any_args = vec!["ec2", "describe-subnets", "--region", region];
+    if az_filter.is_some() || vpc_filter.is_some() {
+        any_args.push("--filters");
+        if let Some(ref filter) = az_filter {
+            any_args.push(filter.as_str());
+        }
+        if let Some(ref filter) = vpc_filter {
+            any_args.push(filter.as_str());
+        }
+    }
+    any_args.extend(["--query", "Subnets[0].SubnetId", "--output", "text"]);
+    let any = runner.run_capture("aws", &any_args).await?;
     let id = any.stdout.trim();
     if id.is_empty() || id == "None" {
+        let scope = match (zone, vpc_id) {
+            (Some(az), Some(vpc)) => {
+                format!("region '{region}' availability zone '{az}' VPC '{vpc}'")
+            }
+            (Some(az), None) => format!("region '{region}' availability zone '{az}'"),
+            (None, Some(vpc)) => format!("region '{region}' VPC '{vpc}'"),
+            (None, None) => format!("region '{region}'"),
+        };
         return Err(CloudError::InstanceError {
-            message: format!("no subnet found in region '{region}'"),
+            message: format!("no subnet found in {scope}"),
         });
     }
     Ok(id.to_string())

@@ -156,12 +156,13 @@ pub(crate) struct PortalSessionVerificationContext {
 /// Every field is crate-private. None of these is only a result: session
 /// verification consumes all of them afterwards, so a writable field here is a
 /// security input in disguise. Replacing `client` would fetch session evidence
-/// outside the certificate-pinned connection portal TLS established, and
+/// outside the attested HTTP/2 connection portal TLS established, and
 /// replacing `identity` would select a different workload and measurement
 /// policy than the one that was verified.
 pub struct VerifiedPortalTls {
+    pub(crate) bootstrap: Option<std::sync::Arc<super::tls::BootstrapOptions>>,
     pub(crate) expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
-    pub(crate) client: reqwest::Client,
+    pub(crate) client: super::channel::PortalHttpClient,
     pub(crate) identity: VerifiedTlsIdentity,
     pub(crate) manual_override: Option<TlsManualOverride>,
     /// Crate-private: this is the record of what was verified, not an input.
@@ -172,8 +173,8 @@ pub struct VerifiedPortalTls {
 }
 
 impl VerifiedPortalTls {
-    /// The connection pinned to the attested certificate.
-    pub fn client(&self) -> &reqwest::Client {
+    /// The transport for the connection that carried the TLS evidence.
+    pub fn transport(&self) -> &super::channel::PortalHttpClient {
         &self.client
     }
 
@@ -201,6 +202,120 @@ impl VerifiedPortalTls {
         self.session_verification
             .as_ref()
             .map(|context| context.authority.kind())
+    }
+
+    /// When this connection was verified with trust packs, require the signed
+    /// workload trust pack to authorize `expected_workload`, the verified base
+    /// image, the workload's SHA-256 and SHA-384 PCR23 measurements, and no
+    /// additional PCR or attribute restrictions beyond those already enforced
+    /// during TLS attestation.
+    ///
+    /// Non-pack verification modes return `Ok(())`.
+    pub fn enforce_packed_workload_policy(
+        &self,
+        expected_workload: &atakit_cvm_types::AppRef,
+        pcr23_sha256: [u8; 32],
+        pcr23_sha384: [u8; 48],
+        manifest_sha256: [u8; 32],
+        manifest_sha384: [u8; 48],
+        verified_manifest_attributes: &atakit_core::tee_attributes::AttributeRequirements,
+    ) -> Result<(), crate::PortalVerificationError> {
+        let Some(context) = self.session_verification.as_ref() else {
+            return Ok(());
+        };
+        let SessionAuthority::Packs { source, .. } = &context.authority else {
+            return Ok(());
+        };
+        let base_image_id = self.identity.base_image_id.ok_or_else(|| {
+            crate::PortalVerificationError::PortalTlsAttestationFailed {
+                message: "verified portal TLS identity has no base-image ID".to_string(),
+            }
+        })?;
+        let policy = crate::pack::workload::packed_workload_policy(
+            source.workload_pack()?,
+            expected_workload,
+            base_image_id,
+        )?;
+        let mut saw_pcr23_256 = false;
+        for spec in &policy.pcr_specs256 {
+            if spec.pcr_index != 23 {
+                return Err(crate::pack::TrustPackError::Authority {
+                    message: format!(
+                        "workload trust pack specifies non-PCR23 SHA-256 register {} which disk unlock does not evaluate",
+                        spec.pcr_index
+                    ),
+                }
+                .into());
+            }
+            saw_pcr23_256 = true;
+            atakit_attestation::evaluate_session_pcr_policy(spec, pcr23_sha256, &[manifest_sha256])
+                .map_err(|message| crate::pack::TrustPackError::Authority {
+                    message: format!("workload trust pack PCR23 SHA-256 mismatch: {message}"),
+                })?;
+        }
+        let mut saw_pcr23_384 = false;
+        for spec in &policy.pcr_specs384 {
+            if spec.pcr_index != 23 {
+                return Err(crate::pack::TrustPackError::Authority {
+                    message: format!(
+                        "workload trust pack specifies non-PCR23 SHA-384 register {} which disk unlock does not evaluate",
+                        spec.pcr_index
+                    ),
+                }
+                .into());
+            }
+            saw_pcr23_384 = true;
+            atakit_attestation::evaluate_session_pcr_policy384(
+                spec,
+                pcr23_sha384,
+                &[manifest_sha384],
+                0xff,
+            )
+            .map_err(|message| crate::pack::TrustPackError::Authority {
+                message: format!("workload trust pack PCR23 SHA-384 mismatch: {message}"),
+            })?;
+        }
+        if !saw_pcr23_256 || !saw_pcr23_384 {
+            return Err(crate::pack::TrustPackError::Authority {
+                message: "workload trust pack must specify both SHA-256 and SHA-384 PCR23 policies"
+                    .to_string(),
+            }
+            .into());
+        }
+        // TLS attestation already evaluated `verified_manifest_attributes`
+        // against the live TEE report and base-image policy. Fail closed if
+        // the signed workload trust pack introduces any duplicate key, extra
+        // attribute requirement, or differing allowed-values set.
+        let mut manifest_reqs = std::collections::HashMap::new();
+        for (name, allowed_values) in verified_manifest_attributes {
+            let (key, values) =
+                atakit_core::tee_attributes::encode_requirement(name, allowed_values).map_err(
+                    |message| crate::pack::TrustPackError::Authority {
+                        message: format!("encode workload manifest attribute '{name}': {message}"),
+                    },
+                )?;
+            manifest_reqs.insert(key, values);
+        }
+        let mut seen_keys = std::collections::HashSet::new();
+        for req in &policy.attribute_requirements {
+            if !seen_keys.insert(req.key) {
+                return Err(crate::pack::TrustPackError::Authority {
+                    message: "workload trust pack contains duplicate attribute requirement keys"
+                        .to_string(),
+                }
+                .into());
+            }
+            if manifest_reqs.get(&req.key) != Some(&req.allowed_values) {
+                return Err(crate::pack::TrustPackError::Authority {
+                    message: format!(
+                        "workload trust pack attribute requirement 0x{} is not satisfied by the verified workload manifest",
+                        hex::encode(req.key)
+                    ),
+                }
+                .into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -610,6 +725,7 @@ fn build_session_trust(
         )));
     }
 
+    verify_session_ak(identity.ak_fingerprint, bundle)?;
     let base_image_id = required_identity_id(identity.base_image_id, "base image")?;
     let platform_profile_id =
         required_identity_id(identity.platform_profile_id, "platform profile")?;
@@ -636,6 +752,19 @@ fn build_session_trust(
             None
         },
     )
+}
+
+fn verify_session_ak(
+    expected: Option<[u8; 32]>,
+    bundle: &SessionEvidenceBundle,
+) -> Result<(), AttestationClientError> {
+    let fingerprint = atakit_attestation::session_ak_fingerprint(bundle).map_err(session_error)?;
+    if expected != Some(fingerprint) {
+        return Err(session_error(
+            "session attestation key differs from the TLS-attested key",
+        ));
+    }
+    Ok(())
 }
 
 /// Build session trust without a portal TLS identity.
@@ -1586,6 +1715,57 @@ mod tests {
             "owner": {"fingerprint": format!("0x{}", "00".repeat(32)), "contract_authorization": null}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn live_attestation_key_continuity_on_all_six_platforms() {
+        use alloy::{primitives::Bytes, sol_types::SolValue};
+        let gcp: serde_json::Value = serde_json::from_str(include_str!(
+            "../../testdata/supplied-session-bundle-gcp-snp.json"
+        ))
+        .unwrap();
+        let hcl = serde_json::to_vec(&serde_json::json!({
+            "keys": [{
+                "kid": "HCLAkPub",
+                "kty": "RSA",
+                "n": URL_SAFE_NO_PAD.encode([0x81u8; 256]),
+                "e": URL_SAFE_NO_PAD.encode([0x01u8, 0x00, 0x01]),
+            }]
+        }))
+        .unwrap();
+        let collateral = (
+            Bytes::from_static(b"synthetic.azure.jwt"),
+            Bytes::from(hcl.clone()),
+        )
+            .abi_encode_params();
+        for (cloud, tee) in [
+            ("gcp", "tdx"),
+            ("gcp", "sev"),
+            ("gcp", "sev-snp"),
+            ("azure", "tdx"),
+            ("azure", "sev-snp"),
+            ("aws", "sev-snp"),
+        ] {
+            let mut bundle = bundle_for_platform(cloud, tee, "test");
+            if cloud == "azure" {
+                bundle.tee_evidence.auxiliary = Some(URL_SAFE_NO_PAD.encode(&hcl));
+                bundle.ak_evidence.kind = "azure_maa_jwt".into();
+                bundle.ak_evidence.collateral = URL_SAFE_NO_PAD.encode(&collateral);
+            } else {
+                bundle.ak_evidence.ak_public = gcp["evidence_bundle"]["ak_evidence"]["ak_public"]
+                    .as_str()
+                    .unwrap()
+                    .into();
+            }
+            let mut expected = atakit_attestation::session_ak_fingerprint(&bundle).unwrap();
+            verify_session_ak(Some(expected), &bundle).unwrap();
+            expected[0] ^= 1;
+            assert!(
+                verify_session_ak(Some(expected), &bundle).is_err(),
+                "{cloud}/{tee}"
+            );
+            assert!(verify_session_ak(None, &bundle).is_err());
+        }
     }
 
     #[test]

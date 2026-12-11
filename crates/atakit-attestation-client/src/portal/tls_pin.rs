@@ -1,62 +1,54 @@
-//! Authenticate every connection with the exact certificate accepted by attestation.
+//! TLS for portal connections. Attestation authenticates the peer after the handshake.
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::ParsedCertificate;
-use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme,
-};
+use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, Error, SignatureScheme};
+use x509_cert::der::Decode;
 
-pub(super) fn client_config(cert_der: &[u8]) -> Result<ClientConfig, Error> {
-    let certificate = CertificateDer::from(cert_der.to_vec());
-    let mut roots = RootCertStore::empty();
-    roots.add(certificate.clone())?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = ExactCertificate {
-        certificate,
-        roots,
+pub(super) fn client_config(alpn: &[u8]) -> ClientConfig {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    let verifier = BootstrapSignatureVerifier {
         algorithms: provider.signature_verification_algorithms,
     };
-    Ok(ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
+    let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("aws-lc-rs supports TLS 1.3")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth())
+        .with_no_client_auth();
+    config.resumption = rustls::client::Resumption::disabled();
+    config.alpn_protocols = vec![alpn.to_vec()];
+    config
 }
 
 #[derive(Debug)]
-struct ExactCertificate {
-    certificate: CertificateDer<'static>,
-    roots: RootCertStore,
+struct BootstrapSignatureVerifier {
     algorithms: WebPkiSupportedAlgorithms,
 }
 
-impl ServerCertVerifier for ExactCertificate {
+impl ServerCertVerifier for BootstrapSignatureVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        if end_entity.as_ref() != self.certificate.as_ref() {
-            return Err(Error::InvalidCertificate(
-                CertificateError::ApplicationVerificationFailure,
-            ));
+        ParsedCertificate::try_from(end_entity)?;
+        let cert = x509_cert::Certificate::from_der(end_entity.as_ref())
+            .map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?;
+        let validity = cert.tbs_certificate.validity;
+        if now.as_secs() < validity.not_before.to_unix_duration().as_secs() {
+            return Err(Error::InvalidCertificate(CertificateError::NotValidYet));
         }
-        // Retain certificate validity, usage and algorithm checks. Hostname
-        // matching is unnecessary: attestation authenticates this exact DER,
-        // and Portal clients commonly connect by IP to an `atakit-portal` cert.
-        rustls::client::verify_server_cert_signed_by_trust_anchor(
-            &ParsedCertificate::try_from(end_entity)?,
-            &self.roots,
-            intermediates,
-            now,
-            self.algorithms.all,
-        )?;
+        if now.as_secs() > validity.not_after.to_unix_duration().as_secs() {
+            return Err(Error::InvalidCertificate(CertificateError::Expired));
+        }
         Ok(ServerCertVerified::assertion())
     }
 
@@ -82,3 +74,7 @@ impl ServerCertVerifier for ExactCertificate {
         self.algorithms.supported_schemes()
     }
 }
+
+#[cfg(test)]
+#[path = "tls_pin_tests.rs"]
+mod pin_tests;

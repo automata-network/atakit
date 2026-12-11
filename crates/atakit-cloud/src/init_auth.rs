@@ -1,4 +1,5 @@
 //! Dedicated local initialization credentials. Private keys never enter plans.
+use atakit_attestation_client::portal::channel::PortalHttpClient;
 pub use atakit_init_auth::{Bootstrap, Challenge, Intent};
 use k256::{
     ecdsa::SigningKey,
@@ -135,7 +136,7 @@ pub fn load(path: &Path) -> Result<(SigningKey, Bootstrap), String> {
 }
 
 pub async fn authorize(
-    client: &reqwest::Client,
+    client: &PortalHttpClient,
     host: &str,
     port: u16,
     auth: &ClientAuth,

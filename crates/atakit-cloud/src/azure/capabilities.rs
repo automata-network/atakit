@@ -155,7 +155,13 @@ pub async fn check(
         .filter(|kind| *kind != "local-ssd")
         .collect();
     if !kinds.is_empty() {
-        if capability(vm, "PremiumIO") != Some("True") {
+        let needs_premium_io = kinds.iter().any(|kind| {
+            matches!(
+                *kind,
+                "Premium_LRS" | "Premium_ZRS" | "PremiumV2_LRS" | "UltraSSD_LRS"
+            )
+        });
+        if needs_premium_io && capability(vm, "PremiumIO") != Some("True") {
             return Err(error("selected Azure VM does not report PremiumIO support"));
         }
         let disks = catalog(provider, "disks", runner).await?;

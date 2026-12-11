@@ -101,8 +101,16 @@ pub struct DiskUnlockArgs {
     pub disk: String,
     #[arg(long)]
     pub owner_key: Option<String>,
+    /// Read the disk passphrase from a private file (permissions 0600 or 0400) instead of /dev/tty
+    #[arg(long, value_name = "PATH", conflicts_with = "passphrase_fd")]
+    pub passphrase_file: Option<PathBuf>,
+    /// Read the disk passphrase from an open file descriptor (e.g. 0 or 3) instead of /dev/tty
+    #[arg(long, value_name = "FD", conflicts_with = "passphrase_file")]
+    pub passphrase_fd: Option<u32>,
     #[command(flatten)]
     pub verification: SessionVerificationArgs,
+    #[command(flatten)]
+    pub trust_pack: TrustPackArgs,
 }
 
 /// Portal session lifecycle subcommands.
@@ -160,7 +168,7 @@ pub struct DeployArgs {
     /// Authorize one-time disk initialization: NAME=create (rejects detected disk metadata; may erase raw data) or NAME=overwrite (erases detected formats too)
     #[arg(long = "disk-setup", value_name = "NAME=ACTION")]
     pub disk_setup: Vec<String>,
-    /// Attach an existing cloud disk to a declared workload disk instead of creating a new one: NAME=DISK (never auto-formatted or deleted on destroy)
+    /// Attach an existing cloud disk to a declared workload disk instead of creating a new one: NAME=DISK (GCP disk name, AWS vol-... ID, or Azure RG/DISK; never auto-formatted or deleted on destroy)
     #[arg(
         long = "attach-disk",
         value_name = "NAME=DISK",
@@ -214,8 +222,12 @@ pub struct DeployArgs {
     pub metadata: Vec<String>,
 
     /// Chain config name override (references [chains.<name>])
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_chain")]
     pub chain: Option<String>,
+
+    /// Ignore any configured target or default chain (for explicit or trust-pack verification)
+    #[arg(long, conflicts_with = "chain")]
+    pub no_chain: bool,
 
     /// Owner key name override (references [keys.<name>])
     #[arg(long)]
@@ -277,6 +289,24 @@ pub struct DeployArgs {
     /// Removed: use the per-boot disk-unlock command instead.
     #[arg(long, value_name = "NAME=VALUE", hide = true)]
     pub disk_passphrase: Vec<String>,
+
+    /// Supply a disk passphrase from a private file (0600 or 0400) during post-/init unlock: NAME=PATH
+    #[arg(
+        long = "disk-passphrase-file",
+        value_name = "NAME=PATH",
+        conflicts_with_all = ["image_only", "skip_init"]
+    )]
+    #[serde(skip_serializing)]
+    pub disk_passphrase_file: Vec<String>,
+
+    /// Supply a disk passphrase from an open file descriptor during post-/init unlock: NAME=FD
+    #[arg(
+        long = "disk-passphrase-fd",
+        value_name = "NAME=FD",
+        conflicts_with_all = ["image_only", "skip_init"]
+    )]
+    #[serde(skip_serializing)]
+    pub disk_passphrase_fd: Vec<String>,
 
     /// Override OS boot disk size (e.g. "100GB", "1TB"). Default is 4GB.
     /// Takes precedence over the target's `boot_disk_size` and the workload
@@ -594,8 +624,12 @@ pub struct InitArgs {
     pub dir: Option<PathBuf>,
 
     /// Chain config name override (references [chains.<name>])
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_chain")]
     pub chain: Option<String>,
+
+    /// Ignore any configured target or default chain (for explicit verification)
+    #[arg(long, conflicts_with = "chain")]
+    pub no_chain: bool,
 
     /// Owner key name override (references [keys.<name>])
     #[arg(long)]
@@ -637,6 +671,16 @@ pub struct InitArgs {
     /// Removed: use the per-boot disk-unlock command instead.
     #[arg(long, value_name = "NAME=VALUE", hide = true)]
     pub disk_passphrase: Vec<String>,
+
+    /// Supply a disk passphrase from a private file (0600 or 0400) during post-/init unlock: NAME=PATH
+    #[arg(long = "disk-passphrase-file", value_name = "NAME=PATH")]
+    #[serde(skip_serializing)]
+    pub disk_passphrase_file: Vec<String>,
+
+    /// Supply a disk passphrase from an open file descriptor during post-/init unlock: NAME=FD
+    #[arg(long = "disk-passphrase-fd", value_name = "NAME=FD")]
+    #[serde(skip_serializing)]
+    pub disk_passphrase_fd: Vec<String>,
 
     /// Optional expected base-image assertion for portal TLS attestation.
     #[arg(long, value_name = "NAME:VERSION")]
@@ -853,8 +897,12 @@ pub struct SessionVerificationArgs {
     #[serde(flatten)]
     pub trust_pack: TrustPackArgs,
     /// Chain config used only for read-only trust, collateral, and session-state checks.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_chain")]
     pub chain: Option<String>,
+
+    /// Ignore any configured target, default, or saved chain (for explicit or trust-pack verification).
+    #[arg(long, default_value_t = false, conflicts_with = "chain")]
+    pub no_chain: bool,
 
     /// Manually trusted SHA-256 PCR23 value for the workload manifest.
     /// This must be supplied with --trusted-workload-pcr23-sha384.
@@ -1861,6 +1909,259 @@ mod tests {
             "--atawl-sha256",
             &hash,
             "--skip-init",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn no_chain_is_accepted_and_conflicts_with_chain_across_cloud_commands() {
+        let deploy = TestCli::try_parse_from(["test", "deploy", "--target", "t1", "--no-chain"])
+            .expect("deploy --no-chain");
+        let CloudCommand::Deploy(deploy) = deploy.command else {
+            panic!("expected deploy");
+        };
+        assert!(deploy.no_chain);
+        assert!(deploy.chain.is_none());
+        assert!(TestCli::try_parse_from([
+            "test",
+            "deploy",
+            "--target",
+            "t1",
+            "--chain",
+            "hoodi",
+            "--no-chain",
+        ])
+        .is_err());
+
+        let init = TestCli::try_parse_from(["test", "init", "vm1", "--no-chain"])
+            .expect("init --no-chain");
+        let CloudCommand::Init(init) = init.command else {
+            panic!("expected init");
+        };
+        assert!(init.no_chain);
+        assert!(init.chain.is_none());
+        assert!(
+            TestCli::try_parse_from(["test", "init", "vm1", "--chain", "hoodi", "--no-chain"])
+                .is_err()
+        );
+
+        let verify = TestCli::try_parse_from(["test", "verify-session", "vm1", "--no-chain"])
+            .expect("verify-session --no-chain");
+        let CloudCommand::VerifySession(verify) = verify.command else {
+            panic!("expected verify-session");
+        };
+        assert!(verify.verification.no_chain);
+        assert!(TestCli::try_parse_from([
+            "test",
+            "verify-session",
+            "vm1",
+            "--chain",
+            "hoodi",
+            "--no-chain",
+        ])
+        .is_err());
+
+        let disk = TestCli::try_parse_from([
+            "test",
+            "disk",
+            "unlock",
+            "vm1",
+            "--disk",
+            "data",
+            "--no-chain",
+        ])
+        .expect("disk unlock --no-chain");
+        let CloudCommand::Disk(DiskCommand::Unlock(disk)) = disk.command else {
+            panic!("expected disk unlock");
+        };
+        assert!(disk.verification.no_chain);
+        assert!(TestCli::try_parse_from([
+            "test",
+            "disk",
+            "unlock",
+            "vm1",
+            "--disk",
+            "data",
+            "--chain",
+            "hoodi",
+            "--no-chain",
+        ])
+        .is_err());
+
+        let unmeasured =
+            TestCli::try_parse_from(["test", "unmeasured-data", "status", "vm1", "--no-chain"])
+                .expect("unmeasured-data status --no-chain");
+        let CloudCommand::UnmeasuredData(UnmeasuredDataCommand::Status(unmeasured)) =
+            unmeasured.command
+        else {
+            panic!("expected unmeasured-data status");
+        };
+        assert!(unmeasured.verification.no_chain);
+        assert!(TestCli::try_parse_from([
+            "test",
+            "unmeasured-data",
+            "status",
+            "vm1",
+            "--chain",
+            "hoodi",
+            "--no-chain",
+        ])
+        .is_err());
+
+        let configure =
+            TestCli::try_parse_from(["test", "configure", "vm1", "--check", "--no-chain"])
+                .expect("configure --no-chain");
+        let CloudCommand::Configure(configure) = configure.command else {
+            panic!("expected configure");
+        };
+        assert!(configure.verification.no_chain);
+        assert!(TestCli::try_parse_from([
+            "test",
+            "configure",
+            "vm1",
+            "--check",
+            "--chain",
+            "hoodi",
+            "--no-chain",
+        ])
+        .is_err());
+
+        let diagnose = TestCli::try_parse_from(["test", "diagnose", "vm1", "--no-chain"])
+            .expect("diagnose --no-chain");
+        let CloudCommand::Diagnose(diagnose) = diagnose.command else {
+            panic!("expected diagnose");
+        };
+        assert!(diagnose.verification.no_chain);
+        assert!(TestCli::try_parse_from([
+            "test",
+            "diagnose",
+            "vm1",
+            "--chain",
+            "hoodi",
+            "--no-chain",
+        ])
+        .is_err());
+
+        let session = TestCli::try_parse_from(["test", "session", "status", "vm1", "--no-chain"])
+            .expect("session status --no-chain");
+        let CloudCommand::Session(SessionCommand::Status(session)) = session.command else {
+            panic!("expected session status");
+        };
+        assert!(session.verification.no_chain);
+        assert!(TestCli::try_parse_from([
+            "test",
+            "session",
+            "status",
+            "vm1",
+            "--chain",
+            "hoodi",
+            "--no-chain",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn session_verification_args_preserves_no_chain_and_defaults_missing_field_false() {
+        let deploy = TestCli::try_parse_from(["test", "deploy", "--target", "t1", "--no-chain"])
+            .expect("deploy --no-chain");
+        let CloudCommand::Deploy(deploy) = deploy.command else {
+            panic!("expected deploy");
+        };
+        let saved: SessionVerificationArgs =
+            serde_json::from_value(serde_json::to_value(&deploy).unwrap()).unwrap();
+        assert!(saved.no_chain);
+        assert!(saved.chain.is_none());
+
+        let legacy: SessionVerificationArgs = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.no_chain);
+    }
+
+    #[test]
+    fn disk_passphrase_file_and_fd_flags_parse_and_enforce_conflicts() {
+        let unlock_file = TestCli::try_parse_from([
+            "test",
+            "disk",
+            "unlock",
+            "vm1",
+            "--disk",
+            "data",
+            "--passphrase-file",
+            "/run/secrets/data.pass",
+        ])
+        .expect("disk unlock --passphrase-file");
+        let CloudCommand::Disk(DiskCommand::Unlock(unlock_file)) = unlock_file.command else {
+            panic!("expected disk unlock");
+        };
+        assert_eq!(
+            unlock_file.passphrase_file,
+            Some(PathBuf::from("/run/secrets/data.pass"))
+        );
+        assert_eq!(unlock_file.passphrase_fd, None);
+
+        let unlock_fd = TestCli::try_parse_from([
+            "test",
+            "disk",
+            "unlock",
+            "vm1",
+            "--disk",
+            "data",
+            "--passphrase-fd",
+            "3",
+        ])
+        .expect("disk unlock --passphrase-fd");
+        let CloudCommand::Disk(DiskCommand::Unlock(unlock_fd)) = unlock_fd.command else {
+            panic!("expected disk unlock");
+        };
+        assert_eq!(unlock_fd.passphrase_fd, Some(3));
+
+        // --passphrase-file and --passphrase-fd are mutually exclusive.
+        assert!(TestCli::try_parse_from([
+            "test",
+            "disk",
+            "unlock",
+            "vm1",
+            "--disk",
+            "data",
+            "--passphrase-file",
+            "/run/secrets/data.pass",
+            "--passphrase-fd",
+            "3",
+        ])
+        .is_err());
+
+        // deploy accepts repeatable --disk-passphrase-file / --disk-passphrase-fd,
+        // skips them from serialized verification state, and rejects them with --skip-init.
+        let deploy = TestCli::try_parse_from([
+            "test",
+            "deploy",
+            "--target",
+            "t1",
+            "--disk-passphrase-file",
+            "data=/run/secrets/data.pass",
+            "--disk-passphrase-fd",
+            "logs=3",
+        ])
+        .expect("deploy disk passphrase sources");
+        let CloudCommand::Deploy(deploy) = deploy.command else {
+            panic!("expected deploy");
+        };
+        assert_eq!(
+            deploy.disk_passphrase_file,
+            vec!["data=/run/secrets/data.pass"]
+        );
+        assert_eq!(deploy.disk_passphrase_fd, vec!["logs=3"]);
+        let serialized = serde_json::to_value(&deploy).unwrap();
+        assert!(serialized.get("disk_passphrase_file").is_none());
+        assert!(serialized.get("disk_passphrase_fd").is_none());
+
+        assert!(TestCli::try_parse_from([
+            "test",
+            "deploy",
+            "--target",
+            "t1",
+            "--skip-init",
+            "--disk-passphrase-file",
+            "data=/run/secrets/data.pass",
         ])
         .is_err());
     }

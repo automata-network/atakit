@@ -167,13 +167,26 @@ pub struct CloudConfig {
 
 impl CloudConfig {
     /// Fill target fields from `[cloud.defaults]` where the target omits them.
+    ///
+    /// A target that explicitly sets `chain = ""` (or whitespace) clears any
+    /// inherited `[cloud.defaults] chain` instead of inheriting it.
     pub fn apply_defaults(&mut self) {
         // Runtime CPU inputs stay separate here to retain per-field provenance.
         // The CLI combines defaults.runtime and target.runtime with file/flags.
+        if self
+            .defaults
+            .chain
+            .as_deref()
+            .is_some_and(|chain| chain.trim().is_empty())
+        {
+            self.defaults.chain = None;
+        }
         let defaults = self.defaults.clone();
         for target in self.targets.values_mut() {
-            if target.chain.is_none() {
-                target.chain = defaults.chain.clone();
+            match target.chain.as_deref() {
+                None => target.chain = defaults.chain.clone(),
+                Some(chain) if chain.trim().is_empty() => target.chain = None,
+                Some(_) => {}
             }
             if target.registration.is_none() {
                 target.registration = defaults.registration.clone();
@@ -1551,5 +1564,66 @@ mod tests {
         let w: W = toml::from_str(toml).unwrap();
         assert!(w.targets["my-tdx"].static_ip.is_none());
         assert!(w.targets["my-tdx"].static_ip_resource_group.is_none());
+    }
+
+    #[test]
+    fn apply_defaults_inherits_chain_when_omitted_and_clears_when_empty() {
+        let mut cloud: CloudConfig = toml::from_str(
+            r#"
+            [defaults]
+            chain = "hoodi"
+
+            [targets.inherits]
+            provider = "gcp"
+            vmtype = "c3-standard-4"
+
+            [targets.cleared]
+            provider = "gcp"
+            vmtype = "c3-standard-4"
+            chain = ""
+
+            [targets.cleared_whitespace]
+            provider = "gcp"
+            vmtype = "c3-standard-4"
+            chain = "   "
+
+            [targets.overridden]
+            provider = "gcp"
+            vmtype = "c3-standard-4"
+            chain = "sepolia"
+            "#,
+        )
+        .unwrap();
+
+        cloud.apply_defaults();
+
+        assert_eq!(cloud.defaults.chain.as_deref(), Some("hoodi"));
+        assert_eq!(cloud.targets["inherits"].chain.as_deref(), Some("hoodi"));
+        assert_eq!(cloud.targets["cleared"].chain, None);
+        assert_eq!(cloud.targets["cleared_whitespace"].chain, None);
+        assert_eq!(
+            cloud.targets["overridden"].chain.as_deref(),
+            Some("sepolia")
+        );
+    }
+
+    #[test]
+    fn apply_defaults_normalizes_empty_default_chain_to_none() {
+        let mut cloud: CloudConfig = toml::from_str(
+            r#"
+            [defaults]
+            chain = "  "
+
+            [targets.t1]
+            provider = "gcp"
+            vmtype = "c3-standard-4"
+            "#,
+        )
+        .unwrap();
+
+        cloud.apply_defaults();
+
+        assert_eq!(cloud.defaults.chain, None);
+        assert_eq!(cloud.targets["t1"].chain, None);
     }
 }

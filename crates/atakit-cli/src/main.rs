@@ -40,12 +40,16 @@ enum Command {
     /// Produce and inspect `.atatp` trust packs
     #[command(subcommand)]
     TrustPack(commands::trustpack::TrustPackCommand),
+    /// Run a local development emulator for workloads and Portal APIs
+    #[command(subcommand)]
+    Emulator(atakit_emulator::cli::EmulatorCommand),
     #[command(external_subcommand)]
     External(Vec<String>),
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    atakit_attestation_client::portal::channel::install_default_crypto_provider();
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();
@@ -100,6 +104,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Image(cmd) => match cmd {
+            ImageCommand::Inspect(args) => commands::image::inspect::run(args, &env),
             ImageCommand::Ls(args) => commands::image::ls::run(args, &env, &config).await,
             ImageCommand::Pull(args) => commands::image::pull::run(args, &env, &config).await,
             ImageCommand::Rm(args) => commands::image::rm::run(args, &env).await,
@@ -212,7 +217,11 @@ async fn main() -> Result<()> {
             commands::trustpack::TrustPackCommand::Inspect(args) => {
                 commands::trustpack::inspect(args)
             }
+            commands::trustpack::TrustPackCommand::FetchRoots(args) => {
+                commands::trustpack::fetch_roots::run(args).await
+            }
         },
+        Command::Emulator(cmd) => commands::emulator::run(cmd, &env, &config).await,
         Command::External(args) => {
             let subcmd = &args[0];
             let bin = format!("atakit-{subcmd}");

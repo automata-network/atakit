@@ -173,19 +173,22 @@ impl PortalTarget {
         env: &Env,
         manifest: Option<&atakit_workload::InspectResult>,
     ) -> Result<VerifiedPortalTls> {
+        let report_path = init::cloud_tls_attestation_report_path(
+            &env.data_dir,
+            &self.target_name,
+            &self.instance_name,
+        );
         verify_portal_tls_with_report(
             &self.host,
             self.status_port,
             verification,
             env,
             &self.init_chain,
-            Some(&init::cloud_tls_attestation_report_path(
-                &env.data_dir,
-                &self.target_name,
-                &self.instance_name,
-            )),
-            saved_gcp_sev_instance(&self.state)?,
-            manifest.map(|m| m.manifest.config.attributes.clone()),
+            PortalTlsOptions {
+                report: Some(&report_path),
+                gcp_sev: saved_gcp_sev_instance(&self.state)?,
+                attributes: manifest.map(|m| m.manifest.config.attributes.clone()),
+            },
         )
         .await
     }
@@ -246,12 +249,37 @@ pub(super) async fn resolve_portal_target(
     let (host, status_port, _) =
         current_portal_endpoints(&state, &atakit_cloud::diagnose::DiagnosticRunner).await?;
 
-    let chain_name = verification
-        .chain
-        .as_deref()
-        .or((!state.init_env.chain.is_empty()).then_some(state.init_env.chain.as_str()))
-        .or(target.chain.as_deref())
-        .map(str::to_string);
+    let (chain_name, init_chain) =
+        resolve_portal_chain(verification, &state, target, config).await?;
+
+    Ok(PortalTarget {
+        target_name,
+        instance_name,
+        state,
+        host,
+        status_port,
+        chain_name,
+        init_chain,
+        registration: target.registration.clone(),
+    })
+}
+
+async fn resolve_portal_chain(
+    verification: &SessionVerificationArgs,
+    state: &DeployState,
+    target: &atakit_cloud::config::CloudTarget,
+    config: &Config,
+) -> Result<(Option<String>, InitChainConfig)> {
+    let chain_name = if verification.no_chain {
+        None
+    } else {
+        verification
+            .chain
+            .as_deref()
+            .or((!state.init_env.chain.is_empty()).then_some(state.init_env.chain.as_str()))
+            .or(target.chain.as_deref())
+            .map(str::to_string)
+    };
     let init_chain = match chain_name.as_deref() {
         Some(name) => match config.chains.get(name) {
             Some(chain) => {
@@ -274,20 +302,27 @@ pub(super) async fn resolve_portal_target(
             }
             None => bail!("chain '{name}' not found in [chains]"),
         },
-        None if registration_is_off(target.registration.as_deref()) => synthesize_off_init_chain(),
+        None if registration_is_off(target.registration.as_deref())
+            || (verification.no_chain
+                && (verification.measurements.is_some()
+                    || verification.trust_pack.collateral_trust_pack.is_some())) =>
+        {
+            synthesize_off_init_chain()
+        }
+        None if verification.no_chain => bail!(
+            "--no-chain requires explicit verification inputs (such as --measurements) when \
+             target registration is not \"off\""
+        ),
         None => bail!("no chain config is available for verifier trust lookup"),
     };
+    Ok((chain_name, init_chain))
+}
 
-    Ok(PortalTarget {
-        target_name,
-        instance_name,
-        state,
-        host,
-        status_port,
-        chain_name,
-        init_chain,
-        registration: target.registration.clone(),
-    })
+#[derive(Default)]
+pub(crate) struct PortalTlsOptions<'a> {
+    pub(crate) report: Option<&'a Path>,
+    pub(crate) gcp_sev: Option<atakit_attestation::GcpInstanceIdentity>,
+    pub(crate) attributes: Option<atakit_core::tee_attributes::AttributeRequirements>,
 }
 
 pub(crate) async fn verify_portal_tls_with_report(
@@ -296,10 +331,13 @@ pub(crate) async fn verify_portal_tls_with_report(
     verification: &SessionVerificationArgs,
     env: &Env,
     init_chain: &InitChainConfig,
-    report: Option<&Path>,
-    gcp_sev: Option<atakit_attestation::GcpInstanceIdentity>,
-    attributes: Option<atakit_core::tee_attributes::AttributeRequirements>,
+    options: PortalTlsOptions<'_>,
 ) -> Result<VerifiedPortalTls> {
+    let PortalTlsOptions {
+        report,
+        gcp_sev,
+        attributes,
+    } = options;
     let tls_mode = if let Some(source) = super::trust_pack::load(
         verification,
         atakit_attestation_client::chain_coordinates_configured(
@@ -1155,5 +1193,100 @@ mod tests {
             .unwrap();
         assert_eq!(policy.pcr_specs256, [static_pcr23_policy([0x55; 32])]);
         assert_eq!(policy.pcr_specs384, [static_pcr23_policy384([0x66; 48])]);
+    }
+
+    #[tokio::test]
+    async fn resolve_portal_chain_honors_no_chain_and_preserves_registration_checks() {
+        let config = Config::load_from_str(
+            r#"
+            [chains.hoodi]
+            rpc_url = "https://rpc.test"
+            session_registry = "0x1111111111111111111111111111111111111111"
+            base_image_registry = "0x2222222222222222222222222222222222222222"
+
+            [cloud.defaults]
+            chain = "hoodi"
+
+            [cloud.providers.gcp]
+            platform = "gcp"
+            region = "us-central1-a"
+            project = "test"
+
+            [cloud.targets.off_target]
+            provider = "gcp"
+            vmtype = "c3-standard-4"
+            registration = "off"
+
+            [cloud.targets.req_target]
+            provider = "gcp"
+            vmtype = "c3-standard-4"
+            registration = "required"
+            "#,
+        )
+        .unwrap();
+
+        let mut state = deployed_state("/missing/workload.atawl".into(), String::new());
+        state.init_env.chain = "hoodi".into();
+
+        // Without --no-chain, saved/target chain is resolved.
+        let (chain_name, init_chain) = resolve_portal_chain(
+            &SessionVerificationArgs::default(),
+            &state,
+            &config.cloud.targets["off_target"],
+            &config,
+        )
+        .await
+        .unwrap();
+        assert_eq!(chain_name.as_deref(), Some("hoodi"));
+        assert_eq!(init_chain.rpc_url, "https://rpc.test");
+
+        // With --no-chain on registration = "off", both saved and target chain are ignored.
+        let no_chain = SessionVerificationArgs {
+            no_chain: true,
+            ..Default::default()
+        };
+        let (chain_name, init_chain) = resolve_portal_chain(
+            &no_chain,
+            &state,
+            &config.cloud.targets["off_target"],
+            &config,
+        )
+        .await
+        .unwrap();
+        assert_eq!(chain_name, None);
+        assert!(init_chain.rpc_url.is_empty());
+
+        // With --no-chain on registration = "required" and no explicit inputs, fail closed.
+        let err = resolve_portal_chain(
+            &no_chain,
+            &state,
+            &config.cloud.targets["req_target"],
+            &config,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--no-chain requires explicit verification inputs"),
+            "{err}"
+        );
+
+        // With --no-chain and explicit --measurements on registration = "required", allow
+        // offline explicit verification (binding mode is still enforced separately).
+        let no_chain_explicit = SessionVerificationArgs {
+            no_chain: true,
+            measurements: Some(std::path::PathBuf::from("measurements.json")),
+            ..Default::default()
+        };
+        let (chain_name, init_chain) = resolve_portal_chain(
+            &no_chain_explicit,
+            &state,
+            &config.cloud.targets["req_target"],
+            &config,
+        )
+        .await
+        .unwrap();
+        assert_eq!(chain_name, None);
+        assert!(init_chain.rpc_url.is_empty());
     }
 }

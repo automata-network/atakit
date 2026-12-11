@@ -301,15 +301,20 @@ pub(super) async fn collect(
         Outcome::Pass,
         format!("TCP {port} reachable; identity not yet verified"),
     );
-    let untrusted_client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+    let untrusted_client = atakit_attestation_client::portal::channel::probe_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(args.check_timeout))
         .build()?;
     let untrusted = timed(&mut report, "Portal claims", args.check_timeout, async {
-        init::read_portal_status(&untrusted_client, &host, port)
-            .await
-            .map_err(anyhow::Error::from)
+        init::read_portal_status(
+            &atakit_attestation_client::portal::channel::PortalHttpClient::unverified(
+                untrusted_client,
+            ),
+            &host,
+            port,
+        )
+        .await
+        .map_err(anyhow::Error::from)
     })
     .await;
     match &untrusted {
@@ -319,12 +324,15 @@ pub(super) async fn collect(
     let target = config.cloud.targets.get(&state.target_name);
     // Resolve trust from operator configuration only. Portal chain/registry
     // claims are never inputs to this selection.
-    let chain_name = args
-        .verification
-        .chain
-        .clone()
-        .or_else(|| (!state.init_env.chain.is_empty()).then(|| state.init_env.chain.clone()))
-        .or_else(|| target.and_then(|t| t.chain.clone()));
+    let chain_name = if args.verification.no_chain {
+        None
+    } else {
+        args.verification
+            .chain
+            .clone()
+            .or_else(|| (!state.init_env.chain.is_empty()).then(|| state.init_env.chain.clone()))
+            .or_else(|| target.and_then(|t| t.chain.clone()))
+    };
     let recorded_registration = state
         .initialization
         .as_ref()
@@ -432,9 +440,10 @@ pub(super) async fn collect(
             &args.verification,
             env,
             &init_chain,
-            None,
-            gcp_sev,
-            None,
+            session_access::PortalTlsOptions {
+                gcp_sev,
+                ..Default::default()
+            },
         ),
     )
     .await
@@ -463,7 +472,7 @@ pub(super) async fn collect(
         "attestation verified; subsequent status uses the verified connection",
     );
     let status = match timed(&mut report, "Verified status", args.check_timeout, async {
-        init::read_portal_status(verified.client(), &host, port)
+        init::read_portal_status(verified.transport(), &host, port)
             .await
             .map_err(anyhow::Error::from)
     })

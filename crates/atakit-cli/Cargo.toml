@@ -19,6 +19,7 @@ atakit-cloud = { workspace = true, features = ["cli"] }
 atakit-attestation.workspace = true
 atakit-attestation-client.workspace = true
 atakit-portal-chain = { path = "../atakit-portal-chain" }
+atakit-emulator.workspace = true
 
 chrono.workspace = true
 clap.workspace = true
@@ -39,7 +40,10 @@ indexmap = { version = "2", features = ["serde"] }
 alloy-ext.workspace = true
 automata-tee-workload-measurement.workspace = true
 hex.workspace = true
+pem.workspace = true
 sha2.workspace = true
+sha3.workspace = true
+x509-cert.workspace = true
 k256.workspace = true
 nix = { version = "0.29", features = ["term"] }
 zeroize = "1"
@@ -52,6 +56,8 @@ futures-util.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
 async-trait.workspace = true
 p256.workspace = true
 rcgen.workspace = true

@@ -6,6 +6,7 @@ use atakit_verifierd::server::Verifierd;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    atakit_attestation_client::portal::channel::install_default_crypto_provider();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

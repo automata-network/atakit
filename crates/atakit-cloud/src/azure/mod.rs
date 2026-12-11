@@ -77,11 +77,10 @@ impl CloudProvider for AzureProvider {
     }
 
     async fn plan_deploy(&self, opts: &DeployOptions) -> Result<DeployPlan, CloudError> {
-        if !opts.attached_disks.is_empty() {
-            return Err(CloudError::Config {
-                message: "--attach-disk is currently supported only for GCP targets".into(),
-            });
-        }
+        crate::init::validate_attach_disks_for_platform(
+            crate::PlatformKind::Azure,
+            &opts.attached_disks,
+        )?;
         // Storage account, gallery, and image version are derived from
         // (region, image_ref) — shared across every deploy of the same image.
         // The first deploy uploads the VHD; subsequent deploys detect the
@@ -123,20 +122,32 @@ impl CloudProvider for AzureProvider {
         // Disks from the workload manifest.
         let mut disks = Vec::new();
         for (disk_name, index, size_gb) in &opts.workload_disks {
-            disks.push(DiskSpec {
-                performance: None,
-                name: format!("{}-{disk_name}", names.instance),
-                device_name: disk_name.clone(),
-                index: *index,
-                size_gb: *size_gb,
-                disk_type: "Premium_LRS".to_string(),
-                existing: false,
-            });
+            if let Some(existing_ref) = opts.attached_disks.get(disk_name) {
+                disks.push(DiskSpec {
+                    performance: None,
+                    name: existing_ref.clone(),
+                    device_name: disk_name.clone(),
+                    index: *index,
+                    size_gb: *size_gb,
+                    disk_type: "existing".to_string(),
+                    existing: true,
+                });
+            } else {
+                let mut spec = DiskSpec {
+                    performance: None,
+                    name: format!("{}-{disk_name}", names.instance),
+                    device_name: disk_name.clone(),
+                    index: *index,
+                    size_gb: *size_gb,
+                    disk_type: "Premium_LRS".to_string(),
+                    existing: false,
+                };
+                opts.disk_configuration.apply(&mut spec);
+                if spec.disk_type != "local-ssd" {
+                    disks.push(spec);
+                }
+            }
         }
-        for disk in &mut disks {
-            opts.disk_configuration.apply(disk);
-        }
-        disks.retain(|disk| disk.disk_type != "local-ssd");
 
         // Create instance - image_id will be resolved during execution.
         steps.push(DeployStep::CreateInstanceAzure {
@@ -451,6 +462,14 @@ impl CloudProvider for AzureProvider {
                 })?;
 
                 for spec in disks {
+                    if spec.existing {
+                        return Err(CloudError::DiskError {
+                            message: format!(
+                                "existing attached disk '{}' must not be created",
+                                spec.name
+                            ),
+                        });
+                    }
                     if !runner
                         .creation_recorded(&format!("disk:{}", spec.device_name))
                         .await?
@@ -543,14 +562,27 @@ impl CloudProvider for AzureProvider {
                 .await?;
 
                 for disk in disks {
-                    disk::record_vm_created_disk(
-                        &self.subscription,
-                        resource_group,
-                        instance_name,
-                        disk,
-                        runner,
-                    )
-                    .await?;
+                    if disk.existing {
+                        disk::record_vm_attached_disk(
+                            &self.subscription,
+                            resource_group,
+                            instance_name,
+                            &self.region,
+                            availability_zone.as_deref(),
+                            disk,
+                            runner,
+                        )
+                        .await?;
+                    } else {
+                        disk::record_vm_created_disk(
+                            &self.subscription,
+                            resource_group,
+                            instance_name,
+                            disk,
+                            runner,
+                        )
+                        .await?;
+                    }
                 }
 
                 updates.instance = Some(instance_name.clone());
@@ -1019,5 +1051,80 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn plan_deploy_marks_attached_disks_existing_and_preserves_them_on_destroy() {
+        let provider = AzureProvider::new("sub-123".into(), "eastus".into());
+        let mut opts = test_deploy_opts("test-baseimage:v0.0.5");
+        opts.workload_disks = vec![("models".into(), 0, 80), ("runtime".into(), 1, 20)];
+        opts.attached_disks = BTreeMap::from([("models".into(), "shared-rg/shared-models".into())]);
+
+        let plan = provider.plan_deploy(&opts).await.unwrap();
+        let disks = plan
+            .steps
+            .iter()
+            .find_map(|s| match s {
+                DeployStep::CreateInstanceAzure { disks, .. } => Some(disks),
+                _ => None,
+            })
+            .expect("plan must include CreateInstanceAzure");
+        assert_eq!(disks.len(), 2);
+        assert!(disks[0].existing);
+        assert_eq!(disks[0].name, "shared-rg/shared-models");
+        assert!(!disks[1].existing);
+        assert_eq!(disks[1].device_name, "runtime");
+
+        // Reject bare disk name without resource group.
+        opts.attached_disks = BTreeMap::from([("models".into(), "bare-disk".into())]);
+        assert!(provider.plan_deploy(&opts).await.is_err());
+
+        // Destroy plan deletes only owned created disks, never attached_disks.
+        let mut state = DeployState::new(crate::state::NewDeployParams {
+            instance_name: "test-instance".into(),
+            workload_publisher: "0x11".into(),
+            workload_name: "w".into(),
+            workload_version: "v1".into(),
+            target_name: "t".into(),
+            provider_name: "p".into(),
+            platform: crate::PlatformKind::Azure,
+            image_ref: "test-baseimage:v0.0.5".into(),
+            base_image_ref: None,
+            archive_path: String::new(),
+            archive_hash: String::new(),
+            init_env: Default::default(),
+            portal_ports: Default::default(),
+            total_steps: 4,
+        });
+        state.resources.azure = Some(crate::state::AzureResources {
+            subscription: "sub-123".into(),
+            region: "eastus".into(),
+            resource_group: Some("test-instance-rg".into()),
+            instance: Some("test-instance".into()),
+            disks: vec!["test-instance-runtime".into()],
+            ..Default::default()
+        });
+        state.attached_disks.insert(
+            "models".into(),
+            crate::disk_inventory::AttachedDisk {
+                name: "shared-rg/shared-models".into(),
+                device_name: "models".into(),
+                id: Some("uid-1".into()),
+                index: Some(0),
+            },
+        );
+        let destroy = provider
+            .plan_destroy(&state, &DestroyOptions { preserve: vec![] })
+            .unwrap();
+        let deleted: Vec<String> = destroy
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                DestroyStep::DeleteDisks { names, .. } => Some(names.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(deleted, vec!["test-instance-runtime".to_string()]);
     }
 }

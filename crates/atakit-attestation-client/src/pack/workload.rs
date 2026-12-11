@@ -232,18 +232,18 @@ pub(crate) fn packed_workload_policy(
                 comparison: entry.comparison.clone(),
             })
             .collect(),
-        attribute_requirements: spec
-            .requirements
-            .iter()
-            .map(|requirement| {
-                Ok(SessionAttributeRequirement {
-                    key: parse_fingerprint(
+        attribute_requirements: {
+            let reqs = spec
+                .requirements
+                .iter()
+                .map(|requirement| {
+                    let key = parse_fingerprint(
                         "payload/workload-spec.json",
                         "requirements[].key",
                         &requirement.key,
                     )?
-                    .0,
-                    allowed_values: requirement
+                    .0;
+                    let allowed_values = requirement
                         .allowed_values
                         .iter()
                         .map(|value| {
@@ -254,10 +254,30 @@ pub(crate) fn packed_workload_policy(
                             )
                             .map(|value| value.0)
                         })
-                        .collect::<Result<Vec<_>, TrustPackError>>()?,
+                        .collect::<Result<Vec<_>, TrustPackError>>()?;
+                    if allowed_values.windows(2).any(|pair| pair[0] >= pair[1]) {
+                        return Err(TrustPackError::Payload {
+                            path: "payload/workload-spec.json".to_string(),
+                            message:
+                                "requirements[].allowed_values must be strictly sorted with no duplicates"
+                                    .to_string(),
+                        });
+                    }
+                    Ok(SessionAttributeRequirement {
+                        key,
+                        allowed_values,
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>, TrustPackError>>()?,
+                .collect::<Result<Vec<_>, TrustPackError>>()?;
+            if reqs.windows(2).any(|pair| pair[0].key >= pair[1].key) {
+                return Err(TrustPackError::Payload {
+                    path: "payload/workload-spec.json".to_string(),
+                    message: "requirements must be strictly sorted by key with no duplicates"
+                        .to_string(),
+                });
+            }
+            reqs
+        },
     })
 }
 
@@ -1043,5 +1063,85 @@ mod tests {
             error.to_string().contains("SEC1"),
             "the failure must name the key format; got {error}"
         );
+    }
+
+    #[test]
+    fn workload_spec_requirements_and_allowed_values_must_be_canonically_sorted() {
+        let workload_publisher = Publisher::new(0x41);
+        let base_publisher = Publisher::new(0x42);
+        let (_, base_image_id) =
+            consistent_measurement_pack(&base_publisher, "automata-linux", "v0.4.1");
+
+        let make_pack = |requirements: serde_json::Value| {
+            let mut builder = TrustPackBuilder::new(
+                TrustPackKind::WorkloadTrust,
+                "example-workload-publisher",
+                1,
+                crate::pack::fixture::NOT_BEFORE,
+                crate::pack::fixture::NOT_AFTER,
+            );
+            let spec = serde_json::to_vec(&serde_json::json!({
+                "publisher": workload_publisher.fingerprint_hex(),
+                "name": WORKLOAD_NAME,
+                "version": WORKLOAD_VERSION,
+                "base_image_mode": "whitelist",
+                "base_image_ids": [format!("0x{}", hex::encode(base_image_id))],
+                "requirements": requirements,
+                "workload_pcrs256": [{ "pcr_index": 23, "comparison": "0x00" }],
+                "workload_pcrs384": [],
+            }))
+            .unwrap();
+            builder.insert("payload/workload-spec.json", spec).unwrap();
+            round_trip(&builder, TrustPackKind::WorkloadTrust, &workload_publisher).unwrap()
+        };
+
+        let k1 = format!("0x{}", "11".repeat(32));
+        let k2 = format!("0x{}", "22".repeat(32));
+        let v1 = format!("0x{}", "aa".repeat(32));
+        let v2 = format!("0x{}", "bb".repeat(32));
+
+        // Canonical sorted keys and sorted values are accepted.
+        let valid = make_pack(serde_json::json!([
+            { "key": k1, "allowed_values": [v1, v2] },
+            { "key": k2, "allowed_values": [v1] },
+        ]));
+        assert!(
+            packed_workload_policy(&valid, &workload_ref(&workload_publisher), base_image_id)
+                .is_ok()
+        );
+
+        // Unsorted allowed_values are rejected.
+        let unsorted_values = make_pack(serde_json::json!([
+            { "key": k1, "allowed_values": [v2, v1] },
+        ]));
+        assert!(packed_workload_policy(
+            &unsorted_values,
+            &workload_ref(&workload_publisher),
+            base_image_id
+        )
+        .is_err());
+
+        // Duplicate allowed_values are rejected.
+        let dup_values = make_pack(serde_json::json!([
+            { "key": k1, "allowed_values": [v1, v1] },
+        ]));
+        assert!(packed_workload_policy(
+            &dup_values,
+            &workload_ref(&workload_publisher),
+            base_image_id
+        )
+        .is_err());
+
+        // Unsorted requirement keys are rejected.
+        let unsorted_keys = make_pack(serde_json::json!([
+            { "key": k2, "allowed_values": [v1] },
+            { "key": k1, "allowed_values": [v1] },
+        ]));
+        assert!(packed_workload_policy(
+            &unsorted_keys,
+            &workload_ref(&workload_publisher),
+            base_image_id
+        )
+        .is_err());
     }
 }

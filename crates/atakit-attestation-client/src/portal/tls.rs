@@ -1,6 +1,5 @@
 //! Portal TLS attestation collection: fetch `/tls-attestation`, resolve the
-//! trust inputs the presented platform requires, verify, and return a client
-//! pinned to the attested certificate.
+//! trust inputs the presented platform requires, verify, and retain the same HTTP/2 sender.
 
 use std::io::Read;
 use std::net::SocketAddr;
@@ -16,6 +15,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use sha2::{Digest, Sha256};
 
+use super::channel::PortalHttpClient;
 use crate::collateral::amd_snp::resolve_amd_snp_collateral;
 use crate::collateral::intel_tdx::{
     resolve_tdx_dcap_collateral_for_quote, tdx_collateral_quote, IntelTdxDcapCollateralSource,
@@ -54,8 +54,7 @@ struct PendingPortalTlsVerification {
     live_peer_cert_der: Vec<u8>,
     trust_tls_cert_sha256: Option<String>,
     report_path: Option<PathBuf>,
-    host: String,
-    resolved_address: Option<SocketAddr>,
+    client: PortalHttpClient,
     session_verification: Option<PortalSessionVerificationContext>,
     trust_provenance: crate::trust::source::TrustProvenance,
 }
@@ -80,8 +79,7 @@ impl PreparedPortalTlsVerification {
             live_peer_cert_der,
             trust_tls_cert_sha256,
             report_path,
-            host,
-            resolved_address,
+            client,
             session_verification,
             trust_provenance,
         } = *pending;
@@ -99,29 +97,21 @@ impl PreparedPortalTlsVerification {
             (None, None) => verify_tls_attestation(verification_inputs),
         };
         match verification {
-            Ok(identity) => {
-                let client = pinned_client(
-                    &identity.cert_der,
-                    Duration::from_secs(300),
-                    &host,
-                    resolved_address,
-                )?;
-                Ok(VerifiedPortalTls {
-                    expected_gcp_instance: expected.cloned(),
-                    client,
-                    identity,
-                    manual_override: None,
-                    session_verification,
-                    trust_provenance,
-                })
-            }
+            Ok(identity) => Ok(VerifiedPortalTls {
+                bootstrap: None,
+                expected_gcp_instance: expected.cloned(),
+                client,
+                identity,
+                manual_override: None,
+                session_verification,
+                trust_provenance,
+            }),
             Err(failure) => handle_tls_attestation_failure(
                 *failure.report,
                 live_peer_cert_der,
                 trust_tls_cert_sha256.as_deref(),
                 report_path.as_deref(),
-                &host,
-                resolved_address,
+                client,
             ),
         }
     }
@@ -320,8 +310,7 @@ pub(crate) fn session_authority(
 }
 
 /// Fetch and verify the portal's TLS attestation, resolving every trust input
-/// from one selected authority, then return a client pinned to the attested
-/// self-signed certificate.
+/// from one selected authority, then retain the authenticated connection.
 /// Without workload attributes, all profiles allowed by the trusted base-image
 /// measurements are eligible. Supply workload attributes for workload-specific
 /// delivery, or complete session verification first.
@@ -355,27 +344,15 @@ pub async fn bootstrap_portal_tls_with_target(
     trust_tls_cert_sha256: Option<&str>,
     report_path: Option<&Path>,
 ) -> Result<VerifiedPortalTls, PortalVerificationError> {
-    let prepared = prepare_portal_tls_at_address(
-        host,
-        status_port,
-        None,
-        mode,
+    let options = BootstrapOptions {
+        host: host.to_owned(),
+        mode: mode.clone(),
         workload_attributes,
-        if expected.is_some() {
-            None
-        } else {
-            trust_tls_cert_sha256
-        },
-        report_path,
-    )
-    .await?;
-    tokio::task::spawn_blocking(move || prepared.verify_target(expected.as_ref()))
-        .await
-        .map_err(
-            |error| PortalVerificationError::PortalTlsAttestationFailed {
-                message: format!("portal TLS verification worker failed: {error}"),
-            },
-        )?
+        expected,
+        pin: trust_tls_cert_sha256.map(str::to_owned),
+        report: report_path.map(Path::to_path_buf),
+    };
+    options.bootstrap(status_port, None, true).await
 }
 
 /// Verify a read-only TLS connection to the plain-SEV instance selected by the caller.
@@ -386,15 +363,8 @@ pub async fn bootstrap_gcp_sev_portal_tls(
     expected: atakit_attestation::GcpInstanceIdentity,
     report_path: Option<&Path>,
 ) -> Result<VerifiedPortalTls, PortalVerificationError> {
-    let prepared =
-        prepare_portal_tls_at_address(host, port, None, mode, None, None, report_path).await?;
-    tokio::task::spawn_blocking(move || prepared.verify_target(Some(&expected)))
+    bootstrap_portal_tls_with_target(host, port, mode, None, Some(expected), None, report_path)
         .await
-        .map_err(
-            |error| PortalVerificationError::PortalTlsAttestationFailed {
-                message: error.to_string(),
-            },
-        )?
 }
 
 pub(crate) async fn prepare_portal_tls_at_address(
@@ -406,18 +376,188 @@ pub(crate) async fn prepare_portal_tls_at_address(
     trust_tls_cert_sha256: Option<&str>,
     report_path: Option<&Path>,
 ) -> Result<PreparedPortalTlsVerification, PortalVerificationError> {
+    let options = BootstrapOptions {
+        host: host.to_owned(),
+        mode: mode.clone(),
+        workload_attributes,
+        expected: None,
+        pin: trust_tls_cert_sha256.map(str::to_owned),
+        report: report_path.map(Path::to_path_buf),
+    };
+    prepare(
+        &options,
+        status_port,
+        resolved_address,
+        None,
+        trust_tls_cert_sha256,
+    )
+    .await
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BootstrapOptions {
+    host: String,
+    mode: PortalTlsVerificationMode,
+    workload_attributes: Option<atakit_core::tee_attributes::AttributeRequirements>,
+    expected: Option<atakit_attestation::GcpInstanceIdentity>,
+    pin: Option<String>,
+    report: Option<PathBuf>,
+}
+
+impl BootstrapOptions {
+    async fn bootstrap(
+        self,
+        port: u16,
+        prior: Option<&VerifiedPortalTls>,
+        allow_override: bool,
+    ) -> Result<VerifiedPortalTls, PortalVerificationError> {
+        let mut verified = self.verify(port, prior, allow_override).await?;
+        let options = std::sync::Arc::new(self);
+        verified.client.enable_polling(
+            options.clone(),
+            verified.identity.cert_sha256,
+            verified.identity.ak_fingerprint,
+            port,
+        );
+        verified.bootstrap = Some(options);
+        Ok(verified)
+    }
+
+    async fn verify(
+        &self,
+        port: u16,
+        prior: Option<&VerifiedPortalTls>,
+        allow_override: bool,
+    ) -> Result<VerifiedPortalTls, PortalVerificationError> {
+        let pin = if allow_override && self.expected.is_none() {
+            self.pin.as_deref()
+        } else {
+            None
+        };
+        let prepared = prepare(self, port, None, prior, pin).await?;
+        let expected = self.expected.clone();
+        let verified =
+            tokio::task::spawn_blocking(move || prepared.verify_target(expected.as_ref()))
+                .await
+                .map_err(
+                    |error| PortalVerificationError::PortalTlsAttestationFailed {
+                        message: error.to_string(),
+                    },
+                )??;
+        if let Some(pin) = pin {
+            if !pin
+                .eq_ignore_ascii_case(&format!("0x{}", hex::encode(verified.identity.cert_sha256)))
+            {
+                return Err(PortalVerificationError::PortalTlsAttestationFailed {
+                    message: "live TLS certificate differs from --trust-tls-cert-sha256".into(),
+                });
+            }
+        }
+        Ok(verified)
+    }
+
+    pub(super) async fn reconnect(
+        &self,
+        port: u16,
+    ) -> Result<VerifiedPortalTls, PortalVerificationError> {
+        let mut options = self.clone();
+        options.report = None;
+        let mut fresh = options.verify(port, None, false).await?;
+        fresh.client.read_only = true;
+        Ok(fresh)
+    }
+}
+
+impl VerifiedPortalTls {
+    pub fn require_same_identity(&self, other: &Self) -> Result<(), PortalVerificationError> {
+        if self.identity.cert_sha256 != other.identity.cert_sha256
+            || (self.manual_override.is_none()
+                && other.manual_override.is_none()
+                && (self.identity.ak_fingerprint.is_none()
+                    || self.identity.ak_fingerprint != other.identity.ak_fingerprint))
+        {
+            return Err(PortalVerificationError::PortalTlsAttestationFailed {
+                message: "portal TLS certificate or attestation key changed".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Finish read-only resume checks on a freshly attested connection after disconnect.
+    pub async fn for_observation(self, status_port: u16) -> Result<Self, PortalVerificationError> {
+        if !self.client.is_closed() {
+            return Ok(self);
+        }
+        let options = self
+            .bootstrap
+            .as_ref()
+            .ok_or_else(|| PortalVerificationError::Config {
+                message: "missing polling attestation options".into(),
+            })?;
+        let fresh = options.reconnect(status_port).await?;
+        self.require_same_identity(&fresh)?;
+        Ok(fresh)
+    }
+
+    pub async fn attest_init_port(&self, init_port: u16) -> Result<Self, PortalVerificationError> {
+        let options = self
+            .bootstrap
+            .as_ref()
+            .ok_or_else(|| PortalVerificationError::Config {
+                message: "missing initialization TLS verification options".into(),
+            })?;
+        let mut options = options.as_ref().clone();
+        if let Some(path) = &mut options.report {
+            let mut name = path
+                .file_stem()
+                .ok_or_else(|| PortalVerificationError::Config {
+                    message: "TLS attestation report path needs a filename".into(),
+                })?
+                .to_owned();
+            name.push("-init");
+            if let Some(extension) = path.extension() {
+                name.push(".");
+                name.push(extension);
+            }
+            path.set_file_name(name);
+        }
+        let delivery = options
+            .bootstrap(init_port, Some(self), self.manual_override.is_some())
+            .await?;
+        self.require_same_identity(&delivery)?;
+        if let Some(warning) = tls_manual_override_message(&delivery) {
+            eprintln!("{warning}");
+        }
+        Ok(delivery)
+    }
+}
+
+async fn prepare(
+    options: &BootstrapOptions,
+    status_port: u16,
+    resolved_address: Option<SocketAddr>,
+    prior: Option<&VerifiedPortalTls>,
+    trust_tls_cert_sha256: Option<&str>,
+) -> Result<PreparedPortalTlsVerification, PortalVerificationError> {
+    let host = &options.host;
+    let mode = &options.mode;
+    let workload_attributes = options.workload_attributes.clone();
+    let report_path = options.report.as_deref();
+    let cached = prior.and_then(|tls| {
+        tls.session_verification
+            .as_ref()
+            .map(|ctx| (ctx, &tls.trust_provenance))
+    });
     let trust_source = &mode.trust_source();
     // The window is checked before anything else, including before the portal
     // is contacted, because this is the boundary every caller crosses.
     if let TrustSource::Packs(source) = trust_source {
         source.ensure_valid_now()?;
     }
-    let measurement_policy = Some(mode.measurement_policy().await?);
-    let amd_snp_crls = match trust_source {
-        TrustSource::Explicit(source) => source.amd_snp_crls().to_vec(),
-        TrustSource::Packs(source) => source.amd_snp_crls().to_vec(),
-        TrustSource::Chain(_) => Vec::new(),
-    };
+    let measurement_policy = Some(match cached {
+        Some((ctx, _)) => ctx.measurement_policy.clone(),
+        None => mode.measurement_policy().await?,
+    });
     let nonce = random_nonce()?;
     let nonce_b64 = URL_SAFE_NO_PAD.encode(nonce);
     let url = crate::portal::portal_url(
@@ -425,26 +565,20 @@ pub(crate) async fn prepare_portal_tls_at_address(
         status_port,
         &format!("/tls-attestation?nonce={nonce_b64}"),
     );
-    let bootstrap = apply_resolution(
-        reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .tls_info(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30)),
-        host,
-        resolved_address,
-    )
-    .build()
-    .map_err(|e| PortalVerificationError::Http {
-        message: e.to_string(),
-    })?;
-
-    let resp = bootstrap.get(&url).send().await.map_err(|e| {
-        PortalVerificationError::PortalTlsAttestationFailed {
+    let (client, live_peer_cert_der, tls_ekm) =
+        PortalHttpClient::connect(host, status_port, resolved_address)
+            .await
+            .map_err(|e| PortalVerificationError::PortalTlsAttestationFailed {
+                message: format!("{e:#}"),
+            })?;
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| PortalVerificationError::PortalTlsAttestationFailed {
             message: format!("request failed: {e}"),
-        }
-    })?;
-    let live_peer_cert_der = peer_cert_der(&resp)?;
+        })?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = read_response_bytes_limited(
@@ -458,48 +592,14 @@ pub(crate) async fn prepare_portal_tls_at_address(
         let live_sha: [u8; 32] = Sha256::digest(&live_peer_cert_der).into();
         let live_hash = format!("0x{}", hex::encode(live_sha));
         let report = endpoint_failure_report(status.as_u16(), &body, &live_hash);
-        let written_report_path = if let Some(path) = report_path {
-            write_tls_attestation_report(&report, path)?;
-            Some(path.to_path_buf())
-        } else {
-            None
-        };
-        if trust_tls_cert_sha256 == Some(live_hash.as_str()) {
-            let client = pinned_client(
-                &live_peer_cert_der,
-                Duration::from_secs(300),
-                host,
-                resolved_address,
-            )?;
-            return Ok(PreparedPortalTlsVerification::complete(VerifiedPortalTls {
-                expected_gcp_instance: None,
-                client,
-                identity: VerifiedTlsIdentity {
-                    gcp_instance: None,
-                    cert_der: live_peer_cert_der,
-                    cert_sha256: live_sha,
-                    base_image_id: None,
-                    platform_profile_id: None,
-                    variant_id: None,
-                },
-                trust_provenance: Default::default(),
-                manual_override: Some(TlsManualOverride {
-                    live_cert_sha256: live_hash,
-                    report,
-                    report_path: written_report_path,
-                }),
-                session_verification: None,
-            }));
-        }
-        let report_location = written_report_path
-            .as_ref()
-            .map(|path| format!("\nfailure report: {}", path.display()))
-            .unwrap_or_default();
-        return Err(PortalVerificationError::PortalTlsAttestationFailed {
-            message: format!(
-                "portal returned {status}: {body}{report_location}\nmanual override after inspection: --trust-tls-cert-sha256 {live_hash}"
-            ),
-        });
+        return handle_tls_attestation_failure(
+            report,
+            live_peer_cert_der,
+            trust_tls_cert_sha256,
+            report_path,
+            client,
+        )
+        .map(PreparedPortalTlsVerification::complete);
     }
 
     let response_body = read_response_bytes_limited(
@@ -515,101 +615,70 @@ pub(crate) async fn prepare_portal_tls_at_address(
                 message: format!("invalid response JSON: {e}"),
             }
         })?;
-    let intel_tdx_dcap_collateral = match resolve_tdx_dcap_for_source(&response, trust_source).await
-    {
-        Ok(collateral) => collateral,
-        Err(detail) => {
-            let live_sha: [u8; 32] = Sha256::digest(&live_peer_cert_der).into();
-            let live_hash = format!("0x{}", hex::encode(live_sha));
-            let report = tls_preverification_failure_report(
-                &response,
-                &live_hash,
-                "tdx-dcap-collateral",
-                detail,
-            );
-            return handle_tls_attestation_failure(
-                report,
-                live_peer_cert_der,
-                trust_tls_cert_sha256,
-                report_path,
-                host,
-                resolved_address,
+    if response.format != 3 {
+        let hash = format!("0x{}", hex::encode(Sha256::digest(&live_peer_cert_der)));
+        let report = tls_preverification_failure_report(
+            &response,
+            &hash,
+            "response-format",
+            format!("expected TLS attestation format 3, got {}", response.format),
+        );
+        return handle_tls_attestation_failure(
+            report,
+            live_peer_cert_der,
+            trust_tls_cert_sha256,
+            report_path,
+            client,
+        )
+        .map(PreparedPortalTlsVerification::complete);
+    }
+    let (intel_tdx_dcap_collateral, amd_snp_collateral, trust_anchors, trust_provenance) =
+        if let Some((ctx, provenance)) = cached {
+            (
+                ctx.intel_tdx_dcap_collateral.clone(),
+                ctx.amd_snp_collateral.clone(),
+                ctx.trust_anchors.clone(),
+                provenance.clone(),
             )
-            .map(PreparedPortalTlsVerification::complete);
-        }
-    };
-
-    let amd_snp_collateral = match resolve_amd_snp_collateral(&response, amd_snp_crls).await {
-        Ok(collateral) => collateral,
-        Err(detail) => {
-            let live_sha: [u8; 32] = Sha256::digest(&live_peer_cert_der).into();
-            let live_hash = format!("0x{}", hex::encode(live_sha));
-            let report = tls_preverification_failure_report(
-                &response,
-                &live_hash,
-                "amd-snp-collateral",
-                detail,
-            );
-            return handle_tls_attestation_failure(
-                report,
-                live_peer_cert_der,
-                trust_tls_cert_sha256,
-                report_path,
-                host,
-                resolved_address,
-            )
-            .map(PreparedPortalTlsVerification::complete);
-        }
-    };
-
-    let request = match CollateralRequest::from_response(&response, amd_snp_collateral.as_ref()) {
-        Ok(request) => request,
-        Err(detail) => {
-            let live_sha: [u8; 32] = Sha256::digest(&live_peer_cert_der).into();
-            let live_hash = format!("0x{}", hex::encode(live_sha));
-            let report = tls_preverification_failure_report(
-                &response,
-                &live_hash,
-                "collateral-request",
-                detail,
-            );
-            return handle_tls_attestation_failure(
-                report,
-                live_peer_cert_der,
-                trust_tls_cert_sha256,
-                report_path,
-                host,
-                resolved_address,
-            )
-            .map(PreparedPortalTlsVerification::complete);
-        }
-    };
-
-    // One source resolves everything. A required input the source cannot
-    // supply fails closed naming the input; it never falls through.
-    let builder = TrustAnchorsBuilder::new(trust_source.clone());
-    let (trust_anchors, trust_provenance) = match builder.resolve(&request).await {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            let live_sha: [u8; 32] = Sha256::digest(&live_peer_cert_der).into();
-            let live_hash = format!("0x{}", hex::encode(live_sha));
-            let report = tls_preverification_failure_report(
-                &response,
-                &live_hash,
-                "trust-anchors",
-                error.to_string(),
-            );
-            return handle_tls_attestation_failure(
-                report,
-                live_peer_cert_der,
-                trust_tls_cert_sha256,
-                report_path,
-                host,
-                resolved_address,
-            )
-            .map(PreparedPortalTlsVerification::complete);
-        }
-    };
+        } else {
+            let resolved = async {
+                let amd_snp_crls = match trust_source {
+                    TrustSource::Explicit(source) => source.amd_snp_crls().to_vec(),
+                    TrustSource::Packs(source) => source.amd_snp_crls().to_vec(),
+                    TrustSource::Chain(_) => Vec::new(),
+                };
+                let intel = resolve_tdx_dcap_for_source(&response, trust_source)
+                    .await
+                    .map_err(|detail| ("tdx-dcap-collateral", detail))?;
+                let amd = resolve_amd_snp_collateral(&response, amd_snp_crls)
+                    .await
+                    .map_err(|detail| ("amd-snp-collateral", detail))?;
+                let request = CollateralRequest::from_response(&response, amd.as_ref())
+                    .map_err(|detail| ("collateral-request", detail))?;
+                let (anchors, provenance) = TrustAnchorsBuilder::new(trust_source.clone())
+                    .resolve(&request)
+                    .await
+                    .map_err(|e| ("trust-anchors", e.to_string()))?;
+                Ok((intel, amd, anchors, provenance))
+            }
+            .await;
+            match resolved {
+                Ok(values) => values,
+                Err((check, detail)) => {
+                    let hash = format!("0x{}", hex::encode(Sha256::digest(&live_peer_cert_der)));
+                    let report =
+                        tls_preverification_failure_report(&response, &hash, check, detail);
+                    return handle_tls_attestation_failure(
+                        report,
+                        live_peer_cert_der,
+                        trust_tls_cert_sha256,
+                        report_path,
+                        client,
+                    )
+                    .map(PreparedPortalTlsVerification::complete);
+                }
+            }
+        };
     let authority = session_authority(trust_source, &trust_anchors);
     let session_verification =
         measurement_policy
@@ -623,6 +692,7 @@ pub(crate) async fn prepare_portal_tls_at_address(
                 intel_tdx_dcap_collateral: intel_tdx_dcap_collateral.clone(),
             });
     let verification_inputs = VerificationInputs {
+        tls_ekm,
         nonce,
         live_peer_cert_der: live_peer_cert_der.clone(),
         response,
@@ -639,8 +709,7 @@ pub(crate) async fn prepare_portal_tls_at_address(
                 live_peer_cert_der,
                 trust_tls_cert_sha256: trust_tls_cert_sha256.map(ToOwned::to_owned),
                 report_path: report_path.map(Path::to_path_buf),
-                host: host.to_string(),
-                resolved_address,
+                client,
                 session_verification,
                 trust_provenance,
             },
@@ -705,8 +774,7 @@ fn handle_tls_attestation_failure(
     live_peer_cert_der: Vec<u8>,
     trust_tls_cert_sha256: Option<&str>,
     report_path: Option<&Path>,
-    host: &str,
-    resolved_address: Option<SocketAddr>,
+    client: PortalHttpClient,
 ) -> Result<VerifiedPortalTls, PortalVerificationError> {
     let written_report_path = if let Some(path) = report_path {
         write_tls_attestation_report(&report, path)?;
@@ -716,17 +784,13 @@ fn handle_tls_attestation_failure(
     };
     let live_sha: [u8; 32] = Sha256::digest(&live_peer_cert_der).into();
     let live_hash = format!("0x{}", hex::encode(live_sha));
-    if trust_tls_cert_sha256 == Some(live_hash.as_str()) {
-        let client = pinned_client(
-            &live_peer_cert_der,
-            Duration::from_secs(300),
-            host,
-            resolved_address,
-        )?;
+    if trust_tls_cert_sha256.is_some_and(|pin| pin.eq_ignore_ascii_case(&live_hash)) {
         return Ok(VerifiedPortalTls {
+            bootstrap: None,
             expected_gcp_instance: None,
             client,
             identity: VerifiedTlsIdentity {
+                ak_fingerprint: None,
                 gcp_instance: None,
                 cert_der: live_peer_cert_der,
                 cert_sha256: live_sha,
@@ -756,16 +820,6 @@ fn handle_tls_attestation_failure(
     })
 }
 
-fn peer_cert_der(resp: &reqwest::Response) -> Result<Vec<u8>, PortalVerificationError> {
-    resp.extensions()
-        .get::<reqwest::tls::TlsInfo>()
-        .and_then(|info| info.peer_certificate())
-        .map(|der| der.to_vec())
-        .ok_or_else(|| PortalVerificationError::PortalTlsAttestationFailed {
-            message: "bootstrap connection did not expose a peer certificate".to_string(),
-        })
-}
-
 fn endpoint_failure_report(status: u16, body: &str, live_hash: &str) -> VerificationReport {
     VerificationReport {
         checks: vec![atakit_attestation::VerificationCheck {
@@ -785,7 +839,7 @@ pub fn tls_manual_override_message(verified: &VerifiedPortalTls) -> Option<Strin
     let report_json = serde_json::to_string_pretty(&override_info.report)
         .unwrap_or_else(|_| "<failed to render report>".to_string());
     Some(format!(
-        "TLS attestation failed, but manual override accepted for live certificate {}.{}\n{}",
+        "WARNING: EKM attestation was overridden for live certificate {}.{}\n{}",
         override_info.live_cert_sha256,
         override_info
             .report_path
@@ -794,52 +848,6 @@ pub fn tls_manual_override_message(verified: &VerifiedPortalTls) -> Option<Strin
             .unwrap_or_default(),
         report_json
     ))
-}
-
-fn pinned_client(
-    cert_der: &[u8],
-    timeout: Duration,
-    host: &str,
-    resolved_address: Option<SocketAddr>,
-) -> Result<reqwest::Client, PortalVerificationError> {
-    let tls = super::tls_pin::client_config(cert_der).map_err(|e| {
-        PortalVerificationError::PortalTlsAttestationFailed {
-            message: format!("invalid attested TLS certificate: {e}"),
-        }
-    })?;
-    apply_resolution(
-        reqwest::Client::builder()
-            // Every handshake must present the exact attested certificate.
-            // Public CAs and certificates signed by this key are not substitutes.
-            .use_preconfigured_tls(tls)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout),
-        host,
-        resolved_address,
-    )
-    .build()
-    .map_err(|e| PortalVerificationError::Http {
-        message: e.to_string(),
-    })
-}
-
-#[cfg(test)]
-#[path = "tls_pin_tests.rs"]
-mod pin_tests;
-
-fn apply_resolution(
-    builder: reqwest::ClientBuilder,
-    host: &str,
-    resolved_address: Option<SocketAddr>,
-) -> reqwest::ClientBuilder {
-    let Some(address) = resolved_address else {
-        return builder;
-    };
-    let builder = builder.no_proxy();
-    match host.parse::<std::net::IpAddr>() {
-        Err(_) => builder.resolve(host, address),
-        Ok(_) => builder,
-    }
 }
 
 fn random_nonce() -> Result<[u8; 32], PortalVerificationError> {

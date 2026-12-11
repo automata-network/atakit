@@ -16,6 +16,7 @@ use crate::config::Config;
 use crate::progress::IndicatifReporter;
 
 pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
+    crate::commands::cloud::disk::protect_named_passphrase_fds(&args.disk_passphrase_fd);
     // 1. Parse address into (host, init_port). Default port 1024; status = init + 1000.
     let (host, init_port) = parse_address(&args.address)?;
     let status_port = init_port
@@ -67,12 +68,31 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
         args.no_unmeasured_data,
     )?;
 
-    // 3. Display the hash of the exact archive snapshot inspected above.
+    // 3. Validate and load operator-supplied disk passphrases before resolving
+    //    keys (which may spawn `[keys]` command subprocesses) or touching the portal.
+    let declared: BTreeMap<String, Vec<String>> = resolved
+        .disks
+        .iter()
+        .map(|(name, (_, _, methods))| (name.clone(), methods.clone()))
+        .collect();
+    init::disk_init_without_passphrases(&args.disk_passphrase)?;
+    let disk_passphrases = crate::commands::cloud::disk::load_named_passphrases(
+        &args.disk_passphrase_file,
+        &args.disk_passphrase_fd,
+        &declared,
+        args.yes,
+    )?;
+
+    // Display the hash of the exact archive snapshot inspected above.
     let archive_hash = hex::encode(archive_sha256);
 
     // 4. Resolve init env. No target available, so fall back to [cloud.defaults] only.
     let defaults = &config.cloud.defaults;
-    let chain_name = args.chain.clone().or_else(|| defaults.chain.clone());
+    let chain_name = if args.no_chain {
+        None
+    } else {
+        args.chain.clone().or_else(|| defaults.chain.clone())
+    };
     let owner_key_name = args
         .owner_key
         .clone()
@@ -83,6 +103,12 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
         .or_else(|| defaults.gas_wallet.clone());
 
     let registration = defaults.registration.as_deref();
+    if args.no_chain && !registration_is_off(registration) {
+        bail!(
+            "--no-chain requires [cloud.defaults] registration = \"off\"; \
+             on-chain registration needs a chain"
+        );
+    }
     let init_chain = match chain_name.as_deref() {
         Some(name) => match config.chains.get(name) {
             Some(chain) => {
@@ -139,15 +165,6 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
             None => None,
         }
     };
-
-    // Validate operator-supplied disk passphrases against what the workload
-    // manifest declares (unknown / orphan / missing disks).
-    let declared: BTreeMap<String, Vec<String>> = resolved
-        .disks
-        .iter()
-        .map(|(name, (_, _, methods))| (name.clone(), methods.clone()))
-        .collect();
-    init::disk_init_without_passphrases(&args.disk_passphrase)?;
 
     let mut init_config = InitConfig {
         runtime_cpu: Default::default(),
@@ -320,12 +337,19 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
         Some(verified_tls)
     };
     let portal_client = match &verified_tls {
-        Some(verified) => verified.client().clone(),
+        Some(verified) => verified.transport().clone(),
         None => init::unsafe_portal_client(std::time::Duration::from_secs(
             init::PORTAL_READINESS_TIMEOUT_SECONDS,
         ))
         .map_err(|e| anyhow::anyhow!("{e}"))?,
     };
+    let init_tls = match &verified_tls {
+        Some(verified) => Some(verified.attest_init_port(init_port).await?),
+        None => None,
+    };
+    let init_client = init_tls
+        .as_ref()
+        .map_or(&portal_client, |tls| tls.transport());
     init_config.pcr_policy = resolve_init_pcr_policy(
         args.pcr_policy.as_deref(),
         &init_config,
@@ -355,6 +379,7 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
     let init_result = if let Some(source) = &remote_atawl_source {
         init::post_portal_init_remote_with_client(
             &portal_client,
+            init_client,
             &host,
             status_port,
             init_port,
@@ -369,6 +394,7 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
     } else {
         init::post_portal_init_with_client(
             &portal_client,
+            init_client,
             &host,
             status_port,
             init_port,
@@ -391,10 +417,15 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
         &host,
         status_port,
         init_deadline,
-        verified_tls.as_ref(),
+        verified_tls.as_ref().filter(|_| {
+            init_tls
+                .as_ref()
+                .is_some_and(|tls| tls.manual_override().is_none())
+        }),
         &init_config,
         &archive_path,
         &archive_sha256,
+        &disk_passphrases,
         |_| {},
     )
     .await

@@ -124,6 +124,32 @@ pub fn prepare(
     state.save(data_dir)
 }
 
+/// Save the first verified status-port certificate before contacting the init port.
+pub fn record_prepared_certificate(
+    state: &mut DeployState,
+    data_dir: &Path,
+    certificate: &[u8; 32],
+) -> Result<(), CloudError> {
+    let record = state
+        .initialization
+        .as_mut()
+        .ok_or_else(|| error("initialization record is missing"))?;
+    if record.phase != InitializationPhase::Prepared {
+        return Err(error("initialization is no longer prepared"));
+    }
+    let hash = hex::encode(certificate);
+    if let Some(saved) = &record.tls_sha256 {
+        if saved != &hash {
+            return Err(error(
+                "portal TLS certificate changed before initialization",
+            ));
+        }
+        return Ok(());
+    }
+    record.tls_sha256 = Some(hash);
+    state.save(data_dir)
+}
+
 pub fn load_inputs(
     data_dir: &Path,
     record: &Initialization,
@@ -330,10 +356,18 @@ impl Submission {
             }
         }
         record.phase = InitializationPhase::MayHaveBeenSent;
-        record.tls_sha256 = config
-            .init_auth
-            .as_ref()
-            .map(|auth| auth.tls_fingerprint.clone());
+        if let Some(auth) = &config.init_auth {
+            if record
+                .tls_sha256
+                .as_ref()
+                .is_some_and(|saved| saved != &auth.tls_fingerprint)
+            {
+                return Err(error(
+                    "portal TLS certificate changed before initialization",
+                ));
+            }
+            record.tls_sha256 = Some(auth.tls_fingerprint.clone());
+        }
         record.submitted_config_sha256 = Some(config_hash(config));
         state.save(&self.data_dir)
     }
@@ -348,7 +382,7 @@ pub enum ResumeAction {
     Failed(String),
 }
 
-/// Call only with status read through freshly attested, pinned portal TLS.
+/// Call only with status read through the freshly attested portal connection.
 pub fn action(
     record: &Initialization,
     tls_sha256: &str,
@@ -367,13 +401,6 @@ pub fn action(
             "portal initialization identity differs from the saved deployment",
         ));
     }
-    if record
-        .tls_sha256
-        .as_deref()
-        .is_some_and(|saved| saved != tls_sha256)
-    {
-        return Err(error("portal TLS certificate changed; automatic resume across a portal or VM restart is not supported"));
-    }
     let accepted = auth["accepted_transfer_id"]
         .as_str()
         .filter(|s| !s.is_empty());
@@ -383,7 +410,19 @@ pub fn action(
     let state = status["state"]
         .as_str()
         .ok_or_else(|| error("portal status omitted state"))?;
+    let certificate_changed = record
+        .tls_sha256
+        .as_deref()
+        .is_some_and(|saved| saved != tls_sha256);
+    if state == "AwaitingInit" && accepted.is_none() && certificate_changed {
+        return Err(error(
+            "portal TLS certificate changed; cannot submit initialization after a portal restart",
+        ));
+    }
     if matches!(state, "Failed" | "CleanHalt") {
+        if certificate_changed && accepted != Some(record.transfer_id.as_str()) {
+            return Err(error("initialization outcome is unknown: portal TLS certificate changed without a matching accepted transfer ID"));
+        }
         return Ok(ResumeAction::Failed(format!(
             "portal reached {state}: {}",
             status["detail"]
@@ -683,6 +722,7 @@ impl crate::CommandRunner for DeploymentRunner<'_> {
         disk: &crate::disk_inventory::AttachedDisk,
     ) -> Result<(), CloudError> {
         let mut state = DeployState::load(self.data_dir, self.target, self.instance)?;
+        let mut merged = disk.clone();
         if let Some(old) = state.attached_disks.get(&disk.device_name) {
             if old.name != disk.name {
                 return Err(error("attached disk name changed during provisioning"));
@@ -692,10 +732,20 @@ impl crate::CommandRunner for DeploymentRunner<'_> {
                     return Err(error("attached disk identity changed during provisioning"));
                 }
             }
+            if let (Some(old_idx), Some(new_idx)) = (old.index, disk.index) {
+                if old_idx != new_idx {
+                    return Err(error(
+                        "attached disk slot index changed during provisioning",
+                    ));
+                }
+            }
+            if merged.index.is_none() {
+                merged.index = old.index;
+            }
         }
         state
             .attached_disks
-            .insert(disk.device_name.clone(), disk.clone());
+            .insert(merged.device_name.clone(), merged);
         state.save(self.data_dir)
     }
     async fn record_created_instance(

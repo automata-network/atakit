@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use atakit_cloud::cli::InitArgs;
 use atakit_cloud::init::{self, InitConfig, PortalTerminalState};
 use atakit_cloud::state::{DeployState, DeployStatus};
@@ -18,6 +18,7 @@ use crate::config::Config;
 use crate::progress::IndicatifReporter;
 
 pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
+    super::disk::protect_named_passphrase_fds(&args.disk_passphrase_fd);
     if args.unsafe_skip_tls_attestation {
         bail!("initialization requires verified portal TLS; remove --unsafe-skip-tls-attestation");
     }
@@ -87,7 +88,22 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
         args.no_unmeasured_data,
     )?;
 
-    // 4. Display and persist the hash of the exact archive snapshot inspected above.
+    // 4. Validate and load operator-supplied disk passphrases before resolving
+    //    keys (which may spawn `[keys]` command subprocesses) or touching the portal.
+    let declared: BTreeMap<String, Vec<String>> = resolved
+        .disks
+        .iter()
+        .map(|(name, (_, _, methods))| (name.clone(), methods.clone()))
+        .collect();
+    init::disk_init_without_passphrases(&args.disk_passphrase)?;
+    let disk_passphrases = super::disk::load_named_passphrases(
+        &args.disk_passphrase_file,
+        &args.disk_passphrase_fd,
+        &declared,
+        args.yes,
+    )?;
+
+    // Display and persist the hash of the exact archive snapshot inspected above.
     let archive_hash = hex::encode(archive_sha256);
 
     // 5. Resolve init env: CLI > persisted state > target config.
@@ -100,6 +116,7 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
 
     let resolver = InitEnvResolver {
         cli_chain: args.chain.as_deref(),
+        cli_no_chain: args.no_chain,
         cli_owner_key: args.owner_key.as_deref(),
         cli_gas_wallet: args.gas_wallet.as_deref(),
         target,
@@ -107,18 +124,21 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
 
     // Use persisted state as intermediate fallback: if CLI didn't override,
     // check the persisted init_env before falling back to target defaults.
-    let chain_name = args
-        .chain
-        .as_deref()
-        .map(String::from)
-        .or_else(|| {
-            if !state.init_env.chain.is_empty() {
-                Some(state.init_env.chain.clone())
-            } else {
-                None
-            }
-        })
-        .or_else(|| resolver.chain_optional());
+    let chain_name = if args.no_chain {
+        None
+    } else {
+        args.chain
+            .as_deref()
+            .map(String::from)
+            .or_else(|| {
+                if !state.init_env.chain.is_empty() {
+                    Some(state.init_env.chain.clone())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| resolver.chain_optional())
+    };
     let owner_key_name = args
         .owner_key
         .as_deref()
@@ -159,6 +179,12 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
     // Resolve chain config. Registration is target-owned. When it is off,
     // /init has no chain interaction and can omit chain entirely.
     let registration = target.registration.as_deref();
+    if args.no_chain && !registration_is_off(registration) {
+        bail!(
+            "--no-chain requires target registration = \"off\"; \
+             on-chain registration needs a chain"
+        );
+    }
     super::validate_init_prover(
         config,
         chain_name.as_deref().unwrap_or_default(),
@@ -189,15 +215,47 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
     // Resolve init keys. Active registration requires an owner-key reference.
     // Owner, gas-wallet, and prover keys can be provisioned or self-generated.
     let registration_off = registration_is_off(registration);
+    let requires_provisioned_owner_key = declared
+        .values()
+        .any(|methods| methods.iter().any(|method| method == "passphrase"));
     let owner_init = match owner_key_name.as_deref() {
         Some(name) if config.keys.contains_key(name) => {
             init_key_from_config(name, &config.keys[name], false)?
         }
-        Some(_) if registration_off => synthesize_self_generated_key(),
+        Some(_) if registration_off && !requires_provisioned_owner_key => {
+            synthesize_self_generated_key()
+        }
         Some(name) => bail!("key '{name}' not found in [keys]"),
-        None if registration_off => synthesize_self_generated_key(),
+        None if registration_off && !requires_provisioned_owner_key => {
+            synthesize_self_generated_key()
+        }
+        None if requires_provisioned_owner_key => bail!(
+            "passphrase disks require a provisioned es256k owner key \
+             (configure owner_key on the target or pass --owner-key)"
+        ),
         None => bail!("owner_key must be set on target or via --owner-key"),
     };
+    if requires_provisioned_owner_key {
+        if owner_init.mode != "provisioned" || owner_init.key_type != "es256k" {
+            bail!(
+                "passphrase disks require a provisioned es256k owner key \
+                 (configure owner_key on the target or pass --owner-key)"
+            );
+        }
+        let key_text = owner_init.private_key.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("passphrase disks require provisioned owner key material")
+        })?;
+        let key_bytes = zeroize::Zeroizing::new(
+            hex::decode(key_text.trim().trim_start_matches("0x"))
+                .context("invalid owner key encoding for passphrase disk unlock")?,
+        );
+        anyhow::ensure!(
+            key_bytes.len() == 32,
+            "invalid es256k owner key length for passphrase disk unlock: expected 32 bytes"
+        );
+        k256::ecdsa::SigningKey::from_slice(&key_bytes)
+            .context("invalid es256k owner key for passphrase disk unlock")?;
+    }
     let gas_init = match gas_wallet_name.as_deref() {
         Some(name) => match config.keys.get(name) {
             Some(spec) => init_key_from_config(name, spec, false)?,
@@ -250,24 +308,17 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
         state.platform,
         PlatformKind::Gcp | PlatformKind::Aws | PlatformKind::Azure
     );
-    if registration_off
-        && args.unsafe_skip_tls_attestation
-        && !matches!(provider_config.platform, atakit_cloud::PlatformKind::Qemu)
-    {
+    if args.overwrite_all_disks && !state.attached_disks.is_empty() {
         bail!(
-            "registration-off initialization requires full TLS attestation; remove --unsafe-skip-tls-attestation"
+            "--overwrite-all-disks cannot be used when the deployment has attached existing disks ({}); authorize formatting per disk with --disk-setup NAME=create or NAME=overwrite",
+            state
+                .attached_disks
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
-
-    // Validate operator-supplied disk passphrases against what the workload
-    // manifest declares (unknown / orphan / missing disks) before touching
-    // the portal.
-    let declared: BTreeMap<String, Vec<String>> = resolved
-        .disks
-        .iter()
-        .map(|(name, (_, _, methods))| (name.clone(), methods.clone()))
-        .collect();
-    init::disk_init_without_passphrases(&args.disk_passphrase)?;
 
     let runtime_file = super::configure::RuntimeFile::read(&args.runtime)?;
     let mut init_config = InitConfig {
@@ -446,11 +497,7 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
     step += 1;
 
     eprint!("  [{step}/{step_count}] Verify portal TLS... ");
-    let verified_tls = if args.unsafe_skip_tls_attestation {
-        eprintln!("{}", "unsafe bypass".yellow());
-        super::warn_unsafe_skip_tls_attestation();
-        None
-    } else {
+    let verified = {
         let untrusted_portal_base_image_id = if args.measurements.is_none() {
             Some(
                 init::read_untrusted_portal_base_image_id(&portal_host, status_port)
@@ -526,29 +573,26 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
         } else {
             eprintln!("{}", "done".green());
         }
-        Some(verified_tls)
+        verified_tls
     };
     step += 1;
-    let portal_client = match &verified_tls {
-        Some(verified) => verified.client().clone(),
-        None => init::unsafe_portal_client(std::time::Duration::from_secs(
-            init::PORTAL_READINESS_TIMEOUT_SECONDS,
-        ))
-        .map_err(|e| anyhow::anyhow!("{e}"))?,
-    };
+    atakit_cloud::resume::record_prepared_certificate(
+        &mut state,
+        &env.data_dir,
+        &verified.identity().cert_sha256,
+    )?;
+    let portal_client = verified.transport().clone();
+    let init_tls = verified.attest_init_port(init_port).await?;
     init_config.pcr_policy = super::resolve_init_pcr_policy(
         args.pcr_policy.as_deref(),
         &init_config,
         registration_off,
-        verified_tls.as_ref(),
+        Some(&verified),
         &workload_app_ref,
     )
     .await?;
 
     if let Some(key_file) = &state.init_auth_key_file {
-        let verified = verified_tls.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("authenticated init requires verified or explicitly pinned portal TLS")
-        })?;
         init_config.init_auth = Some(atakit_cloud::init_auth::ClientAuth {
             key_file: key_file.into(),
             workload_id: format!(
@@ -570,6 +614,7 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
     let init_result = if let Some(source) = &remote_atawl_source {
         init::post_portal_init_remote_with_client(
             &portal_client,
+            init_tls.transport(),
             &portal_host,
             status_port,
             init_port,
@@ -584,6 +629,7 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
     } else {
         init::post_portal_init_with_client(
             &portal_client,
+            init_tls.transport(),
             &portal_host,
             status_port,
             init_port,
@@ -608,40 +654,40 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
         &portal_host,
         status_port,
         init_deadline,
-        verified_tls.as_ref(),
+        init_tls.manual_override().is_none().then_some(&verified),
         &init_config,
         &archive_path,
         &archive_sha256,
+        &disk_passphrases,
         |state| eprintln!("      state: {state}"),
     )
     .await
     .map_err(|error| anyhow::anyhow!("{error}"))?
     {
         PortalTerminalState::Running => {
-            if let Some(verified) = verified_tls {
-                if state
-                    .initialization
-                    .as_ref()
-                    .is_some_and(|r| r.bootstrap.is_some())
-                    && verified.manual_override().is_none()
-                {
-                    let inputs = atakit_cloud::resume::load_inputs(
-                        &env.data_dir,
-                        state.initialization.as_ref().unwrap(),
-                    )?;
-                    let verification = serde_json::from_value(inputs.verification.clone())?;
-                    super::resume::complete(
-                        &mut state,
-                        env,
-                        config,
-                        verified,
-                        &portal_host,
-                        status_port,
-                        &inputs,
-                        &verification,
-                    )
-                    .await?;
-                }
+            if state
+                .initialization
+                .as_ref()
+                .is_some_and(|r| r.bootstrap.is_some())
+                && verified.manual_override().is_none()
+                && init_tls.manual_override().is_none()
+            {
+                let inputs = atakit_cloud::resume::load_inputs(
+                    &env.data_dir,
+                    state.initialization.as_ref().unwrap(),
+                )?;
+                let verification = serde_json::from_value(inputs.verification.clone())?;
+                super::resume::complete(
+                    &mut state,
+                    env,
+                    config,
+                    verified,
+                    &portal_host,
+                    status_port,
+                    &inputs,
+                    &verification,
+                )
+                .await?;
             }
             eprintln!("{}", "done".green());
         }

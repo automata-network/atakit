@@ -2450,7 +2450,7 @@ pub(crate) fn evaluate_session_pcr_policy_with_startup_locality(
     )
 }
 
-pub(crate) fn evaluate_session_pcr_policy384(
+pub fn evaluate_session_pcr_policy384(
     policy: &SessionPcrPolicy384,
     measured_value: [u8; 48],
     measured_events: &[[u8; 48]],

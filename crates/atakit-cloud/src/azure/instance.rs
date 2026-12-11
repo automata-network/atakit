@@ -67,8 +67,30 @@ pub async fn create_instance(
             "location":location,"properties":{"networkSecurityGroup":{"id":format!("{prefix}/Microsoft.Network/networkSecurityGroups/{nsg}")},
             "ipConfigurations":[{"name":"primary","properties":{"privateIPAllocationMethod":"Dynamic","subnet":{"id":format!("{network_id}/subnets/default")},"publicIPAddress":{"id":public_ip}}}]}}));
     }
+    let mut existing_disk_types = std::collections::BTreeMap::new();
     for disk in disks {
-        if crate::azure::disk::check_disk_exists(subscription, rg, &disk.name, runner).await? {
+        if disk.existing {
+            let observed = crate::azure::disk::validate_existing_disk(
+                subscription,
+                location,
+                availability_zone,
+                disk,
+                None,
+                runner,
+            )
+            .await?;
+            runner
+                .record_attached_disk(&crate::disk_inventory::AttachedDisk {
+                    name: disk.name.clone(),
+                    device_name: disk.device_name.clone(),
+                    id: Some(observed.id),
+                    index: Some(disk.index),
+                })
+                .await?;
+            existing_disk_types.insert(disk.index, observed.disk_type);
+        } else if crate::azure::disk::check_disk_exists(subscription, rg, &disk.name, runner)
+            .await?
+        {
             return Err(crate::provisioning::error(format!(
                 "Azure disk {} already exists; refusing modification",
                 disk.name
@@ -85,29 +107,56 @@ pub async fn create_instance(
         .filter(|(k, _)| k != "atakit-init-auth")
         .map(|(k, v)| (k.clone(), v.clone().into()))
         .collect();
+    let mut data_disks = Vec::with_capacity(disks.len());
+    for d in disks {
+        if d.existing {
+            let (disk_rg, disk_name) = crate::azure::disk::parse_existing_disk_ref(&d.name)?;
+            let disk_id = crate::azure::disk::resource_id(subscription, disk_rg, disk_name);
+            let mut entry = serde_json::json!({
+                "name": disk_name,
+                "lun": d.index,
+                "createOption": "Attach",
+                "deleteOption": "Detach",
+                "managedDisk": { "id": disk_id },
+            });
+            if matches!(
+                existing_disk_types.get(&d.index).map(String::as_str),
+                Some("PremiumV2_LRS" | "UltraSSD_LRS")
+            ) {
+                entry["caching"] = "None".into();
+            }
+            data_disks.push(entry);
+        } else {
+            let mut entry = serde_json::json!({
+                "name": d.name,
+                "lun": d.index,
+                "createOption": "Empty",
+                "deleteOption": "Detach",
+                "diskSizeGB": d.size_gb,
+                "managedDisk": { "storageAccountType": d.disk_type },
+            });
+            if matches!(d.disk_type.as_str(), "PremiumV2_LRS" | "UltraSSD_LRS") {
+                entry["caching"] = "None".into();
+            }
+            data_disks.push(entry);
+        }
+    }
     let mut vm = serde_json::json!({"type":"Microsoft.Compute/virtualMachines","apiVersion":api,"name":name,
         "location":location,"dependsOn":[nic_id.clone()],"tags":tags,"properties":{
-        "hardwareProfile":{"vmSize":vm_size},"storageProfile":{"imageReference":{"id":image_id},"osDisk":os_disk,"dataDisks":disks.iter().map(|d| serde_json::json!({"name":d.name,"lun":d.index,"createOption":"Empty","deleteOption":"Detach","diskSizeGB":d.size_gb,"managedDisk":{"storageAccountType":d.disk_type}})).collect::<Vec<_>>()},
+        "hardwareProfile":{"vmSize":vm_size},"storageProfile":{"imageReference":{"id":image_id},"osDisk":os_disk,"dataDisks":data_disks},
         "networkProfile":{"networkInterfaces":[{"id":nic_id,"properties":{"deleteOption":"Detach"}}]},
         "securityProfile":{"securityType":"ConfidentialVM","uefiSettings":{"vTpmEnabled":true,"secureBootEnabled":true}}}});
     if let Some(zone) = availability_zone {
         vm["zones"] = serde_json::json!([zone]);
     }
-    if disks.iter().any(|d| d.disk_type == "UltraSSD_LRS") {
+    let needs_ultra_ssd = disks
+        .iter()
+        .any(|d| !d.existing && d.disk_type == "UltraSSD_LRS")
+        || existing_disk_types
+            .values()
+            .any(|sku| sku == "UltraSSD_LRS");
+    if needs_ultra_ssd {
         vm["properties"]["additionalCapabilities"]["ultraSSDEnabled"] = true.into();
-    }
-    // Premium SSD v2 and Ultra Disk do not support host caching. Their
-    // performance is applied to the verified newly created disks afterwards.
-    for disk in vm["properties"]["storageProfile"]["dataDisks"]
-        .as_array_mut()
-        .unwrap()
-    {
-        if matches!(
-            disk["managedDisk"]["storageAccountType"].as_str(),
-            Some("PremiumV2_LRS" | "UltraSSD_LRS")
-        ) {
-            disk["caching"] = "None".into();
-        }
     }
     if static_public_ip_id.is_none() {
         // Compute allocates the NIC and public IP as part of the conditional VM
@@ -864,6 +913,21 @@ mod tests {
                         code: Some(3),
                     });
                 }
+                if args.contains(&"shared-ultra") {
+                    return Ok(output(
+                        &serde_json::json!({
+                            "id": "/subscriptions/sub/resourceGroups/shared-rg/providers/Microsoft.Compute/disks/shared-ultra",
+                            "location": "region",
+                            "zones": ["1"],
+                            "uniqueId": "ultra-uid",
+                            "diskSizeGb": 128,
+                            "sku": {"name": "UltraSSD_LRS"},
+                            "provisioningState": "Succeeded",
+                            "diskState": "Unattached"
+                        })
+                        .to_string(),
+                    ));
+                }
                 return Ok(output(&serde_json::json!({"id":args[3],"uniqueId":"boot-id","diskSizeGB":32,"sku":{"name":"Premium_LRS"}}).to_string()));
             }
             if args.starts_with(&["vm", "list-ip-addresses"]) {
@@ -1048,5 +1112,71 @@ mod tests {
         assert_eq!(ip["sku"]["name"], "Standard");
         assert_eq!(ip["properties"]["publicIPAllocationMethod"], "Static");
         assert_eq!(ip["properties"]["deleteOption"], "Detach");
+    }
+
+    #[tokio::test]
+    async fn create_instance_attaches_existing_ultra_disk_with_detach_and_no_caching() {
+        let runner = MockRunner::new(vec![output(r#"{"publicIpAddress":"198.51.100.41"}"#)]);
+        let disks = vec![
+            crate::DiskSpec {
+                performance: None,
+                name: "shared-rg/shared-ultra".into(),
+                device_name: "models".into(),
+                index: 0,
+                size_gb: 80,
+                disk_type: "existing".into(),
+                existing: true,
+            },
+            crate::DiskSpec {
+                performance: None,
+                name: "vm-data".into(),
+                device_name: "runtime".into(),
+                index: 1,
+                size_gb: 20,
+                disk_type: "Premium_LRS".into(),
+                existing: false,
+            },
+        ];
+
+        create_instance(
+            "sub",
+            "deploy-rg",
+            "vm1",
+            "Standard_DC4as_v5",
+            "image-id",
+            CcType::SevSnp,
+            "vm1-nsg",
+            &[],
+            None,
+            None,
+            &disks,
+            Some("1"),
+            &runner,
+        )
+        .await
+        .unwrap();
+
+        let requests = runner.requests.lock().unwrap();
+        let vm = requests.last().unwrap();
+        assert_eq!(
+            vm["properties"]["additionalCapabilities"]["ultraSSDEnabled"],
+            true
+        );
+        let data_disks = vm["properties"]["storageProfile"]["dataDisks"]
+            .as_array()
+            .unwrap();
+        assert_eq!(data_disks.len(), 2);
+        assert_eq!(data_disks[0]["createOption"], "Attach");
+        assert_eq!(data_disks[0]["deleteOption"], "Detach");
+        assert_eq!(data_disks[0]["caching"], "None");
+        assert_eq!(data_disks[0]["lun"], 0);
+        assert_eq!(
+            data_disks[0]["managedDisk"]["id"],
+            "/subscriptions/sub/resourceGroups/shared-rg/providers/Microsoft.Compute/disks/shared-ultra"
+        );
+        assert!(data_disks[0].get("diskSizeGB").is_none());
+        assert_eq!(data_disks[1]["createOption"], "Empty");
+        assert_eq!(data_disks[1]["deleteOption"], "Detach");
+        assert_eq!(data_disks[1]["lun"], 1);
     }
 }

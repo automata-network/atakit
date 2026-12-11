@@ -15,13 +15,14 @@ members = [
     "crates/atakit-cloud",
     "crates/atakit-cli",
     "crates/atakit-portal-chain",
+    "crates/atakit-emulator",
 ]
 exclude = [
     "vendor/lazy_static",
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -41,7 +42,7 @@ alloy-rlp = "0.3"
 # Network
 axum = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "multipart", "rustls-tls"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
 futures-util = "0.3"
 urlencoding = "2"
 ipnet = "2"
@@ -104,6 +105,8 @@ atakit-attestation = { path = "crates/atakit-attestation" }
 atakit-attestation-client = { path = "crates/atakit-attestation-client" }
 atakit-verifierd = { path = "crates/atakit-verifierd" }
 atakit-cloud = { path = "crates/atakit-cloud" }
+atakit-portal-chain = { path = "crates/atakit-portal-chain" }
+atakit-emulator = { path = "crates/atakit-emulator" }
 
 [patch.crates-io]
 # lazy_static 1.5.0 pins the yanked spin 0.9.8 release. Keep its public API

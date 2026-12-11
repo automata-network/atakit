@@ -256,9 +256,8 @@ pub async fn collect_from_portal(
     port: u16,
     deadline: Instant,
 ) -> Result<NvidiaCollateral> {
-    let client = Client::builder()
+    let client = crate::portal::channel::probe_builder()
         .no_proxy()
-        .danger_accept_invalid_certs(true)
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let challenge = URL_SAFE_NO_PAD.encode(crate::portal::session::random_challenge()?);
@@ -275,7 +274,18 @@ pub async fn collect_from_portal(
     url.set_port(Some(port))
         .map_err(|_| anyhow::anyhow!("invalid Portal port"))?;
     url.query_pairs_mut().append_pair("challenge", &challenge);
-    let body = read(client.get(url), 8 * 1024 * 1024, deadline).await?;
+    let body = read(client.get(url), 8 * 1024 * 1024, deadline)
+        .await
+        .map_err(|error| {
+            if error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(crate::portal::channel::probe_handshake_failed)
+            {
+                error.context(crate::portal::channel::PORTAL_TLS_REQUIREMENTS)
+            } else {
+                error
+            }
+        })?;
     let envelope: crate::ChallengeBoundSessionEvidence = serde_json::from_slice(&body)?;
     let evidence = envelope
         .into_parts()

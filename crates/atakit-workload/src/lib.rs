@@ -20,8 +20,8 @@ pub use build::{build_workload, BuildOptions, BuildResult};
 pub use error::WorkloadError;
 pub use image::ContainerEngine;
 pub use inspect::{
-    inspect_workload, inspect_workload_archive_bytes, inspect_workload_archive_reader,
-    InspectOptions, InspectResult,
+    inspect_workload, inspect_workload_archive_bytes, inspect_workload_archive_file,
+    inspect_workload_archive_reader, InspectOptions, InspectResult, MAX_MANIFEST_BYTES,
 };
 pub use repository::{
     hex_equal, GithubWorkloadRepository, HttpWorkloadRepository, RepositoryArchiveMeta,

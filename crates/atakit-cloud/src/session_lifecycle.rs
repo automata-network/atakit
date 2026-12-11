@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use atakit_attestation_client::portal::channel::PortalCertificateChanged;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use k256::ecdsa::SigningKey;
@@ -12,6 +13,7 @@ use sha3::Keccak256;
 use crate::error::CloudError;
 use crate::init::{VerifiedPortalTls, PORTAL_PROOF_TIMEOUT_SECONDS};
 
+const MAX_LIFECYCLE_RESPONSE_BYTES: usize = 256 * 1024;
 const CHALLENGE_DOMAIN: &str = "ATAKIT_PORTAL_CHALLENGE_AUTHORIZE_V1";
 pub const LIFECYCLE_COMPLETION_BUFFER_SECONDS: u64 = 60;
 
@@ -185,7 +187,7 @@ impl<'a> LifecycleClient<'a> {
         let signature = hex0x(signature);
         let response = if let Some(old_session_id) = old_session_id {
             self.verified_tls
-                .client()
+                .transport()
                 .post(format!("{}/session/{}", self.base_url, operation.path()))
                 .json(&ExistingRequest {
                     op_expires_at,
@@ -196,7 +198,7 @@ impl<'a> LifecycleClient<'a> {
                 .await
         } else {
             self.verified_tls
-                .client()
+                .transport()
                 .post(format!("{}/session/{}", self.base_url, operation.path()))
                 .json(&NewRequest {
                     op_expires_at,
@@ -246,7 +248,7 @@ impl<'a> LifecycleClient<'a> {
         let signature = hex0x(sign_digest(owner_key, digest)?);
         let response = self
             .verified_tls
-            .client()
+            .transport()
             .post(format!("{}/challenge/authorize", self.base_url))
             .json(&AuthorizeRequest {
                 request_hash: &prepared.request_hash,
@@ -258,15 +260,22 @@ impl<'a> LifecycleClient<'a> {
             .map_err(|error| lifecycle_error(format!("authorize lifecycle request: {error}")))?;
 
         if response.status() == reqwest::StatusCode::CONFLICT {
-            let body = response.text().await.unwrap_or_default();
-            if serde_json::from_str::<ErrorResponse>(&body)
+            let body = crate::init::read_response_bytes_limited(
+                response,
+                MAX_LIFECYCLE_RESPONSE_BYTES,
+                "authorize lifecycle request",
+            )
+            .await
+            .map_err(lifecycle_error)?;
+            if serde_json::from_slice::<ErrorResponse>(&body)
                 .ok()
                 .is_some_and(|body| body.error == "session_operation_already_running")
             {
                 return Ok(AuthorizeOutcome::Busy);
             }
             return Err(lifecycle_error(format!(
-                "authorize lifecycle request returned 409 Conflict: {body}"
+                "authorize lifecycle request returned 409 Conflict: {}",
+                String::from_utf8_lossy(&body)
             )));
         }
 
@@ -280,11 +289,20 @@ impl<'a> LifecycleClient<'a> {
         let expected = decode_hex_32(request_hash, "request_hash")?;
         let response = self
             .verified_tls
-            .client()
-            .get(format!("{}/requests/{request_hash}", self.base_url))
-            .send()
+            .transport()
+            .poll_get(
+                &format!("{}/requests/{request_hash}", self.base_url),
+                Duration::from_secs(15),
+            )
             .await
             .map_err(|error| lifecycle_error(format!("read lifecycle request status: {error}")))?;
+        Self::decode_request_status(response, expected).await
+    }
+
+    async fn decode_request_status(
+        response: reqwest::Response,
+        expected: [u8; 32],
+    ) -> Result<LifecycleStatus, CloudError> {
         let status =
             decode_success::<LifecycleStatus>(response, "read lifecycle request status").await?;
         validate_status(&status, Some(expected), None)?;
@@ -294,7 +312,7 @@ impl<'a> LifecycleClient<'a> {
     pub async fn selected_status(&self) -> Result<LifecycleStatus, CloudError> {
         let response = self
             .verified_tls
-            .client()
+            .transport()
             .get(format!("{}/session/status", self.base_url))
             .send()
             .await
@@ -308,7 +326,7 @@ impl<'a> LifecycleClient<'a> {
     pub async fn portal_status(&self) -> Result<PortalStatus, CloudError> {
         let response = self
             .verified_tls
-            .client()
+            .transport()
             .get(format!("{}/status", self.base_url))
             .send()
             .await
@@ -323,23 +341,52 @@ impl<'a> LifecycleClient<'a> {
         mut on_transition: impl FnMut(&LifecycleStatus),
     ) -> Result<LifecycleStatus, CloudError> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let expected = decode_hex_32(request_hash, "request_hash")?;
+        let url = format!("{}/requests/{request_hash}", self.base_url);
+        let timeout_error = || {
+            lifecycle_error(format!(
+                "request {request_hash} did not reach a terminal state within {} seconds",
+                timeout.as_secs()
+            ))
+        };
         let mut last_state = None;
         loop {
-            let status = self.request_status(request_hash).await?;
-            if last_state.as_deref() != Some(status.state.as_str()) {
-                on_transition(&status);
-                last_state = Some(status.state.clone());
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(timeout_error());
             }
-            if status.is_terminal() {
-                return Ok(status);
+            let request = self
+                .verified_tls
+                .transport()
+                .poll_get(&url, remaining.min(Duration::from_secs(15)));
+            match tokio::time::timeout_at(deadline, request)
+                .await
+                .map_err(|_| timeout_error())?
+            {
+                Ok(response) => {
+                    let status = tokio::time::timeout_at(
+                        deadline,
+                        Self::decode_request_status(response, expected),
+                    )
+                    .await
+                    .map_err(|_| timeout_error())??;
+                    if last_state.as_deref() != Some(status.state.as_str()) {
+                        on_transition(&status);
+                        last_state = Some(status.state.clone());
+                    }
+                    if status.is_terminal() {
+                        return Ok(status);
+                    }
+                }
+                Err(error) if error.is::<PortalCertificateChanged>() => {
+                    return Err(lifecycle_error(error.to_string()));
+                }
+                Err(error) => tracing::debug!("read lifecycle request status: {error}"),
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(lifecycle_error(format!(
-                    "request {request_hash} did not reach a terminal state within {} seconds",
-                    timeout.as_secs()
-                )));
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep_until(
+                (tokio::time::Instant::now() + Duration::from_secs(2)).min(deadline),
+            )
+            .await;
         }
     }
 }
@@ -479,15 +526,17 @@ async fn decode_success<T: for<'de> Deserialize<'de>>(
     action: &str,
 ) -> Result<T, CloudError> {
     let status = response.status();
+    let body =
+        crate::init::read_response_bytes_limited(response, MAX_LIFECYCLE_RESPONSE_BYTES, action)
+            .await
+            .map_err(lifecycle_error)?;
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
         return Err(lifecycle_error(format!(
-            "{action} returned {status}: {body}"
+            "{action} returned {status}: {}",
+            String::from_utf8_lossy(&body)
         )));
     }
-    response
-        .json::<T>()
-        .await
+    serde_json::from_slice::<T>(&body)
         .map_err(|error| lifecycle_error(format!("decode {action} response: {error}")))
 }
 
