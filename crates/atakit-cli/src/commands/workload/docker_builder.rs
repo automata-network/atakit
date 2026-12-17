@@ -442,39 +442,23 @@ pub(super) async fn select(verbose: bool) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn fixture(builders: &str, after_create: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("builders"), builders).unwrap();
         std::fs::write(root.path().join("created-builders"), after_create).unwrap();
         let docker = root.path().join("docker");
-        std::fs::write(
+        // Writing a mock executable while another test forks can leave the
+        // child holding a writable descriptor and make exec fail with ETXTBSY.
+        // The script uses its symlink path to find this test's private data.
+        std::os::unix::fs::symlink(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/docker-buildx.sh"
+            ),
             &docker,
-            r#"#!/bin/sh
-root=${0%/*}
-printf '%s\n' "$*" >> "$root/calls"
-case "$1 $2" in
-  'buildx ls') /bin/cat "$root/builders" ;;
-  'buildx create') /bin/cp "$root/created-builders" "$root/builders" ;;
-  'buildx inspect') exit 0 ;;
-  'context inspect')
-    case "$3" in
-      default|desktop-linux) printf 'unix:///var/run/docker.sock\n' ;;
-      remote-ctx) printf 'ssh://remote-host\n' ;;
-      *) exit 1 ;;
-    esac ;;
-  'buildx build')
-    case "$*" in *'--builder desktop-linux'*) echo 'Docker exporter is not supported' >&2; exit 1;; esac
-    for arg in "$@"; do
-      case "$arg" in type=docker,*) dest=${arg#*dest=}; dest=${dest%%,*}; printf 'archive' > "$dest";; esac
-    done ;;
-  *) exit 99 ;;
-esac
-"#,
         )
         .unwrap();
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
         (root, docker)
     }
 
@@ -656,14 +640,8 @@ esac
 
     #[tokio::test]
     async fn older_buildx_without_format_flag_falls_back_gracefully() {
-        let root = tempfile::tempdir().unwrap();
-        let docker = root.path().join("docker");
-        std::fs::write(
-            &docker,
-            "#!/bin/sh\necho 'unknown flag: --format' >&2\nexit 125\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (root, docker) = fixture("", "");
+        std::fs::write(root.path().join("no-format"), "").unwrap();
 
         assert_eq!(
             prepare(docker.as_os_str(), None, false, |_| panic!(
