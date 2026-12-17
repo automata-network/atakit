@@ -224,6 +224,9 @@ pub fn validate_config_with_roots(
     let mut warnings = Vec::new();
     let w = &config.workload;
     config.validate_gpu_format()?;
+    config
+        .validate_container_settings()
+        .map_err(WorkloadError::Validation)?;
     atakit_core::nofile::validate_requests(
         config.format,
         w.nofile
@@ -1077,6 +1080,9 @@ fn validate_service_storage(
                 "{item_context}: storage name must be a stable identifier"
             )));
         }
+        if item.shared_dir.is_some() {
+            continue;
+        }
         if !disks.contains_key(&item.disk) {
             return Err(WorkloadError::Validation(format!(
                 "{item_context}.disk references undefined disk {:?}",
@@ -1340,6 +1346,9 @@ fn validate_baby_container(config: &WorkloadConfig) -> Result<(), WorkloadError>
                 return Err(WorkloadError::Validation(format!(
                     "{storage_context}: storage name must be a stable identifier"
                 )));
+            }
+            if storage.shared_dir.is_some() {
+                continue;
             }
             if !config.disks.contains_key(&storage.disk) {
                 return Err(WorkloadError::Validation(format!(

@@ -109,8 +109,6 @@ pub struct DiskUnlockArgs {
     pub passphrase_fd: Option<u32>,
     #[command(flatten)]
     pub verification: SessionVerificationArgs,
-    #[command(flatten)]
-    pub trust_pack: TrustPackArgs,
 }
 
 /// Portal session lifecycle subcommands.
@@ -229,7 +227,7 @@ pub struct DeployArgs {
     #[arg(long, conflicts_with = "chain")]
     pub no_chain: bool,
 
-    /// Owner key name override (references [keys.<name>])
+    /// Provisioned es256k owner key for initialization, even with registration off (references [keys.<name>])
     #[arg(long)]
     pub owner_key: Option<String>,
 
@@ -333,7 +331,7 @@ pub struct DeployArgs {
     pub status_port: Option<u16>,
 
     /// Optional expected base-image assertion for portal TLS attestation.
-    #[arg(long, value_name = "NAME:VERSION")]
+    #[arg(long, value_name = "PUBLISHER/NAME:VERSION")]
     pub base_image: Option<String>,
 
     /// Explicit signed measurement pack for offline portal TLS verification.
@@ -419,7 +417,11 @@ pub struct DeployArgs {
     pub tdx_dcap_automata_multicall3_address: Option<String>,
 
     /// One-shot override: trust only this live TLS certificate SHA-256.
-    #[arg(long, value_name = "0xSHA256")]
+    #[arg(
+        long,
+        value_name = "0xSHA256",
+        conflicts_with = "collateral_trust_pack"
+    )]
     pub trust_tls_cert_sha256: Option<String>,
 
     /// UNSAFE: skip TLS attestation and accept the portal self-signed certificate.
@@ -592,6 +594,9 @@ pub struct CloudImageGcArgs {
 #[derive(Args, serde::Serialize)]
 pub struct InitArgs {
     #[command(flatten)]
+    #[serde(flatten)]
+    pub trust_pack: TrustPackArgs,
+    #[command(flatten)]
     pub runtime: RuntimeCpuArgs,
     /// Erase and initialize every disk declared by the workload (never the boot disk)
     #[arg(long, conflicts_with = "disk_setup")]
@@ -627,11 +632,11 @@ pub struct InitArgs {
     #[arg(long, conflicts_with = "no_chain")]
     pub chain: Option<String>,
 
-    /// Ignore any configured target or default chain (for explicit verification)
+    /// Ignore any configured target, default or saved chain for explicit or trust-pack verification
     #[arg(long, conflicts_with = "chain")]
     pub no_chain: bool,
 
-    /// Owner key name override (references [keys.<name>])
+    /// Provisioned es256k owner key for initialization, even with registration off (references [keys.<name>])
     #[arg(long)]
     pub owner_key: Option<String>,
 
@@ -683,7 +688,7 @@ pub struct InitArgs {
     pub disk_passphrase_fd: Vec<String>,
 
     /// Optional expected base-image assertion for portal TLS attestation.
-    #[arg(long, value_name = "NAME:VERSION")]
+    #[arg(long, value_name = "PUBLISHER/NAME:VERSION")]
     pub base_image: Option<String>,
 
     /// Explicit signed measurement pack for offline portal TLS verification.
@@ -769,7 +774,11 @@ pub struct InitArgs {
     pub tdx_dcap_automata_multicall3_address: Option<String>,
 
     /// One-shot override: trust only this live TLS certificate SHA-256.
-    #[arg(long, value_name = "0xSHA256")]
+    #[arg(
+        long,
+        value_name = "0xSHA256",
+        conflicts_with = "collateral_trust_pack"
+    )]
     pub trust_tls_cert_sha256: Option<String>,
 
     /// UNSAFE: skip TLS attestation and accept the portal self-signed certificate.
@@ -780,8 +789,6 @@ pub struct InitArgs {
 /// Arguments for `cloud verify-session`.
 #[derive(Args)]
 pub struct VerifySessionArgs {
-    #[command(flatten)]
-    pub trust_pack: TrustPackArgs,
     /// Require a verified NVIDIA report bound to this session and challenge.
     #[arg(long)]
     pub require_gpu: bool,
@@ -805,7 +812,7 @@ pub struct VerifySessionArgs {
     pub status_port: Option<u16>,
 
     /// Expected canonical workload reference.
-    #[arg(long, value_name = "NAME:VERSION")]
+    #[arg(long, value_name = "PUBLISHER/NAME:VERSION")]
     pub workload_ref: Option<String>,
 
     /// Verification report output path.
@@ -892,8 +899,7 @@ pub struct TrustPackArgs {
 #[derive(Args, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SessionVerificationArgs {
-    // Deployment saves these inputs for resume; other command flags are unchanged.
-    #[arg(skip)]
+    #[command(flatten)]
     #[serde(flatten)]
     pub trust_pack: TrustPackArgs,
     /// Chain config used only for read-only trust, collateral, and session-state checks.
@@ -923,7 +929,7 @@ pub struct SessionVerificationArgs {
     pub trusted_workload_pcr23_sha384: Option<String>,
 
     /// Expected base image for the signed measurement policy.
-    #[arg(long, value_name = "NAME:VERSION")]
+    #[arg(long, value_name = "PUBLISHER/NAME:VERSION")]
     pub base_image: Option<String>,
 
     /// Signed measurement pack JSON file or directory.
@@ -1142,6 +1148,75 @@ mod tests {
                 "my-aws/tool-node"
             ])
             .is_err());
+        }
+    }
+
+    #[test]
+    fn cloud_commands_accept_only_complete_trust_pack_inputs() {
+        let pairs = [
+            ["--collateral-trust-pack", "roots.atatp"],
+            ["--collateral-publisher-key", "root-key"],
+            ["--workload-trust-pack", "policy.atatp"],
+            ["--workload-publisher-key", "workload-key"],
+        ];
+        for command in [
+            "init vm example.atawl",
+            "configure vm --reset",
+            "diagnose vm",
+            "status vm --live --verify",
+            "status vm --live --verify --watch",
+            "unmeasured-data update vm --check",
+            "unmeasured-data status vm",
+            "unmeasured-data discard vm",
+            "session new vm",
+            "session status vm",
+            "disk unlock vm --disk data",
+            "verify-session vm",
+        ] {
+            let parse = |skip| {
+                let mut argv = vec!["cloud"];
+                argv.extend(command.split_whitespace());
+                for (i, pair) in pairs.iter().enumerate() {
+                    if skip != Some(i) {
+                        argv.extend(pair);
+                    }
+                }
+                TestCli::try_parse_from(argv)
+            };
+            let command = parse(None)
+                .unwrap_or_else(|err| panic!("{command}: {err}"))
+                .command;
+            let packs = match command {
+                CloudCommand::Init(a) => {
+                    let saved: SessionVerificationArgs =
+                        serde_json::from_value(serde_json::to_value(a).unwrap()).unwrap();
+                    saved.trust_pack
+                }
+                CloudCommand::Configure(a) => a.verification.trust_pack,
+                CloudCommand::Diagnose(a) => a.verification.trust_pack,
+                CloudCommand::Status(a) => a.verification.trust_pack,
+                CloudCommand::UnmeasuredData(UnmeasuredDataCommand::Update(a)) => {
+                    a.instance.verification.trust_pack
+                }
+                CloudCommand::UnmeasuredData(
+                    UnmeasuredDataCommand::Status(a) | UnmeasuredDataCommand::Discard(a),
+                ) => a.verification.trust_pack,
+                CloudCommand::Session(SessionCommand::New(a)) => a.verification.trust_pack,
+                CloudCommand::Session(SessionCommand::Status(a)) => a.verification.trust_pack,
+                CloudCommand::Disk(DiskCommand::Unlock(a)) => a.verification.trust_pack,
+                CloudCommand::VerifySession(a) => a.verification.trust_pack,
+                _ => panic!("unexpected command"),
+            };
+            assert_eq!(packs.workload_trust_pack, Some("policy.atatp".into()));
+            assert_eq!(packs.collateral_trust_pack, Some("roots.atatp".into()));
+            assert_eq!(
+                packs.workload_publisher_key.as_deref(),
+                Some("workload-key")
+            );
+            assert_eq!(packs.collateral_publisher_key.as_deref(), Some("root-key"));
+            for i in 0..pairs.len() {
+                assert!(parse(Some(i)).is_err());
+            }
         }
     }
 
@@ -1434,7 +1509,7 @@ mod tests {
             panic!("expected verify-session");
         };
         assert_eq!(
-            args.trust_pack.workload_trust_pack,
+            args.verification.trust_pack.workload_trust_pack,
             Some("workload.atatp".into())
         );
         for start in [4, 6, 8, 10] {

@@ -381,8 +381,6 @@ async fn azure(
         .subscription
         .as_deref()
         .ok_or_else(|| error("Azure subscription is required"))?;
-    // list-skus enumerates the regional SKU catalog before filtering the size.
-    // A successful live query can exceed one minute, so allow two minutes here.
     let data = query_with_timeout(
         r,
         "az",
@@ -401,7 +399,7 @@ async fn azure(
             "--output",
             "json",
         ],
-        Duration::from_secs(120),
+        crate::azure::capabilities::SKU_QUERY_TIMEOUT,
     )
     .await?;
     let sku = data

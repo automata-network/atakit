@@ -280,6 +280,7 @@ async fn resolve_portal_chain(
             .or(target.chain.as_deref())
             .map(str::to_string)
     };
+    super::trust_pack::check_chain(verification, chain_name.is_some())?;
     let init_chain = match chain_name.as_deref() {
         Some(name) => match config.chains.get(name) {
             Some(chain) => {
@@ -303,9 +304,8 @@ async fn resolve_portal_chain(
             None => bail!("chain '{name}' not found in [chains]"),
         },
         None if registration_is_off(target.registration.as_deref())
-            || (verification.no_chain
-                && (verification.measurements.is_some()
-                    || verification.trust_pack.collateral_trust_pack.is_some())) =>
+            || verification.trust_pack.collateral_trust_pack.is_some()
+            || (verification.no_chain && verification.measurements.is_some()) =>
         {
             synthesize_off_init_chain()
         }
@@ -325,19 +325,13 @@ pub(crate) struct PortalTlsOptions<'a> {
     pub(crate) attributes: Option<atakit_core::tee_attributes::AttributeRequirements>,
 }
 
-pub(crate) async fn verify_portal_tls_with_report(
+pub(super) async fn resolve_tls_mode(
     host: &str,
     status_port: u16,
     verification: &SessionVerificationArgs,
     env: &Env,
     init_chain: &InitChainConfig,
-    options: PortalTlsOptions<'_>,
-) -> Result<VerifiedPortalTls> {
-    let PortalTlsOptions {
-        report,
-        gcp_sev,
-        attributes,
-    } = options;
+) -> Result<atakit_attestation_client::PortalTlsVerificationMode> {
     let tls_mode = if let Some(source) = super::trust_pack::load(
         verification,
         atakit_attestation_client::chain_coordinates_configured(
@@ -403,6 +397,23 @@ pub(crate) async fn verify_portal_tls_with_report(
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))?
     };
+    Ok(tls_mode)
+}
+
+pub(crate) async fn verify_portal_tls_with_report(
+    host: &str,
+    status_port: u16,
+    verification: &SessionVerificationArgs,
+    env: &Env,
+    init_chain: &InitChainConfig,
+    options: PortalTlsOptions<'_>,
+) -> Result<VerifiedPortalTls> {
+    let PortalTlsOptions {
+        report,
+        gcp_sev,
+        attributes,
+    } = options;
+    let tls_mode = resolve_tls_mode(host, status_port, verification, env, init_chain).await?;
     let verified_tls = atakit_attestation_client::portal::tls::bootstrap_portal_tls_with_target(
         host,
         status_port,
@@ -511,6 +522,7 @@ async fn build_session_access(
         authority,
         portal.registration.as_deref(),
         workload_id.0,
+        Some(&portal.verified_tls),
     )
     .await?;
     let required_binding = required_binding_for_registration(portal.registration.as_deref());
@@ -565,6 +577,7 @@ async fn select_session_workload(
     authority: SessionAuthorityKind,
     registration: Option<&str>,
     workload_id: [u8; 32],
+    verified: Option<&VerifiedPortalTls>,
 ) -> Result<SessionWorkloadSelector> {
     let workload = if registration_is_off(registration) {
         if verification.trusted_workload_pcr23_sha256.is_some()
@@ -573,7 +586,7 @@ async fn select_session_workload(
             bail!("registration off verifies the saved .atawl archive; manual workload PCR overrides are not supported");
         }
         SessionWorkloadSelector::LocalArchivePolicy(
-            load_local_workload_policy(state, workload_id).await?,
+            load_local_workload_policy(state, workload_id, verified).await?,
         )
     } else if selects_workload_reference(authority) {
         SessionWorkloadSelector::Reference(atakit_cvm_types::AppRef::new(
@@ -598,7 +611,7 @@ async fn resolve_operator_workload_policy(
     workload_id: [u8; 32],
 ) -> Result<TrustedWorkloadSessionPolicy> {
     let Some((sha256, sha384)) = trusted_workload_pcr23(verification)? else {
-        return load_local_workload_policy(state, workload_id).await;
+        return load_local_workload_policy(state, workload_id, None).await;
     };
     Ok(TrustedWorkloadSessionPolicy {
         workload_id,
@@ -630,6 +643,7 @@ pub(super) fn trusted_workload_pcr23(
 async fn load_local_workload_policy(
     state: &DeployState,
     workload_id: [u8; 32],
+    verified: Option<&VerifiedPortalTls>,
 ) -> Result<TrustedWorkloadSessionPolicy> {
     let archive_path = Path::new(&state.archive_path);
     if archive_path.extension().and_then(|value| value.to_str()) != Some("atawl") {
@@ -668,6 +682,17 @@ async fn load_local_workload_policy(
         );
     }
 
+    if let Some(verified) = verified {
+        if verified.authority_kind() == Some(SessionAuthorityKind::Packs) {
+            let reference =
+                crate::commands::workload::measured_workload_ref(&inspection.manifest.meta)?;
+            anyhow::ensure!(
+                crate::commands::workload::compute_workload_id(&reference).0 == workload_id,
+                "workload archive publisher differs from the saved deployment"
+            );
+            super::trust_pack::check_workload_policy(verified, &inspection)?;
+        }
+    }
     Ok(TrustedWorkloadSessionPolicy {
         workload_id,
         pcr_specs256: vec![static_pcr23_policy(decode_hex_32(
@@ -1032,6 +1057,7 @@ mod tests {
                 authority,
                 Some("off"),
                 [0x33; 32],
+                None,
             )
             .await
             .unwrap();
@@ -1047,6 +1073,7 @@ mod tests {
                 SessionAuthorityKind::Chain,
                 registration,
                 [0x33; 32],
+                None,
             )
             .await
             .unwrap();
@@ -1059,7 +1086,8 @@ mod tests {
             &SessionVerificationArgs::default(),
             SessionAuthorityKind::Chain,
             Some("off"),
-            [0x33; 32]
+            [0x33; 32],
+            None,
         )
         .await
         .is_err());
@@ -1071,7 +1099,7 @@ mod tests {
         let (archive_path, archive_hash) = write_test_archive(dir.path());
         let state = deployed_state(archive_path, archive_hash);
 
-        let policy = load_local_workload_policy(&state, [0x33; 32])
+        let policy = load_local_workload_policy(&state, [0x33; 32], None)
             .await
             .unwrap();
         assert_eq!(policy.workload_id, [0x33; 32]);
@@ -1103,7 +1131,7 @@ mod tests {
 
         let mut mismatched = state;
         mismatched.archive_hash = "0x00".into();
-        assert!(load_local_workload_policy(&mismatched, [0x33; 32])
+        assert!(load_local_workload_policy(&mismatched, [0x33; 32], None)
             .await
             .unwrap_err()
             .to_string()

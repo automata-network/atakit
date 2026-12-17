@@ -97,10 +97,7 @@ pub async fn run(args: VerifySessionArgs, env: &Env, config: &Config) -> Result<
         &atakit_cloud::diagnose::DiagnosticRunner,
     )
     .await?;
-    let verification = SessionVerificationArgs {
-        trust_pack: args.trust_pack,
-        ..args.verification
-    };
+    let verification = args.verification;
     let mode = verification_mode(&verification, &subject, env, config).await?;
 
     eprintln!("Verify portal TLS and current session...");
@@ -197,8 +194,8 @@ fn check_report_inputs(
         Some(config),
         state,
         args.nvidia_collateral.as_deref(),
-        args.trust_pack.workload_trust_pack.as_deref(),
-        args.trust_pack.collateral_trust_pack.as_deref(),
+        verification.trust_pack.workload_trust_pack.as_deref(),
+        verification.trust_pack.collateral_trust_pack.as_deref(),
         verification.measurements.as_deref(),
         pack.as_ref().map(|paths| paths.0.as_path()),
         pack.as_ref().map(|paths| paths.1.as_path()),

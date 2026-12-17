@@ -107,12 +107,8 @@ pub enum DeployStep {
         region: String,
     },
     UploadImageAzure {
-        resource_group: String,
-        storage_account: String,
-        gallery_rg: String,
-        gallery: String,
-        image_definition: String,
-        image_version: String,
+        /// Original reference, before gallery name sanitization.
+        image_ref: String,
         source_path: Option<String>,
         certs_dir: Option<String>,
         cc_types: Vec<CcType>,
@@ -353,14 +349,14 @@ impl fmt::Display for DeployStep {
                 write!(f, "Create resource group '{name}'")
             }
             DeployStep::UploadImageAzure {
-                image_definition,
+                image_ref,
                 source_path,
                 ..
             } => {
                 if source_path.is_some() {
-                    write!(f, "Upload base image '{image_definition}'")
+                    write!(f, "Upload base image '{image_ref}'")
                 } else {
-                    write!(f, "Verify base image '{image_definition}'")
+                    write!(f, "Verify base image '{image_ref}'")
                 }
             }
             DeployStep::CreateInstanceAzure { instance_name, .. } => {

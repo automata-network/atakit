@@ -12,11 +12,21 @@ use crate::plan::{inject_ip_env, validate_startup_format, NetworkIdentity, Stora
 type Allowlists = BTreeMap<String, Vec<String>>;
 pub type ServiceEnvironments = BTreeMap<String, BTreeMap<String, String>>;
 
-/// Validate that a workload configuration meets Portal v0.4.0 format-17 and
+/// Validate that a workload configuration meets Portal format-18 and
 /// feature constraints supported by the emulator.
 pub fn validate_features(config: &WorkloadConfig) -> Result<()> {
     validate_startup_format(config.format)?;
+    config
+        .validate_container_settings()
+        .map_err(anyhow::Error::msg)?;
 
+    for slot in config.baby_container.iter().flat_map(|b| b.slots.values()) {
+        for mount in slot.storage.values() {
+            mount
+                .validate_access(config.format)
+                .map_err(anyhow::Error::msg)?;
+        }
+    }
     let nofile_policy = NofilePolicy::default();
     nofile_policy
         .resolve(config.workload.nofile)
@@ -231,6 +241,11 @@ pub(crate) fn native(
             storage.executable,
         )
         .with_context(|| format!("workload.storage.{name}"))?;
+        if storage.shared_dir.is_some() {
+            // Never replace a bounded tmpfs with a persistent directory.
+            eprintln!("warning: workload.storage.{name} is a shared-dir and only exists in containers. Use the generated Compose project.");
+            continue;
+        }
         if access.read_only() {
             eprintln!(
                 "warning: native emulator symlink for workload.storage.{name} ({}) cannot enforce read-only/noexec kernel mount flags; use Compose emulation for read-only storage enforcement",
@@ -321,8 +336,8 @@ mod tests {
     use atakit_core::storage_access::StorageAccess;
 
     fn config() -> WorkloadConfig {
-        toml::from_str(
-            "format=17\n[workload]\nname='app'\nversion='1'\nbase-image-mode='locked'\ngpu=false\nimage={build='.'}\nunmeasured-env-file='/runtime.env'\n[workload.environment]\nSHARED='measured'\n",
+        WorkloadConfig::load_from_str(
+            "format=18\n[workload]\nname='app'\nversion='1'\nbase-image-mode='locked'\ngpu=false\nimage={build='.'}\nunmeasured-env-file='/runtime.env'\n[workload.environment]\nSHARED='measured'\n",
         )
         .unwrap()
     }
@@ -333,6 +348,7 @@ mod tests {
         mount: &str,
     ) -> atakit_workload::config::ServiceStorageSection {
         atakit_workload::config::ServiceStorageSection {
+            shared_dir: None,
             disk: disk.into(),
             base_path: base.into(),
             mount_path: mount.into(),
@@ -552,14 +568,14 @@ mod tests {
     }
 
     #[test]
-    fn format_17_is_enforced_and_registry_images_are_allowed() {
+    fn format_18_is_enforced_and_registry_images_are_allowed() {
         let mut legacy = config();
-        legacy.format = 16;
+        legacy.format = 17;
         let err = validate_features(&legacy).unwrap_err().to_string();
-        assert!(err.contains("format 17"), "{err}");
+        assert!(err.contains("format 18"), "{err}");
 
-        let registry: WorkloadConfig = toml::from_str(
-            "format=17\n[workload]\nname='app'\nversion='1'\nbase-image-mode='locked'\ngpu=false\nimage='ghcr.io/example/app:1'\n",
+        let registry: WorkloadConfig = WorkloadConfig::load_from_str(
+            "format=18\n[workload]\nname='app'\nversion='1'\nbase-image-mode='locked'\ngpu=false\nimage='ghcr.io/example/app:1'\n",
         )
         .unwrap();
         assert!(validate_features(&registry).is_ok());
@@ -568,8 +584,8 @@ mod tests {
     #[test]
     fn ip_env_injects_network_identity_last_in_load_and_native() {
         let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
-        let mut cfg: WorkloadConfig = toml::from_str(
-            "format=17\n[workload]\nname='app'\nversion='1'\nbase-image-mode='locked'\ngpu=false\nimage='example:1'\nip-env=true\n[workload.environment]\nATAKIT_PUBLIC_IP='9.9.9.9'\nATAKIT_INTERNAL_IP='8.8.8.8'\nAPP_VAR='kept'\n[dependencies.side]\nimage='side:1'\ngpu=false\nip-env=true\n",
+        let mut cfg: WorkloadConfig = WorkloadConfig::load_from_str(
+            "format=18\n[workload]\nname='app'\nversion='1'\nbase-image-mode='locked'\ngpu=false\nimage='example:1'\nip-env=true\n[workload.environment]\nATAKIT_PUBLIC_IP='9.9.9.9'\nATAKIT_INTERNAL_IP='8.8.8.8'\nAPP_VAR='kept'\n[dependencies.side]\nimage='side:1'\ngpu=false\nip-env=true\n",
         )
         .unwrap();
         let snapshot = dir.path().join("snapshot/names.json");
@@ -608,12 +624,13 @@ mod tests {
     }
 
     #[test]
-    fn storage_access_read_only_is_accepted_and_legacy_read_only_rejected_in_format_17() {
+    fn storage_access_read_only_is_accepted_and_legacy_read_only_rejected_in_format_18() {
         let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let mut cfg = config();
         cfg.workload.storage.insert(
             "ro".into(),
             atakit_workload::config::ServiceStorageSection {
+                shared_dir: None,
                 disk: "disk-a".into(),
                 base_path: "/ro".into(),
                 mount_path: "/ro".into(),
@@ -637,6 +654,7 @@ mod tests {
         cfg.workload.storage.insert(
             "legacy".into(),
             atakit_workload::config::ServiceStorageSection {
+                shared_dir: None,
                 disk: "disk-b".into(),
                 base_path: "/old".into(),
                 mount_path: "/old".into(),

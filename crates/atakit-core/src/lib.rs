@@ -27,6 +27,7 @@ pub mod cpu;
 pub mod cpu_config;
 pub mod disk_config;
 pub mod gpu;
+pub mod memory;
 pub mod nofile;
 pub mod runtime_config;
 pub mod unmeasured_data;

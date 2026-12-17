@@ -175,7 +175,12 @@ fn resolve_from_packs(
     let mut provenance = TrustProvenance::default();
 
     for input in required_trust_inputs_for_request(request) {
-        if !input.is_satisfied_by(&anchors, request) {
+        // Also require a matching contributor when the request selects an
+        // exact root. An unrelated root cannot supply this input.
+        let Some(contributors) = source
+            .provenance_for(input, request)
+            .filter(|_| input.is_satisfied_by(&anchors, request))
+        else {
             return Err(PortalVerificationError::Config {
                 message: format!(
                     "trust-pack mode is missing {} for {}/{}; the configured collateral-trust \
@@ -185,8 +190,8 @@ fn resolve_from_packs(
                     request.tee
                 ),
             });
-        }
-        provenance.record(input.name(), source.provenance());
+        };
+        provenance.record(input.name(), contributors);
     }
 
     Ok((anchors, provenance))
@@ -334,6 +339,8 @@ mod tests {
 
     pub(super) fn aws_snp_request() -> CollateralRequest {
         let mut request = request("aws", "sev-snp");
+        request.amd_ark = None;
+        request.aws_nitro_root = None;
         request.amd_snp_cpuid = Some(0x0019_1101);
         request
     }
@@ -401,8 +408,14 @@ mod tests {
     /// the authority — not the operator, and not a registry.
     #[tokio::test]
     async fn a_complete_pack_set_resolves_with_pack_provenance() {
-        let request = aws_snp_request();
-        let (_, provenance) = packs().resolve(&request).await.expect("pack resolution");
+        let builder = packs();
+        let TrustSource::Packs(source) = &builder.source else {
+            unreachable!()
+        };
+        let mut request = aws_snp_request();
+        request.aws_nitro_root = Some(source.anchors().aws_nitro_roots[0].clone());
+        request.amd_ark = Some(source.anchors().amd_ark_roots[0].clone());
+        let (_, provenance) = builder.resolve(&request).await.expect("pack resolution");
 
         assert!(!provenance.inputs.is_empty());
         for (input, source) in &provenance.inputs {
@@ -411,6 +424,48 @@ mod tests {
             };
             assert_eq!(issuers, &["example-publisher".to_string()]);
             assert_eq!(digests.len(), 1, "the pack digest is what a pin names");
+        }
+    }
+
+    #[tokio::test]
+    async fn unmatched_root_cannot_resolve_with_empty_pack_sources() {
+        let mut request = aws_snp_request();
+        request.amd_ark = Some(vec![0x42; 16]);
+        let error = packs().resolve(&request).await.unwrap_err();
+        assert!(error.to_string().contains("amd-ark-root"), "{error}");
+    }
+
+    #[test]
+    fn pack_sources_select_the_requested_root_and_cpuid_independently() {
+        use crate::pack::{fixture::*, write::TrustPackBuilder, TrustPackKind::CollateralTrust};
+        let packs = [("milan", "0x191101"), ("other", "0x190f10")].map(|(name, cpuid)| {
+            let mut b = TrustPackBuilder::new(CollateralTrust, name, 1, NOT_BEFORE, NOT_AFTER);
+            b.insert(
+                format!("payload/roots/amd-ark-{name}.pem"),
+                certificate_pem(name),
+            )
+            .unwrap();
+            b.insert(
+                "payload/amd-snp-security-policy/policy.json",
+                amd_snp_policy_document(cpuid),
+            )
+            .unwrap();
+            round_trip(&b, CollateralTrust, &Publisher::new(0x51)).unwrap()
+        });
+        let source = PackTrustSource::new(packs.into(), vec![], Default::default()).unwrap();
+        let mut request = aws_snp_request();
+        request.amd_ark = Some(source.anchors().amd_ark_roots[1].clone());
+        for (input, expected) in [
+            (RequiredTrustInput::AmdArkRoot, "other"),
+            (RequiredTrustInput::AmdSnpSecurityPolicy, "milan"),
+        ] {
+            let TrustInputSource::Pack { issuers, digests } =
+                source.provenance_for(input, &request).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(issuers, [expected]);
+            assert_eq!(digests.len(), 1);
         }
     }
 

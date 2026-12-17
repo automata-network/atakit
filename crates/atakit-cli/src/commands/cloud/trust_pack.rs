@@ -10,6 +10,13 @@ use atakit_attestation_client::{
 use atakit_cloud::cli::SessionVerificationArgs;
 use automata_tee_workload_measurement::types::AppRef;
 
+pub(super) fn check_chain(args: &SessionVerificationArgs, has_chain: bool) -> Result<()> {
+    if has_chain && args.trust_pack.collateral_trust_pack.is_some() {
+        bail!("trust packs cannot be combined with a configured chain; remove the target/default chain and --chain (or pass --no-chain / set chain = \"\" on the target) to use trust-pack verification");
+    }
+    Ok(())
+}
+
 pub(super) fn load(
     args: &SessionVerificationArgs,
     has_chain: bool,
@@ -30,9 +37,7 @@ pub(super) fn load(
     ) else {
         bail!("trust-pack verification requires --collateral-trust-pack, --collateral-publisher-key, --workload-trust-pack and --workload-publisher-key");
     };
-    if has_chain {
-        bail!("trust packs cannot be combined with a configured chain; remove the target/default chain and --chain (or pass --no-chain / set chain = \"\" on the target) to use trust-pack verification");
-    }
+    check_chain(args, has_chain)?;
     if args.measurements.is_some()
         || !args.measurement_publisher_key.is_empty()
         || !args.gcp_ak_root_cert.is_empty()
@@ -113,4 +118,79 @@ pub(super) fn tls_mode(
         source,
         base_image_id,
     })
+}
+
+fn decode_fixed_hex<const N: usize>(value: &str, label: &str) -> Result<[u8; N]> {
+    let bytes = hex::decode(value.trim().trim_start_matches("0x"))
+        .with_context(|| format!("invalid {label} hex"))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{label} must be {N} bytes"))
+}
+
+/// Check the exact archive before sending an initialization request.
+pub(super) fn check_initialization(
+    verified: &atakit_cloud::init::VerifiedPortalTls,
+    state: &atakit_cloud::state::DeployState,
+) -> Result<()> {
+    if verified.authority_kind() == Some(atakit_attestation_client::SessionAuthorityKind::Packs) {
+        let archive =
+            super::disk::saved_archive(Path::new(&state.archive_path), &state.archive_hash)?;
+        check_workload_policy(verified, &archive)?;
+    }
+    Ok(())
+}
+
+fn manifest_measurements(
+    inspected: &atakit_workload::InspectResult,
+) -> Result<(
+    atakit_cvm_types::AppRef,
+    atakit_attestation_client::WorkloadManifestMeasurements<'_>,
+)> {
+    let publisher =
+        decode_fixed_hex::<32>(&inspected.manifest.meta.publisher, "workload publisher")?;
+    let expected_workload = atakit_cvm_types::AppRef::new(
+        publisher,
+        inspected.manifest.meta.name.clone(),
+        inspected.manifest.meta.version.clone(),
+    );
+    let pcr23_sha256 = decode_fixed_hex::<32>(&inspected.pcr23_sha256, "workload PCR23 SHA-256")?;
+    let pcr23_sha384 = decode_fixed_hex::<48>(&inspected.pcr23_sha384, "workload PCR23 SHA-384")?;
+    let manifest_sha256 = decode_fixed_hex::<32>(&inspected.sha256, "workload manifest SHA-256")?;
+    let manifest_sha384 = decode_fixed_hex::<48>(&inspected.sha384, "workload manifest SHA-384")?;
+    Ok((
+        expected_workload,
+        atakit_attestation_client::WorkloadManifestMeasurements {
+            pcr23_sha256,
+            pcr23_sha384,
+            manifest_sha256,
+            manifest_sha384,
+            attributes: &inspected.manifest.config.attributes,
+        },
+    ))
+}
+
+pub(super) fn preflight(
+    source: &PackTrustSource,
+    inspected: &atakit_workload::InspectResult,
+) -> Result<()> {
+    let (workload, measurements) = manifest_measurements(inspected)?;
+    measurements.validate_pack(source, &workload)?;
+    Ok(())
+}
+
+pub(super) fn check_workload_policy(
+    verified: &atakit_cloud::init::VerifiedPortalTls,
+    inspected: &atakit_workload::InspectResult,
+) -> Result<()> {
+    let (workload, measurements) = manifest_measurements(inspected)?;
+    verified.enforce_packed_workload_policy(
+        &workload,
+        measurements.pcr23_sha256,
+        measurements.pcr23_sha384,
+        measurements.manifest_sha256,
+        measurements.manifest_sha384,
+        measurements.attributes,
+    )?;
+    Ok(())
 }

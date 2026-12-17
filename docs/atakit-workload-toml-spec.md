@@ -2,18 +2,159 @@
 
 One file per workload per directory. Defines everything: workload metadata, its container, dependencies, and storage.
 
-**automata-linux v0.3.7 requires `format = 16` for every workload. Use CLI 0.7.7.** Formats
-14 and 15 are rejected at initial startup and after reboot, even without CPU
-settings. New workload templates use format 16. Changing a published workload
-changes its measured manifest and requires a new workload version and policy.
-The older v0.3.5 image requires format 15.
+**Use `format = 18` with the Automata Linux v0.4.2 Portal and emulator.**
+Both require format 18 at startup, including after reboot. The released
+Automata Linux v0.4.1 images require format 17. The examples labelled 16
+target older images. Use the same format as your target image.
 
-## Storage access lists (format 16; introduced in format 14)
+## Baby container networking
 
-Format 16 uses explicit access lists instead of `read-only` / `read_only`,
-`executable`, and baby `permissions`. These lists were introduced in format 14.
-Use format 16 for the current image; the historical format rules below do not
-widen v0.3.7 startup support.
+In format 18 each slot selects one network mode for all its instances.
+Omitting `network` in TOML selects `"parent"`. Portal and the emulator
+read the measured choice on every launch, including replacement and recovery.
+
+| Slot setting | What each instance can reach |
+|---|---|
+| `network = "parent"` | Shares the network of the service named by `parent-service`, including its localhost, ports, routes and firewall rules. |
+| `network = "none"` | Gets its own loopback interface only. No direct connection to the parent, siblings, workload network or internet. |
+| `network = "workload"` | Gets its own IP and localhost on the same network as the workload services. Can contact services, other instances and destinations reachable through that network. |
+
+For example, set `network = "workload"` in the `worker` slot below
+and create an instance with `"instance_id": "alice"`. Services can reach
+it at `alice.worker.baby.dns.podman` on Automata Linux. Listen on the
+network interface to accept connections. Portal publishes no new host port.
+The parent's localhost and local firewall rules do not apply to the worker.
+
+Only `workload` requires the slot name and instance ID to be DNS labels.
+Use 1–63 lowercase ASCII letters, digits or hyphens. Start and end with
+a letter or digit. Portal generates `baby-<sequence>` if the caller omits
+the ID. Reserve names ending in `.<slot>.baby` and
+`.<slot>.baby.dns.podman` for instances. Use the full name on Automata
+Linux. A missing short name can reach upstream DNS. Resolve again after
+a replacement. The IP can change. A name alone does not prove identity.
+
+The parent still manages the slot. A grant for a filesystem Unix socket
+can provide two-way communication even with `network = "none"`. For example,
+the parent creates `/run/exchange/input.sock` and the worker connects to it.
+
+```toml
+format = 18
+
+[workload]
+name = "private-compute"
+version = "v1"
+image = { file = "parent.tar" }
+base-image-mode = "blacklist"
+atakit-portal = true
+
+[shared-dirs.exchange]
+size = "1MB"
+
+[workload.storage.exchange]
+shared-dir = "exchange"
+mount-path = "/run/exchange"
+access = ["read", "write"]
+
+[baby-container]
+enabled = true
+max-instances = 1
+
+[baby-container.slots.worker]
+parent-service = "private-compute"
+network = "none"
+
+[baby-container.slots.worker.storage.exchange]
+shared-dir = "exchange"
+mount-path = "/run/exchange"
+access = ["read"]
+parent-access = ["read", "write"]
+```
+
+Set socket permissions for the shared group. A directory is optional.
+All instances with the same directory grant see the same paths. Use
+separate grants for private channels. `ip-env = true` supplies VM address
+strings in all modes. It grants no connectivity. No mode grants
+network administration or shares the parent's private `/dev/shm`.
+Earlier development images may ignore the new field. Require a matching
+base image measurement before relying on isolation.
+
+## Shared memory and temporary directories
+
+Format 18 adds two independent limits. Both take a quoted positive whole
+number followed immediately by `MB` or `GB`. Units are binary. `1MB` is
+1,048,576 bytes. `1GB` and `1024MB` have the same measured value. The range
+is `1MB` through `128GB` inclusive, per mount. Zero, signs, spaces, fractions,
+unknown suffixes, overflow and larger values fail validation.
+
+| Setting | Applies to | If omitted |
+|---|---|---|
+| `shm-size` | The private `/dev/shm` of the main container, a dependency or each instance of a baby slot | `64MB` per container |
+| `[shared-dirs.<name>].size` | One temporary filesystem for all mounts of that name in this workload | Required for each declared directory |
+
+```toml
+format = 18
+
+[workload]
+name = "confidential-prover"
+version = "v1"
+image = "prover:latest"
+base-image-mode = "blacklist"
+shm-size = "256MB"
+
+[dependencies.worker]
+image = "worker:latest"
+gpu = true
+shm-size = "4GB"
+
+[shared-dirs.rpc]
+size = "1MB"
+
+[workload.storage.client]
+shared-dir = "rpc"
+mount-path = "/run/client"
+access = ["read"]
+
+[dependencies.worker.storage.listener]
+shared-dir = "rpc"
+mount-path = "/run/server"
+access = ["read", "write"]
+```
+
+The worker can bind `/run/server/v.sock`. The main container reaches that
+socket at `/run/client/v.sock` if Unix permissions allow it. A read-only
+mount prevents pathname changes and still allows two-way socket traffic.
+The size limits files in the directory, without limiting socket traffic.
+
+- Use the existing `storage` tables on the workload, dependency or baby slot.
+  Each entry selects either `disk` with `base-path`, or `shared-dir`.
+  A shared entry mounts the whole named directory. Omit `disk`, `base-path`,
+  `scope` and `retention`. Supply `mount-path` and `access`. Only `["read"]`
+  and `["read", "write"]` are allowed. The same restriction applies to a
+  nonempty baby `parent-access`. Portal applies `noexec,nosuid,nodev`.
+- Directory names use ASCII letters, digits, `_` and `-`, with no leading
+  hyphen and a length of 1 to 255 bytes. Declare every referenced name.
+  Storage labels are local to the container. Use absolute destinations
+  without `..`, NUL, `:` or `,`. Each container needs distinct mount destinations.
+  Disk mounts may nest. A `shared-dir` mount cannot contain another storage
+  mount or sit beneath one. No storage destination may overlap `/dev/shm`,
+  `/atakit-portal` or `/run/atakit-portal.sock`. For writable baby container
+  roots, Portal mounts `/tmp` itself. A child path such as `/tmp/jobs` is valid.
+- A declaration alone grants no access. Babies inherit no mount from a
+  parent. Set `shm-size` under `[baby-container.slots.<name>]` to set each
+  instance's private capacity. All instances of a slot with a `shared-dir`
+  grant see the same directory. If their parent mounts that name too, the
+  slot's `parent-access` must allow every right on the parent's own mount.
+  The default is `[]`. Callers cannot override grants or sizes at creation.
+- Plan for concurrent use. For two instances of a slot with `1GB` each
+  and one `1MB` directory shared by both, allow up to 2049 MiB for these
+  three filesystems, plus process memory and system overhead.
+  See [compiled values](atawl-archive-spec.md#format-18-memory-fields).
+
+## Storage access lists (introduced in format 14)
+
+Formats 14 and later use explicit access lists in place of `read-only`,
+`read_only`, `executable` and baby `permissions`. Only disk-backed mounts
+can grant execution.
 
 ```toml
 format = 16
@@ -222,7 +363,7 @@ Five required fields. Everything else defaults: no ports, no mounts, no dependen
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `format` | integer | yes | Source schema version. Use `16` for automata-linux v0.3.7. Format 16 retains storage access lists and signed baby logging access, and adds CPU policies and open-file limits. Older source formats are for older images only. |
+| `format` | integer | yes | Use `18` for the v0.4.2 Portal. Format 17 introduced `gpu`. Format 18 adds `shm-size`, `shared-dirs` and baby slot `network`. |
 
 Top-level field, not inside any table. Incremented on breaking schema changes.
 
@@ -478,7 +619,7 @@ All three default to `false`. `workload-logs` remains a boolean opt-in.
 
 **`[workload.storage.<label>]`** - Persistent storage mounts
 
-For format 14, use the required `access` field described above. The following fields describe formats through 13.
+For format 14 and later use `access`. For temporary mounts see [shared directories](#shared-memory-and-temporary-directories). The following disk example and fields describe formats through 13.
 
 Mounts a declared disk, or a subpath of a declared disk, into the workload container. The label is local to the service and must be a stable identifier.
 
@@ -668,6 +809,7 @@ and are committed into `manifest.json`.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
+| `network` | string | `"parent"` | Format 18 only. Choose [`"parent"`, `"none"` or `"workload"`](#baby-container-networking). |
 | `parent-service` | string | required | Workload service that owns this slot and whose portal UDS may operate it. |
 | `gid-group` | string | parent service `gid-group` | Shared GID group used for baby storage permissions. |
 | `image-selection` | string | `"single"` | `"single"` means at most one active image can be staged and `create` may omit `image_id`; `"multiple"` means many images can be staged and `create` must name `image_id`. |
@@ -704,8 +846,9 @@ run by canonical image ID.
 
 #### `[baby-container.slots.<slot>.storage.<name>]`
 
-Declares persistent or session storage mounted into baby containers. Storage is
-backed by `[disks.<name>]` entries; callers never provide host paths.
+For temporary mounts in format 18 see [shared directories](#shared-memory-and-temporary-directories).
+For disk mounts use `access` and `parent-access` in format 14 and later.
+The following disk permissions example and table describe formats through 13.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
@@ -759,7 +902,7 @@ These compose features are intentionally excluded. The CVM runtime controls thes
 | `security_opt` | CVM manages security policies |
 | `user` | CVM controls container user |
 | `read_only` | Controlled via mount sections above |
-| `shm_size` / `tmpfs` | CVM manages memory mounts |
+| `shm_size` / `tmpfs` | Use format 18 `shm-size` and `shared-dirs`. Raw mount options are unsupported. |
 | `sysctls` | No kernel parameter tuning |
 | `ulimits` | Generic limits are unsupported; use the format-16 `nofile` field below |
 
@@ -769,7 +912,7 @@ These compose features are intentionally excluded. The CVM runtime controls thes
 
 ### Format
 
-- The source parser supports formats `2` through `16`; `16` is current. Use `format = 16` for v0.3.7. The generic compiled-manifest parser reads formats 11–16, but the v0.3.7 Portal startup gate accepts only 16. Format 1 is rejected.
+- Source formats 2 through 18 can be read. The compiled manifest reader supports 11 through 18. This Portal starts only format 18.
 - Legacy fields (`cvm_agent`, `[signing]`, old encryption `{enable, key_security}`) are detected and rejected with specific migration hints.
 
 ### Workload
@@ -1044,7 +1187,7 @@ measured `config.attributes` field and are not accepted by the portal.
 | Format 5 | Format 6 |
 |---|---|
 | No workload-level attribute policy | Optional `[workload.attributes]` table |
-| No `config.attributes` field | Always emits `config.attributes`, using `{}` when empty |
+| No `config.attributes` field | Always emits `config.attributes`. The v0.3.9 builder writes the five default platform names when the source omits the platform allowlist or supplies `[]`. |
 | Debug, migration, and TCB states used fixed acceptance rules | Verified states are checked against base-image declarations and workload requirements |
 
 ### From format 1 to format 2
@@ -1135,7 +1278,7 @@ behavior, baby selection, and image requirements.
 
 ## Open-file and socket limits
 
-Format 16 accepts optional `nofile` on `[workload]`, each `[dependencies.<name>]`,
+Formats 16 and later accept optional `nofile` on `[workload]`, each `[dependencies.<name>]`,
 and each `[baby-container.slots.<name>]`. This positive integer sets **both**
 soft and hard `RLIMIT_NOFILE` for that container's processes, including sockets.
 Each scope is independent. Babies use their signed slot's setting; the baby

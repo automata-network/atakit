@@ -36,8 +36,7 @@ pub const TRUST_PACK_FORMAT: u32 = 1;
 
 /// Wall-clock seconds, for re-checking a pack's validity window.
 ///
-/// A pack that was valid when it was read is not necessarily valid now, and a
-/// daemon holds its packs for as long as it runs.
+/// A pack may expire while verification is in progress.
 pub(crate) fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -181,6 +180,25 @@ pub struct ArchiveLimits {
     pub max_entries: usize,
     pub max_total_bytes: u64,
     pub max_compression_ratio: u64,
+}
+
+impl ArchiveLimits {
+    fn check_compression_ratio(
+        &self,
+        expanded: u64,
+        compressed: u64,
+    ) -> Result<(), TrustPackError> {
+        // Round upward so even a single byte over the ratio is rejected.
+        let actual = expanded.div_ceil(compressed.max(1));
+        if actual > self.max_compression_ratio {
+            return Err(TrustPackError::LimitExceeded {
+                limit: "compression ratio",
+                allowed: self.max_compression_ratio,
+                actual,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Default for ArchiveLimits {

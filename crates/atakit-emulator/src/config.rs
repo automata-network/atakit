@@ -12,6 +12,11 @@ use sha2::{Digest, Sha256};
 
 const WORKLOAD_CONFIG: &str = "atakit-workload.toml";
 
+// Checkpoints written before hardfork selection always ran on Osaka.
+fn legacy_hardfork() -> String {
+    "osaka".into()
+}
+
 /// Compute a private default runtime directory outside the working directory /
 /// container build context (`<data_dir>/emulator/<sha256(cwd)[..12]>`).
 pub fn default_runtime_dir(data_dir: &Path, cwd: &Path) -> Result<PathBuf> {
@@ -33,6 +38,8 @@ pub struct LaunchConfig {
     pub fork_url: String,
     pub fork_block: Option<u64>,
     pub anvil_port: u16,
+    #[serde(default = "legacy_hardfork")]
+    pub hardfork: String,
     pub runtime_dir: PathBuf,
     pub foreground: bool,
     pub owner_key: Option<String>,
@@ -63,6 +70,7 @@ pub struct EmulatorFileConfig {
     pub fork_url: Option<String>,
     pub fork_block: Option<u64>,
     pub anvil_port: Option<u16>,
+    pub hardfork: Option<String>,
     pub runtime_dir: Option<PathBuf>,
     pub foreground: Option<bool>,
     pub owner_key: Option<String>,
@@ -276,6 +284,11 @@ pub fn resolve_up_with_default_runtime(
             .unwrap_or_else(|| "http://127.0.0.1:8545".into()),
         fork_block: args.fork_block.or(file.fork_block),
         anvil_port: args.anvil_port.or(file.anvil_port).unwrap_or(8546),
+        hardfork: args
+            .hardfork
+            .clone()
+            .or(file.hardfork)
+            .unwrap_or_else(|| crate::hardfork::AUTO.into()),
         runtime_dir,
         foreground: args.foreground.or(file.foreground).unwrap_or(false),
         owner_key: effective_shared_owner,
@@ -331,6 +344,7 @@ fn empty_file() -> EmulatorFileConfig {
         fork_url: None,
         fork_block: None,
         anvil_port: None,
+        hardfork: None,
         runtime_dir: None,
         foreground: None,
         owner_key: None,

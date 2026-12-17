@@ -199,7 +199,7 @@ pub(super) fn resolve_for_manifest(
 }
 
 pub async fn run(args: ConfigureArgs, env: &Env, config: &Config) -> Result<()> {
-    let access = super::session_access::resolve_portal_access(
+    let access = super::session_access::resolve_portal_target(
         &args.instance,
         args.target.as_deref(),
         &args.verification,
@@ -208,9 +208,6 @@ pub async fn run(args: ConfigureArgs, env: &Env, config: &Config) -> Result<()> 
         true,
     )
     .await?;
-    if access.verified_tls.manual_override().is_some() {
-        bail!("runtime configuration requires verified TLS without a manual override");
-    }
     let target = config
         .cloud
         .targets
@@ -232,14 +229,6 @@ pub async fn run(args: ConfigureArgs, env: &Env, config: &Config) -> Result<()> 
     } else {
         file.thp(&config.cloud.defaults.runtime, &target.runtime)
     };
-    let key_name = args
-        .owner_key
-        .as_deref()
-        .or((!access.state.init_env.owner_key.is_empty())
-            .then_some(access.state.init_env.owner_key.as_str()))
-        .or(target.owner_key.as_deref())
-        .context("configure a provisioned owner key or use --owner-key")?;
-    let key = super::disk::resolve_owner_key(key_name, config)?;
     let archive = std::path::Path::new(&access.state.archive_path);
     let (inspected, archive_hash, _) = super::inspect_workload_archive_snapshot(archive)?;
     let actual = hex::encode(archive_hash);
@@ -248,7 +237,17 @@ pub async fn run(args: ConfigureArgs, env: &Env, config: &Config) -> Result<()> 
     {
         bail!("local workload archive differs from saved deployment");
     }
-    super::disk::check_gcp_delivery(&access.verified_tls, &inspected.manifest.config.attributes)?;
+    let packed = args.verification.trust_pack.collateral_trust_pack.is_some();
+    let verified_tls = access
+        .verify_tls(&args.verification, env, packed.then_some(&inspected))
+        .await?;
+    if verified_tls.manual_override().is_some() {
+        bail!("runtime configuration requires verified TLS without a manual override");
+    }
+    if packed {
+        super::trust_pack::check_workload_policy(&verified_tls, &inspected)?;
+    }
+    super::disk::check_gcp_delivery(&verified_tls, &inspected.manifest.config.attributes)?;
     let manifest_hash = inspected
         .manifest_hash
         .strip_prefix("sha256:")
@@ -263,13 +262,21 @@ pub async fn run(args: ConfigureArgs, env: &Env, config: &Config) -> Result<()> 
         &config.alias,
     )?
     .workload_id();
+    if packed {
+        let measured = crate::commands::workload::measured_workload_ref(&inspected.manifest.meta)?;
+        let id = crate::commands::workload::compute_workload_id(&measured);
+        anyhow::ensure!(
+            atakit_workload::hex_equal(&format!("{id:#x}"), &expected),
+            "workload archive does not match the selected deployment"
+        );
+    }
     let host = if access.host.contains(':') {
         format!("[{}]", access.host)
     } else {
         access.host.clone()
     };
     let base = format!("https://{host}:{}", access.status_port);
-    let client = access.verified_tls.transport();
+    let client = verified_tls.transport();
     let status = super::disk::read_json(
         client
             .get(format!("{base}/status"))
@@ -287,6 +294,14 @@ pub async fn run(args: ConfigureArgs, env: &Env, config: &Config) -> Result<()> 
     if status["state"] != "Failed" {
         super::disk::check_inspected_workload_measurement(client, &base, &inspected).await?;
     }
+    let key_name = args
+        .owner_key
+        .as_deref()
+        .or((!access.state.init_env.owner_key.is_empty())
+            .then_some(access.state.init_env.owner_key.as_str()))
+        .or(target.owner_key.as_deref())
+        .context("configure a provisioned owner key or use --owner-key")?;
+    let key = super::disk::resolve_owner_key(key_name, config)?;
     let challenge = read_cpu_response(
         client
             .get(format!("{base}/runtime-config/challenge"))
@@ -325,7 +340,7 @@ pub async fn run(args: ConfigureArgs, env: &Env, config: &Config) -> Result<()> 
         request["thp"] = serde_json::to_value(thp)?;
     }
     let body = serde_json::to_vec(&request)?;
-    let tls = hex::encode(access.verified_tls.identity().cert_sha256);
+    let tls = hex::encode(verified_tls.identity().cert_sha256);
     let (signature, recovery) =
         key.sign_prehash_recoverable(&atakit_core::cpu_config::request_digest(&tls, nonce, &body))?;
     let mut signature = signature.to_bytes().to_vec();

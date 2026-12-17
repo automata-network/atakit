@@ -249,8 +249,11 @@ All keys use a unified `KeyConfig` shape: `mode` (self_generated | provisioned),
 Use `GET /disks/{name}/unlock` for a fresh challenge and owner-signed `POST /disks/{name}/unlock` to submit one passphrase. Both use the persistent HTTPS listener on port 2024. `/status.disks` reports each disk separately. See [Disk unlock](disk-unlock-spec.md) for the signing format, states, and reboot workflow.
 
 - `owner_operations.op_expiry_seconds`: seconds. Default validity window for
-  owner-key-signed contract operations. It is not a session lifetime; that is
-  controlled by workload `sessionTtl` policy.
+  owner-key-signed contract operations. For automatic registration, Portal
+  starts this window immediately before signing, after generating proofs.
+  TPM retries remain bounded during preparation. Portal keeps the original
+  deadline for caller-authorized session operations. The workload's
+  `sessionTtl` controls the registered session lifetime.
 
 - `owner_key`: signs `registerSession` authorization messages on-chain. The owner fingerprint is also bound into the TPM quote nonce. Always provisioned by the operator.
 - `gas_wallet`: the relayer key that signs the on-chain transaction and pays gas.

@@ -4,6 +4,7 @@
 //! the code produces rather than what a fixture author believed it produced.
 //! The two are different exactly where a format bug lives.
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use k256::ecdsa::signature::Signer;
 use k256::ecdsa::{Signature, SigningKey};
 use rcgen::{
@@ -421,9 +422,9 @@ pub fn tdx_dcap_document_with_fmspc(fmspc: &str) -> Vec<u8> {
             "rootCaCrlDer": "",
             "pckCrlDer": "",
             "issuerChainDer": [],
-            "tcbInfoSignedJson": r#"{"tcbInfo":{"nextUpdate":"2027-01-01T00:00:00Z"}}"#,
+            "tcbInfoSignedJson": URL_SAFE_NO_PAD.encode(r#"{"tcbInfo":{"nextUpdate":"2027-01-01T00:00:00Z"}}"#),
             "qeIdentitySignedJson":
-                r#"{"enclaveIdentity":{"nextUpdate":"2027-02-01T00:00:00Z"}}"#,
+                URL_SAFE_NO_PAD.encode(r#"{"enclaveIdentity":{"nextUpdate":"2027-02-01T00:00:00Z"}}"#),
         },
     }))
     .expect("collateral document")

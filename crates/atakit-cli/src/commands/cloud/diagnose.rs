@@ -344,41 +344,50 @@ pub(super) async fn collect(
                 .registration
                 .unwrap_or_else(|| "required".into())
         });
-    let registration = recorded_registration
-        .clone()
-        .or_else(|| target.and_then(|t| t.registration.clone()));
+    let registration = effective_registration(recorded_registration.as_deref(), target);
     let saved_base_image = state.base_image_ref.as_deref().filter(|s| !s.is_empty());
     if args.verification.base_image.is_none() {
         args.verification.base_image = saved_base_image.map(str::to_string);
     }
-    let init_chain = timed(&mut report, "Verification trust", args.check_timeout, async {
-        match chain_name.as_deref() {
-            Some(name) => {
-                let chain = config
-                    .chains
-                    .get(name)
-                    .context("selected chain is missing from configuration")?;
-                if args.verification.measurements.is_some() || chain.base_image_registry.is_some() {
-                    Ok(
-                        session_access::verification_chain_without_registry_derivation(
-                            chain,
-                            registration.as_deref(),
-                        ),
-                    )
-                } else {
-                    super::init_chain_from_config(name, chain, registration.as_deref(), None).await
+    let using_packs = args.verification.trust_pack.collateral_trust_pack.is_some();
+    let init_chain = timed(
+        &mut report,
+        "Verification trust",
+        args.check_timeout,
+        async {
+            super::trust_pack::check_chain(&args.verification, chain_name.is_some())?;
+            match chain_name.as_deref() {
+                Some(name) => {
+                    let chain = config
+                        .chains
+                        .get(name)
+                        .context("selected chain is missing from configuration")?;
+                    if args.verification.measurements.is_some()
+                        || chain.base_image_registry.is_some()
+                    {
+                        Ok(
+                            session_access::verification_chain_without_registry_derivation(
+                                chain,
+                                registration.as_deref(),
+                            ),
+                        )
+                    } else {
+                        super::init_chain_from_config(name, chain, registration.as_deref(), None)
+                            .await
+                    }
+                }
+                None if args.verification.measurements.is_some()
+                    || using_packs
+                    || registration.as_deref() == Some("off") =>
+                {
+                    Ok(super::synthesize_off_init_chain())
+                }
+                None => {
+                    bail!("provide --chain, signed trust packs or explicit verification inputs")
                 }
             }
-            None if args.verification.measurements.is_some()
-                || registration.as_deref() == Some("off") =>
-            {
-                Ok(super::synthesize_off_init_chain())
-            }
-            None => {
-                bail!("no configured trust source; provide --chain or explicit verification inputs")
-            }
-        }
-    })
+        },
+    )
     .await;
     let init_chain = match init_chain {
         Ok(chain) => chain,
@@ -397,14 +406,18 @@ pub(super) async fn collect(
                     "trusted verification inputs unavailable",
                 );
             }
-            report.next.push("Select a configured --chain or supply the explicit trust options from cloud verify-session.".into());
+            report.next.push("Select one trust source. Use --no-chain with signed trust packs or explicit verification inputs to ignore a configured chain.".into());
             return Ok(report);
         }
     };
     report.add(
         "Verification trust",
         Outcome::Pass,
-        chain_name.as_deref().unwrap_or("explicit trust inputs"),
+        chain_name.as_deref().unwrap_or(if using_packs {
+            "signed trust packs"
+        } else {
+            "explicit trust inputs"
+        }),
     );
     if progress {
         eprintln!("Verifying portal TLS...");
@@ -493,13 +506,13 @@ pub(super) async fn collect(
         claims(&status, true),
     );
     report.status = Some(status.clone());
-    compare_claims(&mut report, &state, config, &status);
-    compare_value(
+    compare_claims(
         &mut report,
-        "Saved registration",
+        &state,
+        config,
         recorded_registration.as_deref(),
-        status["chain"]["registration"].as_str(),
-        false,
+        super::registration_is_off(registration.as_deref()),
+        &status,
     );
     inspect_status(
         &mut report,
@@ -599,7 +612,23 @@ fn claims(status: &Value, verified: bool) -> String {
     )
 }
 
-fn compare_claims(report: &mut Report, state: &DeployState, config: &Config, status: &Value) {
+fn effective_registration(
+    recorded: Option<&str>,
+    target: Option<&atakit_cloud::CloudTarget>,
+) -> Option<String> {
+    recorded
+        .map(str::to_owned)
+        .or_else(|| target.and_then(|t| t.registration.clone()))
+}
+
+fn compare_claims(
+    report: &mut Report,
+    state: &DeployState,
+    config: &Config,
+    recorded_registration: Option<&str>,
+    registration_off: bool,
+    status: &Value,
+) {
     compare_value(
         report,
         "Saved image",
@@ -607,26 +636,50 @@ fn compare_claims(report: &mut Report, state: &DeployState, config: &Config, sta
         status["base_image_ref"].as_str(),
         false,
     );
+    // With registration off the saved chain supplies verification data,
+    // while Portal binds the session locally with chain ID zero.
     let saved_chain = config.chains.get(&state.init_env.chain);
+    let expected_id = if registration_off {
+        Some(0)
+    } else {
+        saved_chain.and_then(|c| c.chain_id)
+    };
     compare_value(
         report,
         "Saved chain ID",
-        saved_chain
-            .and_then(|c| c.chain_id)
-            .map(|n| n.to_string())
-            .as_deref(),
+        expected_id.map(|n| n.to_string()).as_deref(),
         status["chain"]["chain_id"]
             .as_u64()
             .map(|n| n.to_string())
             .as_deref(),
         false,
     );
+    let registry = status["chain"]["registry_address"].as_str();
+    if registration_off {
+        if registry.is_some_and(|address| !address.is_empty()) {
+            report.add(
+                "Saved registry",
+                Outcome::Fail,
+                "portal reported a registry with registration off",
+            );
+        } else {
+            report.add("Saved registry", Outcome::NotChecked, "registration is off");
+        }
+    } else {
+        compare_value(
+            report,
+            "Saved registry",
+            saved_chain.map(|c| c.session_registry.as_str()),
+            registry,
+            true,
+        );
+    }
     compare_value(
         report,
-        "Saved registry",
-        saved_chain.map(|c| c.session_registry.as_str()),
-        status["chain"]["registry_address"].as_str(),
-        true,
+        "Saved registration",
+        recorded_registration,
+        status["chain"]["registration"].as_str(),
+        false,
     );
 }
 

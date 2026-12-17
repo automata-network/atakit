@@ -94,11 +94,7 @@ impl TrustPack {
 
     /// Re-check the validity window.
     ///
-    /// Reading a pack checks it once, which is enough for a command that exits
-    /// but not for a daemon: `atakit-verifierd` loads its packs at startup and
-    /// then runs, so a pack validated at load would otherwise keep answering
-    /// verifications indefinitely past `not_after`. Every verification calls
-    /// this, so expiry bounds the verification rather than the process.
+    /// A pack can expire between selection and completion of verification.
     pub fn ensure_valid_at(&self, now_unix: u64) -> Result<(), TrustPackError> {
         if now_unix < self.index.not_before || now_unix >= self.index.not_after {
             return Err(TrustPackError::OutsideValidity {
@@ -146,10 +142,35 @@ pub fn read_trust_pack(
     archive: &[u8],
     options: &TrustPackReadOptions,
 ) -> Result<TrustPack, TrustPackError> {
-    // Step 1: decompress within limits.
-    let tar = decompress(archive, &options.limits)?;
+    let mut remaining = options.limits;
+    read_trust_pack_with_budget(archive, options, &mut remaining)
+}
 
-    read_trust_pack_tar(&tar, options)
+/// Consume a shared decompression and entry budget across a set of signed
+/// archives. Enforce the stricter limit from each argument. Only total bytes
+/// and entry count are consumed. The entry size and ratio apply to each archive.
+pub fn read_trust_pack_with_budget(
+    archive: &[u8],
+    options: &TrustPackReadOptions,
+    remaining: &mut ArchiveLimits,
+) -> Result<TrustPack, TrustPackError> {
+    let mut bounded = options.clone();
+    bounded.limits.max_total_bytes = remaining
+        .max_total_bytes
+        .min(options.limits.max_total_bytes);
+    bounded.limits.max_entries = remaining.max_entries.min(options.limits.max_entries);
+    bounded.limits.max_entry_bytes = remaining
+        .max_entry_bytes
+        .min(options.limits.max_entry_bytes);
+    bounded.limits.max_compression_ratio = remaining
+        .max_compression_ratio
+        .min(options.limits.max_compression_ratio);
+    let tar = decompress(archive, &bounded.limits)?;
+    let pack = read_trust_pack_tar(&tar, &bounded)?;
+    remaining.max_total_bytes -= tar.len() as u64;
+    // The reader removes only trust-pack.json and trust-pack.sig.
+    remaining.max_entries -= pack.payload.len() + 2;
+    Ok(pack)
 }
 
 fn read_trust_pack_tar(
@@ -360,14 +381,7 @@ fn decompress_reader(
             actual: out.len() as u64,
         });
     }
-    let ratio = out.len() as u64 / compressed_bytes.max(1);
-    if ratio > limits.max_compression_ratio {
-        return Err(TrustPackError::LimitExceeded {
-            limit: "compression ratio",
-            allowed: limits.max_compression_ratio,
-            actual: ratio,
-        });
-    }
+    limits.check_compression_ratio(out.len() as u64, compressed_bytes)?;
     Ok(out)
 }
 
@@ -1169,6 +1183,62 @@ mod tests {
             ),
             "got {error}"
         );
+    }
+
+    #[test]
+    fn writer_and_reader_reject_fractional_excess_over_the_same_limit() {
+        let limits = ArchiveLimits::default();
+        assert!(limits.check_compression_ratio(44400, 444).is_ok());
+        assert!(matches!(
+            limits.check_compression_ratio(44401, 444),
+            Err(TrustPackError::LimitExceeded { actual: 101, .. })
+        ));
+        let publisher = Publisher::new(0x11);
+        let builder = collateral_builder("test");
+        let sign = |bytes: &[u8]| Ok::<_, std::convert::Infallible>(publisher.sign(bytes));
+        let bytes = builder.build(sign).unwrap();
+        let expanded = decompress(&bytes, &limits).unwrap().len() as u64;
+        let size = bytes.len() as u64;
+        let threshold = expanded.div_ceil(size);
+        for (ratio, accepted) in [(threshold, true), (threshold - 1, false)] {
+            let limits = ArchiveLimits {
+                max_compression_ratio: ratio,
+                ..limits
+            };
+            let mut opts = options(TrustPackKind::CollateralTrust, &publisher);
+            opts.limits = limits;
+            assert_eq!(
+                builder.clone().with_limits(limits).build(sign).is_ok(),
+                accepted
+            );
+            assert_eq!(read_trust_pack(&bytes, &opts).is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn budget_respects_per_archive_limits_and_only_charges_success() {
+        let publisher = Publisher::new(0x11);
+        let bytes = collateral_builder("test")
+            .build(|bytes| Ok::<_, std::convert::Infallible>(publisher.sign(bytes)))
+            .unwrap();
+        let opts = options(TrustPackKind::CollateralTrust, &publisher);
+        for original in [
+            ArchiveLimits {
+                max_entry_bytes: 1,
+                ..Default::default()
+            },
+            ArchiveLimits {
+                max_compression_ratio: 1,
+                ..Default::default()
+            },
+        ] {
+            let mut budget = original;
+            assert!(matches!(
+                read_trust_pack_with_budget(&bytes, &opts, &mut budget),
+                Err(TrustPackError::LimitExceeded { .. })
+            ));
+            assert_eq!(budget, original);
+        }
     }
 
     #[test]

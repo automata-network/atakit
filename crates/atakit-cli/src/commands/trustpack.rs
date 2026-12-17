@@ -357,22 +357,6 @@ fn finish_build(
     println!("{:<16}{} bytes", "Archive:", archive.len());
     println!("{:<16}{}", "Public key:", public_key);
     println!("{:<16}{}", "Digest:", pack.digest_hex());
-    match kind {
-        TrustPackKind::WorkloadTrust => {
-            println!("VERIFIERD_WORKLOAD_PUBLISHER_PUBKEY=\"{public_key}\"");
-            println!(
-                "VERIFIERD_WORKLOAD_TRUST_PACK_SHA256=\"{}\"",
-                pack.digest_hex()
-            );
-        }
-        TrustPackKind::CollateralTrust => {
-            println!("VERIFIERD_COLLATERAL_PUBLISHER_PUBKEY=\"{public_key}\"");
-            println!(
-                "VERIFIERD_COLLATERAL_TRUST_PACK_SHA256=\"{}\"",
-                pack.digest_hex()
-            );
-        }
-    }
     Ok(())
 }
 

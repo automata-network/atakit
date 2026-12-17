@@ -34,6 +34,7 @@ dependencies = [
  "alloy-core",
  "alloy-eips",
  "alloy-genesis",
+ "alloy-json-rpc",
  "alloy-network",
  "alloy-node-bindings",
  "alloy-provider",
@@ -1249,7 +1250,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-attestation"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -1284,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-attestation-client"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "alloy",
  "alloy-ext",
@@ -1324,6 +1325,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-rustls",
+ "tower",
  "urlencoding",
  "x509-cert",
  "zstd",
@@ -1331,7 +1333,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-cli"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "alloy-ext",
  "anyhow",
@@ -1386,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-cloud"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "alloy",
  "async-trait",
@@ -1420,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-config"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "atakit-core",
  "indexmap 2.13.0",
@@ -1432,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-core"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "base64",
  "flate2",
@@ -1470,8 +1472,9 @@ dependencies = [
 
 [[package]]
 name = "atakit-emulator"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
+ "alloy-hardforks",
  "alloy-primitives",
  "alloy-sol-types",
  "anyhow",
@@ -1508,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-github"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "atakit-core",
  "futures-util",
@@ -1522,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-image"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "atakit-core",
  "atakit-github",
@@ -1554,7 +1557,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-portal-chain"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -1572,23 +1575,30 @@ dependencies = [
 name = "atakit-verifierd"
 version = "0.1.0"
 dependencies = [
+ "alloy",
  "async-trait",
  "atakit-attestation",
  "atakit-attestation-client",
+ "atakit-core",
  "atakit-cvm-encoding",
  "atakit-cvm-types",
+ "automata-tee-workload-measurement",
  "axum",
  "base64",
+ "clap",
  "futures-util",
  "hex",
  "http-body-util",
  "ipnet",
  "k256",
+ "mime",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "toml",
  "tower",
  "tracing",
  "tracing-subscriber",
@@ -1597,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "atakit-workload"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "atakit-cloud",
  "atakit-core",
@@ -3361,6 +3371,9 @@ name = "ipnet"
 version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d98f6fed1fde3f8c21bc40a1abb88dd75e67924f9cffc3ef95607bad8017f8e2"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "iri-string"

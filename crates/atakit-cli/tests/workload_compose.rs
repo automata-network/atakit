@@ -110,7 +110,7 @@ fn up_regenerates_before_docker_and_honors_selection_and_output() {
     let runtime = root.path().join("runtime");
     std::fs::create_dir(&runtime).unwrap();
     let config = root.path().join("atakit-workload.toml");
-    std::fs::write(&config, "format=17\n[workload]\nname='app'\nversion='1'\nbase-image-mode='whitelist'\ngpu=false\nimage={build='new-source'}\natakit-portal=false\n").unwrap();
+    std::fs::write(&config, "format=18\n[workload]\nname='app'\nversion='1'\nbase-image-mode='whitelist'\ngpu=false\nimage={build='new-source'}\natakit-portal=false\n").unwrap();
     let workload = WorkloadEndpoint {
         version: Some("1".into()),
         config_file: config,
@@ -134,6 +134,7 @@ fn up_regenerates_before_docker_and_honors_selection_and_output() {
     let endpoints = EndpointInfo {
         environment_id: "test".into(),
         registration: atakit_emulator::endpoints::RegistrationMode::Required,
+        hardfork: Some("osaka".into()),
         upstream_rpc_url: "http://localhost:8545".into(),
         anchor_number: 0,
         anchor_hash: "0x00".into(),

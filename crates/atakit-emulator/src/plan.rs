@@ -10,7 +10,6 @@ use atakit_core::{
     cpu_config::{resolve_cpuset, CpusetRules},
     nofile::NofilePolicy,
     storage_access::{self, StorageAccess},
-    workload_manifest::GPU_FORMAT,
 };
 use atakit_workload::{
     config::{DataMount, ImageSource, ServiceStorageSection, StringOrArray, WorkloadConfig},
@@ -18,19 +17,45 @@ use atakit_workload::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Startup manifest format required by Portal v0.4.0+.
-pub const STARTUP_FORMAT: u32 = GPU_FORMAT;
+// Compose resolves the runtime directory before rendering. The daemon must
+// use the same path even when ATAKIT_DATA_DIR contains a dot component.
+pub(crate) fn runtime_hash(dir: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let dir = std::fs::canonicalize(dir).context("resolve emulator runtime directory")?;
+    Ok(hex::encode(Sha256::digest(dir.as_os_str().as_encoded_bytes()))[..12].to_string())
+}
+
+// Compose and separately started baby containers must use the same named
+// volume. Scope it to the runtime, workload, declaration and capacity.
+pub(crate) fn shared_volume(runtime: &str, workload: &str, name: &str, size: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let id = hex::encode(Sha256::digest(format!("{workload}\0{name}\0{size}")));
+    format!("atakit-{runtime}-shared-{}", &id[..32])
+}
+
+pub(crate) fn workload_bridge(runtime: &str, workload: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let id = hex::encode(Sha256::digest(workload));
+    format!("atakit-{runtime}-net-{}", &id[..32])
+}
+
+pub(crate) fn shared_volume_options(size: u64) -> String {
+    format!("size={size},mode=1777,noexec,nosuid,nodev")
+}
+
+/// Startup manifest format required by Portal.
+pub const STARTUP_FORMAT: u32 = atakit_core::memory::FORMAT;
 
 /// Default PID limit per container, matching Portal's orchestrator.
 pub const DEFAULT_PIDS_LIMIT: u32 = 4096;
 
-/// Enforce Portal's v0.4.0 format-17 startup gate.
+/// Enforce Portal's format-18 startup gate.
 pub fn validate_startup_format(format: u32) -> Result<()> {
     if format == STARTUP_FORMAT {
         return Ok(());
     }
     bail!(
-        "v0.4.0 requires workload manifest format {STARTUP_FORMAT}; got format {format}. Set format = {STARTUP_FORMAT} in atakit-workload.toml, rebuild, and publish a new workload version"
+        "Portal requires workload manifest format {STARTUP_FORMAT}; got format {format}. Set format = {STARTUP_FORMAT} in atakit-workload.toml, rebuild, and publish a new workload version"
     );
 }
 
@@ -157,6 +182,7 @@ impl StorageAccessRights {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StorageMountPlan {
+    pub shared_dir: Option<String>,
     pub name: String,
     pub disk: String,
     pub base_path: String,
@@ -198,6 +224,7 @@ pub struct ServicePlan {
     pub ports: Vec<String>,
     pub depends_on: Vec<String>,
     pub nofile: u64,
+    pub shm_size: u64,
     pub cpu: CpuPlan,
     pub gpu: bool,
     pub cap_add: Vec<String>,
@@ -209,6 +236,9 @@ pub struct ServicePlan {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkloadPlan {
+    #[serde(default)]
+    pub baby_bridge: bool,
+    pub shared_dirs: atakit_core::memory::SharedDirs,
     pub workload_name: String,
     pub version: String,
     pub format: u32,
@@ -319,6 +349,7 @@ fn build_from_config(
             ports: &config.workload.ports,
             depends_on: &config.workload.depends_on,
             nofile: config.workload.nofile,
+            shm_size: config.workload.shm_size,
             cpuset: config.workload.cpuset.as_deref(),
             cpuset_policy: config.workload.cpuset_policy.as_ref(),
             gpu: config.workload.gpu.unwrap_or(false),
@@ -360,6 +391,7 @@ fn build_from_config(
                 ports: &dep.ports,
                 depends_on: &dep.depends_on,
                 nofile: dep.nofile,
+                shm_size: dep.shm_size,
                 cpuset: dep.cpuset.as_deref(),
                 cpuset_policy: dep.cpuset_policy.as_ref(),
                 gpu: dep.gpu.unwrap_or(false),
@@ -377,6 +409,14 @@ fn build_from_config(
     }
 
     Ok(WorkloadPlan {
+        baby_bridge: config
+            .baby_container
+            .iter()
+            .flat_map(|b| b.slots.values())
+            .any(|slot| {
+                slot.network == Some(atakit_core::workload_manifest::BabyNetwork::Workload)
+            }),
+        shared_dirs: config.shared_dirs.clone().unwrap_or_default(),
         workload_name: ctx.workload_name.to_string(),
         version: config.workload.version.clone(),
         format: config.format,
@@ -401,6 +441,7 @@ struct ConfigServiceInput<'a> {
     ports: &'a [String],
     depends_on: &'a [String],
     nofile: Option<u64>,
+    shm_size: Option<u64>,
     cpuset: Option<&'a str>,
     cpuset_policy: Option<&'a CpusetRules>,
     gpu: bool,
@@ -469,6 +510,7 @@ fn compile_config_service(
         ports: input.ports.to_vec(),
         depends_on: input.depends_on.to_vec(),
         nofile,
+        shm_size: input.shm_size.context("missing shm-size")?,
         cpu,
         gpu: input.gpu,
         cap_add: sorted_unique(input.cap_add),
@@ -485,6 +527,9 @@ fn build_from_manifest(
     host_cpus: &BTreeSet<u32>,
 ) -> Result<WorkloadPlan> {
     validate_startup_format(manifest.meta.format)?;
+    manifest
+        .validate_container_settings()
+        .map_err(anyhow::Error::msg)?;
 
     let all_measured: Vec<String> = manifest
         .hashes
@@ -523,6 +568,7 @@ fn build_from_manifest(
             ports: &manifest.config.ports,
             depends_on: &manifest.config.depends_on,
             nofile: manifest.config.nofile,
+            shm_size: manifest.config.shm_size,
             cpuset: manifest.config.cpuset.as_deref(),
             cpuset_policy: manifest.config.cpuset_policy.as_ref(),
             gpu: manifest.config.gpu.unwrap_or(false),
@@ -562,6 +608,7 @@ fn build_from_manifest(
                     ports: &dep.ports,
                     depends_on: &dep.depends_on,
                     nofile: dep.nofile,
+                    shm_size: dep.shm_size,
                     cpuset: dep.cpuset.as_deref(),
                     cpuset_policy: dep.cpuset_policy.as_ref(),
                     gpu: dep.gpu.unwrap_or(false),
@@ -581,6 +628,10 @@ fn build_from_manifest(
     }
 
     Ok(WorkloadPlan {
+        baby_bridge: manifest.config.baby_container.slots.values().any(|slot| {
+            slot.network == Some(atakit_core::workload_manifest::BabyNetwork::Workload)
+        }),
+        shared_dirs: manifest.shared_dirs.clone().unwrap_or_default(),
         workload_name: ctx.workload_name.to_string(),
         version: manifest.meta.version.clone(),
         format: manifest.meta.format,
@@ -607,6 +658,7 @@ struct ManifestServiceInput<'a> {
     ports: &'a [String],
     depends_on: &'a [String],
     nofile: Option<u64>,
+    shm_size: Option<u64>,
     cpuset: Option<&'a str>,
     cpuset_policy: Option<&'a CpusetRules>,
     gpu: bool,
@@ -688,6 +740,7 @@ fn compile_manifest_service(
         ports: input.ports.to_vec(),
         depends_on: input.depends_on.to_vec(),
         nofile,
+        shm_size: input.shm_size.context("missing shm-size")?,
         cpu,
         gpu: input.gpu,
         cap_add: sorted_unique(input.cap_add),
@@ -872,6 +925,18 @@ fn resolve_config_storage_mounts(
             section.executable,
         )
         .with_context(|| format!("service `{service_name}` storage `{name}`"))?;
+        if let Some(shared_dir) = &section.shared_dir {
+            mounts.push(StorageMountPlan {
+                shared_dir: Some(shared_dir.clone()),
+                name: name.clone(),
+                disk: String::new(),
+                base_path: String::new(),
+                source: PathBuf::new(),
+                target: section.mount_path.clone(),
+                access,
+            });
+            continue;
+        }
         mounts.push(build_storage_mount_plan(
             service_name,
             name,
@@ -900,6 +965,18 @@ fn resolve_manifest_storage_mounts(
             section.executable,
         )
         .with_context(|| format!("service `{service_name}` storage `{name}`"))?;
+        if let Some(shared_dir) = &section.shared_dir {
+            mounts.push(StorageMountPlan {
+                shared_dir: Some(shared_dir.clone()),
+                name: name.clone(),
+                disk: String::new(),
+                base_path: String::new(),
+                source: PathBuf::new(),
+                target: section.mount_path.clone(),
+                access,
+            });
+            continue;
+        }
         mounts.push(build_storage_mount_plan(
             service_name,
             name,
@@ -950,6 +1027,7 @@ fn build_storage_mount_plan(
         .join(disk)
         .join(base_path.trim_start_matches('/'));
     Ok(StorageMountPlan {
+        shared_dir: None,
         name: mount_name.to_string(),
         disk: disk.to_string(),
         base_path: base_path.to_string(),
@@ -1075,6 +1153,19 @@ fn sorted_unique(items: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn runtime_hash_matches_compose_for_dotted_data_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("./data/emulator/example");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let canonical = runtime.canonicalize().unwrap();
+        assert_eq!(
+            runtime_hash(&runtime).unwrap(),
+            runtime_hash(&canonical).unwrap()
+        );
+        assert!(runtime_hash(&runtime.join("missing")).is_err());
+    }
+
     fn test_cpus(range: std::ops::RangeInclusive<u32>) -> BTreeSet<u32> {
         range.collect()
     }
@@ -1086,11 +1177,11 @@ mod tests {
     }
 
     #[test]
-    fn validate_startup_format_enforces_format_17() {
-        assert!(validate_startup_format(17).is_ok());
-        for old in [7, 11, 14, 16, 18] {
+    fn validate_startup_format_enforces_format_18() {
+        assert!(validate_startup_format(18).is_ok());
+        for old in [7, 11, 14, 16, 17, 19] {
             let err = validate_startup_format(old).unwrap_err().to_string();
-            assert!(err.contains("format 17"), "{err}");
+            assert!(err.contains("format 18"), "{err}");
             assert!(err.contains(&format!("got format {old}")), "{err}");
         }
     }
@@ -1153,7 +1244,7 @@ mod tests {
         std::fs::write(dir.join("unmeasured-data/present.txt"), "ok").unwrap();
 
         let toml = r#"
-format = 17
+format = 18
 [package]
 measured-data = ["/cfg.json"]
 unmeasured-data = ["/present.txt", "/missing-optional.txt"]
@@ -1217,7 +1308,7 @@ encryption = { unlock_method = [], bind = [] }
             nofile_policy: NofilePolicy::default(),
         };
         let plan = build_workload_plan(WorkloadSource::Config(&cfg), &ctx).unwrap();
-        assert_eq!(plan.format, 17);
+        assert_eq!(plan.format, 18);
         assert_eq!(plan.services.len(), 2);
 
         let main = &plan.services[0];
@@ -1266,7 +1357,7 @@ encryption = { unlock_method = [], bind = [] }
         let dir = tmp.path();
         let make_cfg = |policy: &str| {
             WorkloadConfig::load_from_str(&format!(
-                "format = 17\n[workload]\nname = 'app'\nversion = '1'\nbase-image-mode = 'whitelist'\nimage = 'example:1'\ngpu = false\ncpuset = '0-7'\n{policy}\n"
+                "format = 18\n[workload]\nname = 'app'\nversion = '1'\nbase-image-mode = 'whitelist'\nimage = 'example:1'\ngpu = false\ncpuset = '0-7'\n{policy}\n"
             ))
             .unwrap()
         };
@@ -1317,7 +1408,7 @@ encryption = { unlock_method = [], bind = [] }
 
         let manifest_json = serde_json::json!({
             "meta": {
-                "format": 17,
+                "format": 18,
                 "publisher": "0x0000000000000000000000000000000000000000000000000000000000000001",
                 "name": "svc",
                 "version": "2.0.0"
@@ -1334,13 +1425,13 @@ encryption = { unlock_method = [], bind = [] }
                 "unmeasured-env-files": ["unmeasured-data/runtime.env"],
                 "ip_env": true,
                 "gpu": false,
-                "nofile": 32768,
+                "shm-size": 67108864, "nofile": 32768,
                 "cap-add": ["NET_ADMIN"],
                 "cap-drop": [],
                 "logging": { "driver": "none", "options": {}, "log-readers": [] },
                 "workload-logs": false
             },
-            "disks": {},
+            "shared-dirs": {}, "disks": {},
             "hashes": {},
             "unmeasured-data": ["unmeasured-data/runtime.env"],
             "unmeasured-env-files": {

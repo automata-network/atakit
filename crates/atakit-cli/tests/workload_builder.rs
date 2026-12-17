@@ -115,3 +115,62 @@ fn podman_and_registry_or_file_images_do_not_run_builder_preflight() {
         assert!(!calls.contains("--builder"));
     }
 }
+
+#[test]
+fn format18_info_shows_diskless_mounts_and_separate_sizes() {
+    let root = fixture("podman", "{file='image.tar'}");
+    let path = root.path().join("atakit-workload.toml");
+    let mut src = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("format=17", "format=18");
+    src.push_str(
+        r#"
+shm-size="1GB"
+[shared-dirs.rpc]
+size="1MB"
+[workload.storage.client]
+shared-dir="rpc"
+mount-path="/run/client"
+access=["read"]
+[dependencies.worker.storage.server]
+shared-dir="rpc"
+mount-path="/run/server"
+access=["read","write"]
+"#,
+    );
+    std::fs::write(path, src).unwrap();
+    let output = build(root.path());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let archive = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "atawl"))
+        .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_atakit"))
+        .args(["workload", "info"])
+        .arg(archive)
+        .env("ATAKIT_CONFIG_DIR", root.path())
+        .env("ATAKIT_DATA_DIR", root.path().join("data"))
+        .env("ATAKIT_CACHE_DIR", root.path().join("cache"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "64 MiB",
+        "1024 MiB",
+        "rpc (1 MiB)",
+        "shared-dir rpc -> /run/client (read)",
+        "shared-dir rpc -> /run/server (read, write)",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+}

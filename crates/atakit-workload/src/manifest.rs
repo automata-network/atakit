@@ -11,6 +11,12 @@ use crate::WorkloadError;
 /// Top-level manifest written to `manifest.json` inside the archive.
 #[derive(Debug, Deserialize)]
 pub struct Manifest {
+    #[serde(
+        default,
+        rename = "shared-dirs",
+        deserialize_with = "atakit_core::memory::present"
+    )]
+    pub shared_dirs: Option<atakit_core::memory::SharedDirs>,
     pub meta: ManifestMeta,
     pub config: ManifestConfig,
     #[serde(default)]
@@ -53,6 +59,7 @@ impl Serialize for Manifest {
             meta: &self.meta,
             config: &self.config,
             disks: &self.disks,
+            shared_dirs: self.shared_dirs.as_ref(),
             hashes: &self.hashes,
             unmeasured_data: &self.unmeasured_data,
             unmeasured_env_files: &self.unmeasured_env_files,
@@ -103,6 +110,13 @@ pub struct ManifestConfig {
     pub cpuset_policy: Option<atakit_core::cpu_config::CpusetRules>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nofile: Option<u64>,
+    #[serde(
+        default,
+        rename = "shm-size",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "atakit_core::memory::present"
+    )]
+    pub shm_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<bool>,
     #[serde(default, rename = "cpu-idle", skip_serializing_if = "Option::is_none")]
@@ -262,6 +276,13 @@ pub struct ManifestDependency {
     pub cpuset_policy: Option<atakit_core::cpu_config::CpusetRules>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nofile: Option<u64>,
+    #[serde(
+        default,
+        rename = "shm-size",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "atakit_core::memory::present"
+    )]
+    pub shm_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<bool>,
 
@@ -303,10 +324,27 @@ pub struct ManifestDependency {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestServiceStorage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<Vec<StorageAccess>>,
+    #[serde(
+        default,
+        deserialize_with = "atakit_core::memory::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub shared_dir: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "atakit_core::memory::nonempty",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub disk: String,
+    #[serde(
+        default,
+        deserialize_with = "atakit_core::memory::nonempty",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub base_path: String,
     pub mount_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,6 +353,16 @@ pub struct ManifestServiceStorage {
     pub executable: Option<bool>,
 }
 impl ManifestServiceStorage {
+    fn memory_mount(&self) -> atakit_core::memory::Mount<'_> {
+        atakit_core::memory::Mount {
+            shared: self.shared_dir.as_deref(),
+            disk: &self.disk,
+            base: &self.base_path,
+            path: &self.mount_path,
+            access: self.access.as_deref(),
+            baby: None,
+        }
+    }
     pub fn read_only(&self) -> bool {
         storage_access::read_only(&self.access, self.read_only)
     }
@@ -359,7 +407,14 @@ where
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestBabyContainerSlot {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "atakit_core::memory::present"
+    )]
+    pub network: Option<atakit_core::workload_manifest::BabyNetwork>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpuset: Option<String>,
     #[serde(
@@ -370,6 +425,13 @@ pub struct ManifestBabyContainerSlot {
     pub cpuset_policy: Option<atakit_core::cpu_config::CpusetRules>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nofile: Option<u64>,
+    #[serde(
+        default,
+        rename = "shm-size",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "atakit_core::memory::present"
+    )]
+    pub shm_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<bool>,
 
@@ -400,24 +462,66 @@ pub struct ManifestBabyContainerLifecycle {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestBabyContainerStorage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<Vec<StorageAccess>>,
+    #[serde(
+        default,
+        deserialize_with = "atakit_core::memory::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub shared_dir: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "atakit_core::memory::nonempty",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub disk: String,
+    #[serde(
+        default,
+        deserialize_with = "atakit_core::memory::nonempty",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub base_path: String,
     pub mount_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
     #[serde(default, skip_serializing_if = "storage_execution_disabled")]
     pub executable: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "atakit_core::memory::nonempty",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub retention: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_access: Option<Vec<StorageAccess>>,
+    #[serde(
+        default,
+        deserialize_with = "atakit_core::memory::nonempty",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<ManifestBabyContainerStoragePermissions>,
 }
 impl ManifestBabyContainerStorage {
+    fn memory_mount(&self, writable_root: bool) -> atakit_core::memory::Mount<'_> {
+        atakit_core::memory::Mount {
+            shared: self.shared_dir.as_deref(),
+            disk: &self.disk,
+            base: &self.base_path,
+            path: &self.mount_path,
+            access: self.access.as_deref(),
+            baby: Some(atakit_core::memory::BabyStorage {
+                writable_root,
+                scope: &self.scope,
+                retention: &self.retention,
+                parent_access: self.parent_access.as_deref(),
+            }),
+        }
+    }
     pub fn read_only(&self) -> bool {
         storage_access::read_only(&self.access, self.read_only)
     }
@@ -914,6 +1018,9 @@ pub fn build_manifest(
     }
     let w = &config.workload;
     config.validate_gpu_format()?;
+    config
+        .validate_container_settings()
+        .map_err(WorkloadError::Validation)?;
     atakit_core::nofile::validate_requests(
         config.format,
         w.nofile
@@ -1034,6 +1141,7 @@ pub fn build_manifest(
                         cpuset: dep.cpuset.clone(),
                         cpuset_policy: dep.cpuset_policy.clone(),
                         nofile: dep.nofile,
+                        shm_size: dep.shm_size,
                         gpu: dep.gpu,
                         depends_on: dep.depends_on.clone(),
                         measured_data: expand_data_mount(
@@ -1086,6 +1194,7 @@ pub fn build_manifest(
                             (
                                 storage_name.clone(),
                                 ManifestBabyContainerStorage {
+                                    shared_dir: storage.shared_dir.clone(),
                                     disk: storage.disk.clone(),
                                     base_path: storage.base_path.clone(),
                                     mount_path: storage.mount_path.clone(),
@@ -1117,10 +1226,12 @@ pub fn build_manifest(
                     (
                         slot_name.clone(),
                         ManifestBabyContainerSlot {
+                            network: slot.network,
                             allowed_capabilities: slot.allowed_capabilities.clone(),
                             cpuset: slot.cpuset.clone(),
                             cpuset_policy: slot.cpuset_policy.clone(),
                             nofile: slot.nofile,
+                            shm_size: slot.shm_size,
                             gpu: slot.gpu,
                             parent_service: slot.parent_service.clone(),
                             gid_group: slot
@@ -1198,9 +1309,10 @@ pub fn build_manifest(
         .collect();
 
     let mut manifest = Manifest {
+        shared_dirs: config.shared_dirs.clone(),
         meta: ManifestMeta {
-            format: if config.format == atakit_core::workload_manifest::GPU_FORMAT {
-                atakit_core::workload_manifest::GPU_FORMAT
+            format: if config.format >= atakit_core::workload_manifest::GPU_FORMAT {
+                config.format
             } else if config.format >= 16 {
                 atakit_core::cpu::CPU_POLICY_FORMAT
             } else if config.format >= 15 {
@@ -1244,6 +1356,7 @@ pub fn build_manifest(
             cpuset: w.cpuset.clone(),
             cpuset_policy: w.cpuset_policy.clone(),
             nofile: w.nofile,
+            shm_size: w.shm_size,
             gpu: w.gpu,
             cpu_idle: w.cpu_idle.clone(),
             cpu_frequency: w.cpu_frequency.clone(),
@@ -1304,6 +1417,7 @@ fn convert_service_storage(
             (
                 name.clone(),
                 ManifestServiceStorage {
+                    shared_dir: item.shared_dir.clone(),
                     disk: item.disk.clone(),
                     base_path: item.base_path.clone(),
                     mount_path: item.mount_path.clone(),
@@ -1325,6 +1439,7 @@ fn convert_legacy_service_disks(
             (
                 disk.clone(),
                 ManifestServiceStorage {
+                    shared_dir: None,
                     disk: disk.clone(),
                     base_path: "/".to_string(),
                     mount_path: mount_path.clone(),
@@ -1371,6 +1486,73 @@ fn remove_port_protos(open: &mut HashSet<(u16, String)>, port: u16, protocol: &O
             open.remove(&(port, "tcp".to_string()));
             open.remove(&(port, "udp".to_string()));
         }
+    }
+}
+
+impl Manifest {
+    pub fn validate_container_settings(&self) -> Result<(), String> {
+        for (name, slot) in &self.config.baby_container.slots {
+            atakit_core::workload_manifest::BabyNetwork::validate_slot(
+                self.meta.format,
+                slot.network,
+                name,
+                std::iter::once(&self.meta.name)
+                    .chain(self.config.dependencies.iter().flat_map(|deps| deps.keys())),
+            )
+            .map_err(|e| format!("baby-container.slots.{name}: {e}"))?;
+        }
+        self.validate_memory()
+    }
+
+    pub fn validate_memory(&self) -> Result<(), String> {
+        use atakit_core::memory::{validate_dirs, validate_service};
+        let format = self.meta.format;
+        let dirs = self.shared_dirs.as_ref();
+        validate_dirs(format, dirs)?;
+        let config = &self.config;
+        let deps = config.dependencies.as_ref();
+        validate_service(
+            format,
+            dirs,
+            config.shm_size,
+            config
+                .storage
+                .values()
+                .map(ManifestServiceStorage::memory_mount),
+            std::iter::empty(),
+        )?;
+        for (name, d) in deps.into_iter().flatten() {
+            validate_service(
+                format,
+                dirs,
+                d.shm_size,
+                d.storage.values().map(ManifestServiceStorage::memory_mount),
+                std::iter::empty(),
+            )
+            .map_err(|e| format!("dependencies.{name}: {e}"))?;
+        }
+        for (name, slot) in &config.baby_container.slots {
+            let parent = if slot.parent_service == self.meta.name {
+                Some(&config.storage)
+            } else {
+                deps.and_then(|d| d.get(&slot.parent_service))
+                    .map(|d| &d.storage)
+            };
+            validate_service(
+                format,
+                dirs,
+                slot.shm_size,
+                slot.storage
+                    .values()
+                    .map(|m| m.memory_mount(slot.lifecycle.rootfs == "writable")),
+                parent
+                    .into_iter()
+                    .flat_map(|m| m.values())
+                    .map(ManifestServiceStorage::memory_mount),
+            )
+            .map_err(|e| format!("baby-container.slots.{name}: {e}"))?;
+        }
+        Ok(())
     }
 }
 

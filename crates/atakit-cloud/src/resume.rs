@@ -462,6 +462,17 @@ pub fn action(
 pub struct DeploymentLock(File);
 impl DeploymentLock {
     pub fn acquire(data_dir: &Path, target: &str, instance: &str) -> Result<Self, CloudError> {
+        Self::try_acquire(data_dir, target, instance, false)?.ok_or_else(|| {
+            error("another command is changing this deployment; wait for it to finish")
+        })
+    }
+
+    pub(crate) fn try_acquire(
+        data_dir: &Path,
+        target: &str,
+        instance: &str,
+        shared: bool,
+    ) -> Result<Option<Self>, CloudError> {
         let dir = data_dir.join("cloud/locks");
         fs::create_dir_all(&dir)?;
         let name = atakit_init_auth::hash(&serde_json::to_vec(&(target, instance))?);
@@ -473,13 +484,16 @@ impl DeploymentLock {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(dir.join(format!("{name}.lock")))?;
-        // SAFETY: file owns a valid fd; flock does not retain a Rust pointer.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(error(
-                "another command is changing this deployment; wait for it to finish",
-            ));
+        let mode = if shared { libc::LOCK_SH } else { libc::LOCK_EX };
+        // SAFETY: file owns a valid fd and flock does not retain a Rust pointer.
+        if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(err.into());
         }
-        Ok(Self(file))
+        Ok(Some(Self(file)))
     }
 }
 impl Drop for DeploymentLock {

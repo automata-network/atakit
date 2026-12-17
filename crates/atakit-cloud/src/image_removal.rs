@@ -79,7 +79,10 @@ pub fn ensure_unused(
                         && r.image.as_deref() == Some(&record.cloud_name)
                 }),
                 PlatformKind::Azure => state.resources.azure.as_ref().is_some_and(|r| {
-                    Some(&r.subscription) == config.subscription.as_ref()
+                    config
+                        .subscription
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&r.subscription))
                         && r.gallery_rg == record.gallery_rg
                         && r.gallery == record.gallery
                         && r.image_definition.as_deref() == Some(&record.cloud_name)
@@ -105,6 +108,20 @@ pub async fn prepare(
             "tracked image platform differs from provider configuration",
         ));
     }
+    if record.platform == PlatformKind::Azure {
+        crate::azure::validate_image_scope(
+            config.subscription.as_deref().unwrap_or_default(),
+            &config.region,
+        )?;
+        let names = crate::AzureResourceNames::for_azure("", "", &config.region);
+        if record.gallery_rg.as_ref() != Some(&names.gallery_rg)
+            || record.gallery.as_ref() != Some(&names.gallery)
+        {
+            return Err(invalid(
+                "tracked Azure gallery differs from the configured region",
+            ));
+        }
+    }
     if let Some(plan) = &record.removal {
         let same_scope = match plan {
             ImageRemoval::Aws { region, .. } => {
@@ -113,9 +130,22 @@ pub async fn prepare(
             ImageRemoval::Gcp { project, .. } => {
                 config.platform == PlatformKind::Gcp && Some(project) == config.project.as_ref()
             }
-            ImageRemoval::Azure { subscription, .. } => {
+            ImageRemoval::Azure {
+                subscription,
+                resource_group,
+                gallery,
+                definition,
+                version,
+            } => {
                 config.platform == PlatformKind::Azure
-                    && Some(subscription) == config.subscription.as_ref()
+                    && config
+                        .subscription
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(subscription))
+                    && record.gallery_rg.as_ref() == Some(resource_group)
+                    && record.gallery.as_ref() == Some(gallery)
+                    && record.cloud_name == *definition
+                    && record.image_version.as_ref() == Some(version)
             }
         };
         if !same_scope {
@@ -294,23 +324,9 @@ impl ImageRemoval {
             Self::Gcp { project, name } => {
                 crate::gcp::image::delete_image(project, name, runner).await
             }
-            Self::Azure {
-                subscription,
-                resource_group,
-                gallery,
-                definition,
-                version,
-            } => {
-                crate::azure::image::delete_image_version(
-                    subscription,
-                    resource_group,
-                    gallery,
-                    definition,
-                    version,
-                    runner,
-                )
-                .await
-            }
+            Self::Azure { .. } => Err(invalid(
+                "Azure removal requires the original image reference",
+            )),
         }
     }
 }
@@ -324,18 +340,70 @@ pub async fn remove(
     plan: ImageRemoval,
     runner: &dyn CommandRunner,
 ) -> Result<(), CloudError> {
-    let mut images = CloudImages::load(data_dir)?;
-    let mut record = images
-        .get(image_ref, provider)
-        .cloned()
-        .ok_or_else(|| invalid("image upload record disappeared before removal"))?;
-    record.removal = Some(plan.clone());
-    images.record(image_ref, provider, record);
-    images.save(data_dir)?;
-    plan.execute(runner).await?;
-    let mut images = CloudImages::load(data_dir)?;
-    images.remove(image_ref, provider);
-    images.save(data_dir)
+    // Verify before recording a pending deletion, including on retries.
+    // Never leave a mismatched reference marked as a removal in progress.
+    let mut present = true;
+    if let ImageRemoval::Azure {
+        subscription,
+        resource_group,
+        gallery,
+        definition,
+        version,
+    } = &plan
+    {
+        let region = resource_group
+            .strip_prefix("atakit-images-")
+            .ok_or_else(|| invalid("invalid Azure image resource group"))?;
+        let names = crate::AzureResourceNames::for_azure("", image_ref, region);
+        if names.gallery_rg != *resource_group
+            || names.gallery != *gallery
+            || names.image_definition != *definition
+            || names.image_version != *version
+        {
+            return Err(invalid(
+                "tracked Azure gallery version differs from the requested image",
+            ));
+        }
+        present =
+            crate::azure::image::checked_version(subscription, region, image_ref, false, runner)
+                .await?
+                .is_some();
+    }
+    CloudImages::update(data_dir, |images| {
+        let mut record = images
+            .get(image_ref, provider)
+            .cloned()
+            .ok_or_else(|| invalid("image upload record disappeared before removal"))?;
+        record.removal = Some(plan.clone());
+        images.record(image_ref, provider, record);
+        Ok(())
+    })?;
+    if let ImageRemoval::Azure {
+        subscription,
+        resource_group,
+        gallery,
+        definition,
+        version,
+    } = &plan
+    {
+        if present {
+            crate::azure::image::delete_image_version(
+                subscription,
+                resource_group,
+                gallery,
+                definition,
+                version,
+                runner,
+            )
+            .await?;
+        }
+    } else {
+        plan.execute(runner).await?;
+    }
+    CloudImages::update(data_dir, |images| {
+        images.remove(image_ref, provider);
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -568,40 +636,94 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn azure_deletes_only_recorded_version_and_waits() {
-        let runner = Runner::new(vec![Ok(""), Err(failed("ResourceNotFound"))]);
-        prepare(
-            &record(PlatformKind::Azure),
-            &config(PlatformKind::Azure),
-            &runner,
-        )
-        .await
-        .unwrap()
-        .execute(&runner)
-        .await
+    async fn azure_pending_removal_blocks_aliases_but_allows_exact_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(PlatformKind::Azure);
+        cfg.subscription = Some("12345678-1234-1234-1234-123456789abc".into());
+        let mut image = record(PlatformKind::Azure);
+        image.gallery_rg = Some("atakit-images-region".into());
+        image.gallery = Some("atakit_region_gallery".into());
+        let runner = Runner::new(vec![]);
+        image.removal = Some(prepare(&image, &cfg, &runner).await.unwrap());
+        CloudImages::update(dir.path(), |images| {
+            images.record("image", "original", image.clone());
+            Ok(())
+        })
         .unwrap();
+        cfg.subscription = cfg.subscription.map(|id| id.to_uppercase());
+        assert!(prepare(&image, &cfg, &runner).await.is_ok());
+        for force in [false, true] {
+            assert!(CloudImages::lock_for_upload(
+                dir.path(),
+                "Image",
+                "alias",
+                &cfg,
+                force,
+                &runner
+            )
+            .await
+            .is_err());
+        }
+        assert!(CloudImages::lock_for_removal(dir.path(), "image", "alias", &cfg).is_err());
+        assert!(CloudImages::lock_for_removal(dir.path(), "image", "original", &cfg).is_ok());
+        assert!(CloudImages::lock_for_removal(dir.path(), "other", "alias", &cfg).is_ok());
+        assert!(runner.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn azure_deletes_only_recorded_version_and_waits() {
+        let mut config = config(PlatformKind::Azure);
+        let sub = "12345678-1234-1234-1234-123456789abc";
+        config.subscription = Some(sub.into());
+        let account = crate::naming::azure_storage_account(sub, "region");
+        let blob = crate::naming::azure_vhd_blob("image");
+        let source =
+            serde_json::json!({"id":"gallery-id", "storageProfile":{"osDiskImage":{"source":{
+                "uri":format!("https://{account}.blob.core.windows.net/vhds/{blob}")
+            }}}})
+            .to_string();
+        let runner = Runner::new(vec![Ok(&source), Ok(""), Err(failed("ResourceNotFound"))]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut image = record(PlatformKind::Azure);
+        image.gallery_rg = Some("atakit-images-region".into());
+        image.gallery = Some("atakit_region_gallery".into());
+        let mut sibling = image.clone();
+        sibling.cloud_name = "image-debug".into();
+        CloudImages::record_upload(dir.path(), "image", "azure", image.clone()).unwrap();
+        CloudImages::record_upload(dir.path(), "image-debug", "azure", sibling).unwrap();
+        let plan = prepare(&image, &config, &runner).await.unwrap();
+        remove(dir.path(), "image", "azure", plan, &runner)
+            .await
+            .unwrap();
+        let saved = CloudImages::load(dir.path()).unwrap();
+        assert!(saved.get("image", "azure").is_none());
+        assert_eq!(
+            saved.get("image-debug", "azure").unwrap().cloud_name,
+            "image-debug"
+        );
         let calls = runner.calls.lock().unwrap();
         assert_eq!(
-            calls[0],
+            calls[1],
             [
                 "az",
                 "sig",
                 "image-version",
                 "delete",
                 "--subscription",
-                "subscription",
+                sub,
                 "--resource-group",
-                "gallery-rg",
+                "atakit-images-region",
                 "--gallery-name",
-                "gallery",
+                "atakit_region_gallery",
                 "--gallery-image-definition",
                 "image",
                 "--gallery-image-version",
                 "1.0.0"
             ]
         );
-        assert_eq!(calls.len(), 2);
-        assert!(calls[1].contains(&"show".to_string()));
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].contains(&"show".to_string()));
+        assert!(calls[2].contains(&"show".to_string()));
     }
 
     #[tokio::test]
@@ -643,17 +765,15 @@ mod tests {
         .is_err());
     }
 
-    #[test]
-    fn deployment_blocks_removal_even_through_provider_alias() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut state = DeployState::new(crate::NewDeployParams {
+    fn alias_deployment(platform: PlatformKind) -> DeployState {
+        DeployState::new(crate::NewDeployParams {
             instance_name: "vm".into(),
             workload_name: "workload".into(),
             workload_publisher: "publisher".into(),
             workload_version: "v1".into(),
             target_name: "target".into(),
             provider_name: "alias".into(),
-            platform: PlatformKind::Aws,
+            platform,
             image_ref: "another-reference".into(),
             base_image_ref: None,
             archive_path: "workload.atawl".into(),
@@ -661,7 +781,37 @@ mod tests {
             init_env: Default::default(),
             portal_ports: Default::default(),
             total_steps: 1,
+        })
+    }
+
+    #[test]
+    fn azure_deployment_blocks_removal_across_subscription_case_and_provider_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = alias_deployment(PlatformKind::Azure);
+        let mut cfg = config(PlatformKind::Azure);
+        let sub = "12345678-1234-1234-1234-123456789abc";
+        cfg.subscription = Some(sub.into());
+        let image = record(PlatformKind::Azure);
+        state.resources.azure = Some(crate::AzureResources {
+            subscription: sub.to_uppercase(),
+            region: cfg.region.clone(),
+            gallery_rg: image.gallery_rg.clone(),
+            gallery: image.gallery.clone(),
+            image_definition: Some(image.cloud_name.clone()),
+            image_version: image.image_version.clone(),
+            ..Default::default()
         });
+        state.save(dir.path()).unwrap();
+        assert!(ensure_unused(dir.path(), "image", "azure", &image, &cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("target/vm"));
+    }
+
+    #[test]
+    fn deployment_blocks_removal_even_through_provider_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = alias_deployment(PlatformKind::Aws);
         state.resources.aws = Some(crate::AwsResources {
             region: "region".into(),
             ami: Some("image".into()),

@@ -53,11 +53,9 @@ formats. It does not rewrite existing archives or replace their measured bytes.
 
 ### Supported formats
 
-The CLI and generic Portal manifest reader accept compiled formats 11–16.
-Image startup has a narrower gate: v0.3.5 requires format 15; v0.3.6 and v0.3.7 accept
-only format 16, including after reboot. Formats 14 and 15 cannot start on
-v0.3.6 and v0.3.7, even without CPU settings. Formats below 11 are rejected by
-current archive inspection; formats above 16 require an updated toolchain.
+The CLI and Portal can read compiled formats 11 through 18. The v0.4.2
+Portal and emulator start only format 18. Automata Linux v0.4.1 requires
+format 17. The format 16 examples below apply to v0.3.6 and v0.3.7.
 
 | Format | Added behavior |
 | --- | --- |
@@ -67,21 +65,69 @@ current archive inspection; formats above 16 require an updated toolchain.
 | 14 | Storage `access` and baby `parent_access`; removes `read_only`, `executable` and baby `permissions` |
 | 15 | Signed baby logging `access` and reader grants |
 | 16 | Main/dependency/baby `cpuset` and `nofile`, VM-wide `cpu-idle` and `cpu-frequency` |
+| 17 | Explicit `gpu` flag on each service and baby slot |
+| 18 | Private `shm-size`, named `shared-dirs` with explicit grants and baby slot `network` |
+
+### Format 18 baby network field
+
+Each `config.baby-container.slots.<name>` object must include `network`.
+The valid strings are `"parent"`, `"none"` and `"workload"`. The builder emits
+`"parent"` for an omitted TOML setting. Earlier formats omit this field.
+Changing the mode changes both PCR23 measurements. For `"workload"`,
+validate the slot name and reserve its DNS suffix against service names.
+The runtime derives the alias from the measured slot and the instance ID.
+The manifest does not measure the instance ID, IP or runtime image. See
+[baby container networking](atakit-workload-toml-spec.md#baby-container-networking).
+
+### Format 18 memory fields
+
+The builder writes numeric byte counts. Each of `config`,
+`config.dependencies.<name>` and `config.baby-container.slots.<name>`
+must contain `shm-size`. The top-level `shared-dirs` map is required even
+when empty. Each entry has exactly one field, `size`. Both sizes must be
+whole multiples of 1048576 in the range 1048576 through 137438953472.
+Missing values and JSON `null` fail validation. Earlier formats omit these
+fields and cannot use `shared_dir`.
+
+This excerpt shows a read-only mount in the main container.
+
+```json
+{
+  "shared-dirs": {"rpc": {"size": 1048576}},
+  "config": {
+    "shm-size": 67108864,
+    "storage": {
+      "client": {"shared_dir": "rpc", "mount_path": "/run/client", "access": ["read"]}
+    }
+  }
+}
+```
+
+`shared_dir` references a declaration by name. It excludes `disk`,
+`base_path`, `scope` and `retention`. Baby grants also emit `parent_access`.
+See the [source rules](atakit-workload-toml-spec.md#shared-memory-and-temporary-directories).
+Both PCR23 banks cover byte counts, names, grants and paths through the
+canonical manifest. File contents created at runtime and socket traffic
+remain outside this measurement.
 
 ### Explicit generated defaults
 
 | Generated location | Default when not set in source | Applicable formats |
 | --- | --- | --- |
-| `config.readiness`, `config.dependencies.<name>.readiness` | `null` | 11–16 |
-| `config.baby-container.slots.<name>.lifecycle.rootfs_size_mib` | `null` | 11–16 |
-| `config.baby-container.slots.<name>.lifecycle.rootfs_disk` | `null` | 11–16 |
-| `disks.<name>.encryption.integrity` | `null` | 12–16 |
+| `config.readiness`, `config.dependencies.<name>.readiness` | `null` | 11–18 |
+| `config.baby-container.slots.<name>.lifecycle.rootfs_size_mib` | `null` | 11–18 |
+| `config.baby-container.slots.<name>.lifecycle.rootfs_disk` | `null` | 11–18 |
+| `disks.<name>.encryption.integrity` | `null` | 12–18 |
 | Main/dependency/baby storage `executable` | `false` | 13 only |
-| Baby storage `parent_access` | `[]` | 14–16 |
-| Baby `logging.access` | `"parent"` | 15–16; not a main/dependency field |
-| Main/dependency/baby `cpuset` and `cpuset-policy` | `null` | 16 |
-| Main/dependency/baby `nofile` | `null` (base-image default) | 16 |
-| `config.cpu-idle`, `config.cpu-frequency` | `null` | 16 |
+| Baby storage `parent_access` | `[]` | 14–18 |
+| Baby `logging.access` | `"parent"` | 15–18; not a main/dependency field |
+| Main/dependency/baby `cpuset` and `cpuset-policy` | `null` | 16–18 |
+| Main/dependency/baby `nofile` | `null` (base-image default) | 16–18 |
+| `config.cpu-idle`, `config.cpu-frequency` | `null` | 16–18 |
+| Main/dependency/baby `gpu` | `false` | 17–18 |
+| Main/dependency/baby `shm-size` | `67108864` | 18 |
+| Top-level `shared-dirs` | `{}` | 18 |
+| Baby slot `network` | `"parent"` | 18 |
 
 A null CPU policy means no requested change. A null CPU set means no requested
 placement restriction. Inside a present CPU policy, `required` defaults to
@@ -556,7 +602,7 @@ JSON keys shown in dot notation (e.g. `meta.format` means `{"meta": {"format": .
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `format` | integer | yes | Compiled schema version, `11`–`16`; see the image startup gates above. |
+| `format` | integer | yes | Compiled schema version, `11`–`18`; see the image startup gates above. |
 | `publisher` | string | yes | Fingerprint of the publishing key: `0x` followed by 64 lowercase hexadecimal characters. Comes from the build's signing key, never from the source TOML. |
 | `name` | string | yes | Workload name. Matches `[workload] name` from source TOML. |
 | `version` | string | yes | Workload version. Matches `[workload] version` from source TOML. |
@@ -645,7 +691,7 @@ Boolean opt-in for portal-injected VM network identity. When `true`, the runtime
 
 #### `config.storage`
 
-Maps service-local storage labels to disk subpath mounts.
+Maps service-local labels to disk subpaths or [format 18 temporary directories](#format-18-memory-fields). The disk example below predates format 14. Use `access` for newer formats.
 
 ```json
 "storage": {
@@ -767,7 +813,7 @@ Top-level object (not under `config`). Defines persistent disk volumes attached 
 
 Uses the unified encryption schema (same structure as [baseimage.toml](baseimage-toml-spec.md) RW partition encryption).
 
-The encryption block is **always present** in `manifest.json`. For an unencrypted disk, format 11 emits `{"bind": [], "unlock_method": []}`; formats 12–16 also emit `"integrity": null`. Source disk declarations require an explicit `encryption` block. Empty arrays explicitly declare no encryption.
+The encryption block is **always present** in `manifest.json`. For an unencrypted disk, format 11 emits `{"bind": [], "unlock_method": []}`; formats 12–18 also emit `"integrity": null`. Source disk declarations require an explicit `encryption` block. Empty arrays explicitly declare no encryption.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -906,7 +952,7 @@ final_pcr23 = SHA-256(zeros_32 || event_hash)
 `workload info` displays both values: `SHA256` (event hash) and `PCR23` (final register value).
 
 PCR23 is computed from the original manifest bytes for any compiled format
-accepted by the reader (currently 11–16). A valid measurement does not imply
+accepted by the reader (currently 11–18). A valid measurement does not imply
 that every image supports starting that format; startup gates remain separate.
 
 Changing any of the following changes both the event hash and PCR23:

@@ -19,7 +19,7 @@ fn workload(dir: &Path, file_name: &str, name: &str) -> std::path::PathBuf {
     fs::write(
         &path,
         format!(
-            "format = 17\n[workload]\nname = \"{name}\"\nversion = \"1.0.0\"\nbase-image-mode = \"locked\"\nimage = {{ build = \".\" }}\n"
+            "format = 18\n[workload]\nname = \"{name}\"\nversion = \"1.0.0\"\nbase-image-mode = \"locked\"\nimage = {{ build = \".\" }}\n"
         ),
     )
     .unwrap();
@@ -504,13 +504,13 @@ fn up_rejects_downlevel_format_and_accepts_format_17_images() {
     let source = fs::read_to_string(&path).unwrap();
 
     // Downlevel format (< 17) is rejected before launch.
-    fs::write(&path, source.replace("format = 17", "format = 7")).unwrap();
+    fs::write(&path, source.replace("format = 18", "format = 7")).unwrap();
     let error = resolve_up(
         &up(&["up", "--workload", path.to_str().unwrap()]),
         temp.path(),
     )
     .unwrap_err();
-    assert!(error.to_string().contains("format 17"), "{error:#}");
+    assert!(error.to_string().contains("format 18"), "{error:#}");
     assert!(!temp.path().join(".atakit-emulator").exists());
 
     // Format 17 accepts build, registry, file main images and registry dependencies.
@@ -552,4 +552,33 @@ fn up_rejects_corrupt_atawl_packages_during_archive_inspection() {
             .contains("failed to inspect workload archive"),
         "{error:#}"
     );
+}
+
+#[test]
+fn hardfork_defaults_to_auto_and_cli_overrides_file() {
+    let temp = temp_dir();
+    workload(temp.path(), "atakit-workload.toml", "app");
+    let resolve =
+        |args: &[&str]| serde_json::to_value(resolve_up(&up(args), temp.path()).unwrap()).unwrap();
+    assert_eq!(
+        resolve(&["up", "--registration", "required", "--workload", "."])["hardfork"],
+        "auto"
+    );
+    fs::write(
+        temp.path().join("atakit-emulator.toml"),
+        "hardfork = 'bpo2'\n[[workloads]]\nfile = '.'\n",
+    )
+    .unwrap();
+    assert_eq!(resolve(&["up"])["hardfork"], "bpo2");
+    assert_eq!(resolve(&["up", "--hardfork", "auto"])["hardfork"], "auto");
+    assert_eq!(resolve(&["up", "--hardfork", "osaka"])["hardfork"], "osaka");
+    // Forward future names to Anvil instead of maintaining a second hardfork enum.
+    assert_eq!(
+        resolve(&["up", "--hardfork", "future-fork"])["hardfork"],
+        "future-fork"
+    );
+    let mut saved = resolve(&["up"]);
+    saved.as_object_mut().unwrap().remove("hardfork");
+    let restored: atakit_emulator::config::LaunchConfig = serde_json::from_value(saved).unwrap();
+    assert_eq!(serde_json::to_value(restored).unwrap()["hardfork"], "osaka");
 }

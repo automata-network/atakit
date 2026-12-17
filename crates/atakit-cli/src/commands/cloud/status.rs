@@ -18,6 +18,9 @@ use super::diagnose::display_text;
 use crate::config::Config;
 
 pub async fn run(args: StatusArgs, env: &Env, config: &Config) -> Result<()> {
+    if args.verification.trust_pack.collateral_trust_pack.is_some() && !args.verify {
+        anyhow::bail!("trust packs require cloud status --live --verify");
+    }
     if !args.watch {
         return run_once(&args, env, config).await;
     }

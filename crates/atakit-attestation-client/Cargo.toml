@@ -15,7 +15,8 @@ atakit-attestation.workspace = true
 atakit-cvm-encoding.workspace = true
 atakit-cvm-types.workspace = true
 atakit-core.workspace = true
-alloy.workspace = true
+alloy = { workspace = true, features = ["rpc-client", "json-rpc"] }
+tower = { version = "0.5", features = ["util"] }
 alloy-ext.workspace = true
 automata-dcap-network-registry.workspace = true
 automata-dcap-utils.workspace = true

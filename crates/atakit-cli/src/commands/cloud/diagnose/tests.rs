@@ -89,7 +89,7 @@ fn portal_claims_do_not_become_saved_expectations() {
     let config = Config::default();
     let status = json!({"base_image_ref":"untrusted/image:v1","chain":{"chain_id":31337,"registry_address":"0xdeadbeef"}});
     let mut report = Report::default();
-    compare_claims(&mut report, &state, &config, &status);
+    compare_claims(&mut report, &state, &config, None, false, &status);
     assert!(report
         .checks
         .iter()
@@ -97,6 +97,122 @@ fn portal_claims_do_not_become_saved_expectations() {
     assert!(claims(&status, false).starts_with("UNVERIFIED"));
     assert!(claims(&status, false).contains("31337"));
     assert!(config.chains.is_empty());
+}
+
+fn compare_with_saved_chain(
+    recorded: Option<&str>,
+    target_registration: Option<&str>,
+    status: &Value,
+) -> Report {
+    let mut config = Config::load_from_str(
+        r#"
+        [chains.test]
+        rpc_url = "https://rpc.test"
+        chain_id = 31337
+        session_registry = "0x1111111111111111111111111111111111111111"
+
+        [cloud.targets.target]
+        provider = "gcp"
+        vmtype = "c3-standard-4"
+        "#,
+    )
+    .unwrap();
+    let mut state = state();
+    state.init_env.chain = "test".into();
+    let target = config.cloud.targets.get_mut(&state.target_name).unwrap();
+    target.registration = target_registration.map(str::to_owned);
+    let registration = effective_registration(recorded, Some(target));
+    let mut report = Report::default();
+    compare_claims(
+        &mut report,
+        &state,
+        &config,
+        recorded,
+        super::super::registration_is_off(registration.as_deref()),
+        status,
+    );
+    report
+}
+
+fn outcome<'a>(report: &'a Report, name: &str) -> &'a Outcome {
+    &report
+        .checks
+        .iter()
+        .find(|c| c.name == name)
+        .unwrap()
+        .outcome
+}
+
+#[test]
+fn registration_off_uses_local_session_coordinates_even_with_a_verification_chain() {
+    let status = json!({
+        "base_image_ref": "image:v1",
+        "chain": {"registration": "off", "chain_id": 0, "registry_address": null}
+    });
+    // The target can supply the effective mode without a saved registration.
+    for (recorded, target, saved) in [
+        (Some("off"), "required", Outcome::Pass),
+        (None, "off", Outcome::NotChecked),
+    ] {
+        let report = compare_with_saved_chain(recorded, Some(target), &status);
+        assert!(!report.failed(), "{report:?}");
+        assert_eq!(outcome(&report, "Saved image"), &Outcome::Pass);
+        assert_eq!(outcome(&report, "Saved chain ID"), &Outcome::Pass);
+        assert_eq!(outcome(&report, "Saved registry"), &Outcome::NotChecked);
+        assert_eq!(outcome(&report, "Saved registration"), &saved);
+    }
+}
+
+#[test]
+fn registration_off_distinguishes_missing_claims_from_mismatches() {
+    let check =
+        |chain: Value| compare_with_saved_chain(Some("off"), None, &json!({"chain": chain}));
+    let pending = check(json!({"registration":"off","chain_id":null,"registry_address":null}));
+    assert!(!pending.failed());
+    assert_eq!(outcome(&pending, "Saved chain ID"), &Outcome::NotChecked);
+    for (claim, name) in [
+        (json!({"chain_id":31337}), "Saved chain ID"),
+        (
+            json!({"registry_address":"0x1111111111111111111111111111111111111111"}),
+            "Saved registry",
+        ),
+        (json!({"registration":"required"}), "Saved registration"),
+    ] {
+        assert_eq!(outcome(&check(claim), name), &Outcome::Fail);
+    }
+}
+
+#[test]
+fn portal_claims_cannot_disable_saved_chain_checks() {
+    for recorded in [Some("required"), Some("optional"), None] {
+        let mut status = json!({"chain": {
+            "registration": recorded,
+            "chain_id": 31337,
+            "registry_address": "0x1111111111111111111111111111111111111111"
+        }});
+        let target = recorded.map(|_| "off");
+        let check = |s: &Value| compare_with_saved_chain(recorded, target, s);
+        assert!(!check(&status).failed());
+        status["chain"]["registry_address"] = json!("0x2222222222222222222222222222222222222222");
+        assert_eq!(outcome(&check(&status), "Saved registry"), &Outcome::Fail);
+        status["chain"]["chain_id"] = json!(0);
+        status["chain"]["registration"] = json!("off");
+        assert_eq!(outcome(&check(&status), "Saved chain ID"), &Outcome::Fail);
+    }
+}
+
+#[test]
+fn optional_registration_failure_still_fails_after_local_fallback() {
+    let status = json!({"state":"Running", "chain": {
+        "registration": "optional",
+        "status": "failed",
+        "chain_id": 0,
+        "registry_address": "0x1111111111111111111111111111111111111111"
+    }});
+    let mut report = compare_with_saved_chain(Some("optional"), None, &status);
+    inspect_status(&mut report, &state(), &status, "cert");
+    assert_eq!(outcome(&report, "Saved chain ID"), &Outcome::Fail);
+    assert_eq!(outcome(&report, "Registration"), &Outcome::Fail);
 }
 
 #[test]

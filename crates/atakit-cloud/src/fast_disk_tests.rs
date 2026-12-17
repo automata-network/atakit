@@ -188,13 +188,22 @@ fn azure_vm_budget_checks_include_decimal_rounding() {
 
 struct AzureCatalogRunner {
     vm: serde_json::Value,
+    delay: std::time::Duration,
 }
 
 #[async_trait::async_trait]
 impl CommandRunner for AzureCatalogRunner {
     async fn run_capture(&self, program: &str, args: &[&str]) -> Result<CommandOutput, CloudError> {
         assert_eq!(program, "az");
+        if args.starts_with(&["vm", "list-usage"]) {
+            return Ok(CommandOutput {
+                status: 0,
+                stdout: "[]".into(),
+                stderr: String::new(),
+            });
+        }
         assert!(args.starts_with(&["vm", "list-skus"]));
+        tokio::time::sleep(self.delay).await;
         let result = if args.contains(&"virtualMachines") {
             json!([self.vm])
         } else {
@@ -213,6 +222,43 @@ impl CommandRunner for AzureCatalogRunner {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn azure_slow_catalog_queries_allow_live_latency_but_remain_bounded() {
+    let provider = CloudProviderConfig {
+        platform: PlatformKind::Azure,
+        subscription: Some("subscription".into()),
+        region: "eastus".into(),
+        project: None,
+        uefi: None,
+    };
+    let cfg = config("azure-ultra-disk", "Standard_DC2es_v6", "iops=1000");
+    let target = &cfg.targets["node"];
+    let mut runner = AzureCatalogRunner {
+        vm: json!({"name": target.vmtype, "capabilities":[{"name":"vCPUs","value":"2"}]}),
+        delay: std::time::Duration::from_secs(400),
+    };
+    crate::preflight::check(&provider, target, &runner)
+        .await
+        .unwrap();
+    crate::azure::capabilities::catalog(&provider, "disks", &runner)
+        .await
+        .unwrap();
+
+    runner.delay = std::time::Duration::from_secs(601);
+    assert!(crate::preflight::check(&provider, target, &runner)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("timed out"));
+    assert!(
+        crate::azure::capabilities::catalog(&provider, "disks", &runner)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("timed out")
+    );
+}
+
 #[tokio::test]
 async fn azure_preflight_checks_ultra_zone_and_local_vm_without_profiles() {
     let provider = CloudProviderConfig {
@@ -223,6 +269,7 @@ async fn azure_preflight_checks_ultra_zone_and_local_vm_without_profiles() {
         uefi: None,
     };
     let runner = AzureCatalogRunner {
+        delay: std::time::Duration::ZERO,
         vm: json!({"name":"Standard_DC32ads_v6",
         "locationInfo":[{"location":"eastus", "zones":["1","2"], "zoneDetails":[{
             "name":["1"], "capabilities":[{"name":"UltraSSDAvailable","value":"True"}]

@@ -235,6 +235,49 @@ fn print_info(
         println!();
     }
 
+    if let Some(dirs) = &m.shared_dirs {
+        section_header("Temporary filesystems and baby slots");
+        let mib = atakit_core::memory::MIB;
+        if let Some(size) = m.config.shm_size {
+            println!("  {:<18}{} MiB", "/dev/shm:", size / mib);
+        }
+        for (name, dir) in dirs {
+            println!(
+                "  {:<18}{name} ({} MiB)",
+                "Shared directory:",
+                dir.size / mib
+            );
+        }
+        for (name, slot) in &m.config.baby_container.slots {
+            if let Some(network) = slot.network {
+                use atakit_core::workload_manifest::BabyNetwork;
+                match network {
+                    BabyNetwork::Parent => println!(
+                        "  Baby slot {name} network: parent ({})",
+                        slot.parent_service
+                    ),
+                    BabyNetwork::Workload => {
+                        println!("  Baby slot {name} network: workload (<instance_id>.{name}.baby)")
+                    }
+                    BabyNetwork::None => println!("  Baby slot {name} network: none"),
+                }
+            }
+            if let Some(size) = slot.shm_size {
+                println!(
+                    "  Baby slot {name} /dev/shm: {} MiB per instance",
+                    size / mib
+                );
+            }
+            for storage in slot.storage.values() {
+                if let Some(name) = &storage.shared_dir {
+                    let mode = storage_access_label(storage.read_only(), false);
+                    println!("    shared-dir {name} -> {} ({mode})", storage.mount_path);
+                }
+            }
+        }
+        println!();
+    }
+
     // --- Disks ---
     if !m.disks.is_empty() {
         section_header("Disks");
@@ -245,17 +288,12 @@ fn print_info(
             }
             println!("  {:<18}{}", format!("{name}:"), flags.join("  "));
         }
-        if !m.config.storage.is_empty() {
-            for (label, storage) in &m.config.storage {
-                let mode = storage_access_label(storage.read_only(), storage.executable());
-                println!(
-                    "  {:<18}{}:{} -> {} ({mode})",
-                    format!("{label}:"),
-                    storage.disk,
-                    storage.base_path,
-                    storage.mount_path
-                );
-            }
+        println!();
+    }
+    if !m.config.storage.is_empty() {
+        section_header("Workload storage");
+        for (label, storage) in &m.config.storage {
+            println!("  {:<18}{}", format!("{label}:"), describe_mount(storage));
         }
         println!();
     }
@@ -267,6 +305,13 @@ fn print_info(
             for (name, dep) in deps {
                 println!("  {}", format!("[{name}]").bold());
                 println!("    {:<16}{}", "Image:", dep.image);
+                if let Some(size) = dep.shm_size {
+                    println!(
+                        "    {:<16}{} MiB",
+                        "/dev/shm:",
+                        size / atakit_core::memory::MIB
+                    );
+                }
                 if !dep.ports.is_empty() {
                     let ports_str = dep.ports.join(", ");
                     println!("    {:<16}{}", "Ports:", ports_str);
@@ -277,14 +322,8 @@ fn print_info(
                 if !dep.depends_on.is_empty() {
                     println!("    {:<16}{}", "Depends on:", dep.depends_on.join(", "));
                 }
-                if !dep.storage.is_empty() {
-                    for (label, storage) in &dep.storage {
-                        let mode = storage_access_label(storage.read_only(), storage.executable());
-                        println!(
-                            "    {:<16}{}: {}:{} -> {} ({mode})",
-                            "Storage:", label, storage.disk, storage.base_path, storage.mount_path
-                        );
-                    }
+                for (label, storage) in &dep.storage {
+                    println!("    {:<16}{label}: {}", "Storage:", describe_mount(storage));
                 }
             }
             println!();
@@ -378,6 +417,15 @@ fn format_string_or_array(s: &atakit_workload::manifest::StringOrArrayOut) -> St
 
 fn format_fw_port(p: &ManifestFirewallPort) -> String {
     format!("{}/{}", p.port, p.protocol)
+}
+
+fn describe_mount(storage: &atakit_workload::manifest::ManifestServiceStorage) -> String {
+    let mode = storage_access_label(storage.read_only(), storage.executable());
+    let source = match &storage.shared_dir {
+        Some(name) => format!("shared-dir {name}"),
+        None => format!("{}:{}", storage.disk, storage.base_path),
+    };
+    format!("{source} -> {} ({mode})", storage.mount_path)
 }
 
 fn storage_access_label(read_only: bool, executable: bool) -> &'static str {

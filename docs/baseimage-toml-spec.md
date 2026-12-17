@@ -239,6 +239,10 @@ List of PCR bindings applied when `unlock_method` includes `"tpm"`. Each entry a
 | `nofile-default` | positive integer | no | Default soft and hard open-file limit for each container; default `1048576`. |
 | `nofile-max` | positive integer | no | Maximum requested container limit and worker soft/hard limit; default `1048576`. |
 
+Format 18 sets the private `/dev/shm` capacity and any named temporary
+directories in the [workload manifest](atakit-workload-toml-spec.md#shared-memory-and-temporary-directories).
+There is no `shm-size-default` or `shm-size-max` in `baseimage.toml`.
+
 `nofile-default` must not exceed `nofile-max`. Before dropping worker privileges,
 Portal sets and reads back the worker's `RLIMIT_NOFILE` soft/hard limit. The
 ceiling must fit the kernel's `fs.nr_open`; inability to establish it stops the

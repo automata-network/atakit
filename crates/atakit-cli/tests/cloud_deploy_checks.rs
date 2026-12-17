@@ -18,6 +18,10 @@ impl Fixture {
             root.join("config/config.toml"),
             format!(
                 r#"
+[keys.test-owner]
+type = "es256k"
+mode = "provisioned"
+env = "TEST_OWNER_KEY"
 [cloud.providers.test]
 platform = "aws"
 region = "us-east-2"
@@ -104,6 +108,7 @@ esac
         let result = Command::new(env!("CARGO_BIN_EXE_atakit"))
             .args(["cloud", "deploy"])
             .args(args)
+            .env("TEST_OWNER_KEY", "01".repeat(32))
             .env("PATH", self.root.path().join("bin"))
             .env("ATAKIT_CONFIG_DIR", self.root.path().join("config"))
             .env("ATAKIT_DATA_DIR", self.root.path().join("data"))
@@ -237,6 +242,8 @@ fn deploy_registration_off_resolves_archive_and_keys_without_chain() {
     let archive = f.workload();
     let result = f.run(&[
         archive.to_str().unwrap(),
+        "--owner-key",
+        "test-owner",
         "--target",
         "first",
         "--check-only",
@@ -281,6 +288,8 @@ fn deploy_cpu_policy_rejection_precedes_cloud_access_in_both_modes() {
             let archive = f.workload();
             let mut args = vec![
                 archive.to_str().unwrap(),
+                "--owner-key",
+                "test-owner",
                 "--target",
                 "first,second",
                 "--yes",

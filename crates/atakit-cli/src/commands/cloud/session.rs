@@ -84,6 +84,16 @@ impl LifecycleReport {
     }
 }
 
+fn check_lifecycle_authority(portal: &super::session_access::VerifiedPortalAccess) -> Result<()> {
+    if portal.verified_tls.authority_kind()
+        == Some(atakit_attestation_client::SessionAuthorityKind::Packs)
+        && !super::registration_is_off(portal.registration.as_deref())
+    {
+        bail!("session management with registration required or optional needs chain verification; trust packs cannot confirm on-chain activity");
+    }
+    Ok(())
+}
+
 pub async fn run_new(args: SessionMutationArgs, env: &Env, config: &Config) -> Result<()> {
     run_mutation(LifecycleOperation::New, args, None, env, config).await
 }
@@ -116,6 +126,11 @@ async fn run_mutation(
     env: &Env,
     config: &Config,
 ) -> Result<()> {
+    if operation.requires_old_session()
+        && args.verification.trust_pack.collateral_trust_pack.is_some()
+    {
+        bail!("cloud session {} requires a chain-bound predecessor and a registry check; use chain verification instead of trust packs", operation.path());
+    }
     let (target, instance) =
         super::resolve_instance(&env.data_dir, &args.instance, args.target.as_deref())?;
     let _lock = atakit_cloud::resume::DeploymentLock::acquire(&env.data_dir, &target, &instance)?;
@@ -130,6 +145,7 @@ async fn run_mutation(
     .await?;
     eprintln!("{}", "done".green());
 
+    check_lifecycle_authority(&portal_access)?;
     let access = resolve_verified_session_access(portal_access, &args.verification, config).await?;
 
     eprint!("Verify current session... ");
@@ -362,6 +378,7 @@ pub async fn run_status(args: SessionStatusArgs, env: &Env, config: &Config) -> 
         });
         report.update_status(&status);
         write_report(&report_path, &report)?;
+        check_lifecycle_authority(&portal_access)?;
         let access = resolve_verified_session_access(portal_access, &args.verification, config)
             .await
             .context(

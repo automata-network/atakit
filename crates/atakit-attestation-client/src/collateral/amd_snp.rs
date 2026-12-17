@@ -492,18 +492,7 @@ async fn resolve_amd_snp_collateral_with_fetcher(
             .tee_evidence
             .as_ref()
             .ok_or_else(|| "SNP response is missing teeEvidence".to_string())?;
-        let auxiliary = evidence
-            .auxiliary
-            .as_ref()
-            .ok_or_else(|| "SNP response is missing teeEvidence.auxiliary".to_string())?;
-        let certificate_table = decode_base64url_limited(
-            auxiliary,
-            "SNP auxiliary certificate table",
-            MAX_AMD_COLLATERAL_BYTES,
-        )?;
-        return AmdSnpVerificationCollateral::from_certificate_table(&certificate_table, crls)
-            .map(Some)
-            .map_err(|error| error.to_string());
+        return gcp_snp_collateral(evidence.auxiliary.as_deref(), crls).map(Some);
     }
     if is_aws {
         let fetcher = fetcher.ok_or_else(|| "missing AMD KDS fetcher for AWS SNP".to_string())?;
@@ -512,6 +501,21 @@ async fn resolve_amd_snp_collateral_with_fetcher(
             .map(Some);
     }
     unreachable!("supported AMD SEV-SNP cloud checked above")
+}
+
+pub(crate) fn gcp_snp_collateral(
+    auxiliary: Option<&str>,
+    crls: Vec<Vec<u8>>,
+) -> Result<AmdSnpVerificationCollateral, String> {
+    let auxiliary =
+        auxiliary.ok_or_else(|| "SNP response is missing teeEvidence.auxiliary".to_string())?;
+    let certificate_table = decode_base64url_limited(
+        auxiliary,
+        "SNP auxiliary certificate table",
+        MAX_AMD_COLLATERAL_BYTES,
+    )?;
+    AmdSnpVerificationCollateral::from_certificate_table(&certificate_table, crls)
+        .map_err(|error| error.to_string())
 }
 
 /// Resolve AMD SEV-SNP collateral for a committed session evidence bundle.
@@ -846,6 +850,57 @@ mod tests {
                 "VLEK"
             )
         );
+    }
+
+    #[tokio::test]
+    async fn online_checks_request_a_crl_each_time_even_with_a_packed_list() {
+        use crate::pack::fixture::{collateral_builder, crl_der, round_trip, Publisher};
+        use crate::{PackCollateralPolicy, PackTrustSource, TrustPackKind, TrustSource};
+
+        let mut builder = collateral_builder("amd");
+        let packed = crl_der();
+        builder
+            .insert("payload/amd-snp-crl/milan.der", packed.clone())
+            .unwrap();
+        let pack = round_trip(
+            &builder,
+            TrustPackKind::CollateralTrust,
+            &Publisher::new(0x11),
+        )
+        .unwrap();
+        let source = PackTrustSource::new(vec![pack], vec![], Default::default()).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let router = Router::new().route(
+            "/vcek/v1/Milan/crl",
+            get({
+                let hits = hits.clone();
+                move || async move { vec![hits.fetch_add(1, Ordering::SeqCst) as u8] }
+            }),
+        );
+        let fetcher = KdsFetcher {
+            client: reqwest::Client::new(),
+            base_url: spawn_mock_router(router).await,
+            cache_dir: None,
+            cert_chain_ttl: CERT_CHAIN_CACHE_TTL,
+            retry_policy: fast_retry_policy(),
+        };
+        let response = test_azure_milan_response(0xab);
+        let online = TrustSource::Packs(
+            source
+                .clone()
+                .with_collateral_policy(PackCollateralPolicy::Online),
+        );
+        for i in 0..2 {
+            let lists = resolve_amd_snp_crls(&response, online.amd_snp_crls(), Some(&fetcher))
+                .await
+                .unwrap();
+            assert_eq!(lists, vec![vec![i as u8]]);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(resolve_amd_snp_crls(&response, online.amd_snp_crls(), None)
+            .await
+            .is_err());
+        assert_eq!(TrustSource::Packs(source).amd_snp_crls(), vec![packed]);
     }
 
     #[tokio::test]

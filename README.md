@@ -10,33 +10,102 @@ All-in-one CLI for creation, provisioning, and management of Confidential Virtua
 - **On-chain integration** -- publish and deactivate workload specs on the on-chain WorkloadRegistry; query specs by workload ID
 - **Cloud deployment** -- deploy workloads to CVM instances on GCP, AWS, and Azure, with full orchestration of images, firewall rules, disks, and instances
 - **Deployment management** -- status, SSH, serial console, destroy with selective resource preservation
+- **Peer verification** — verify a live Portal or a session bundle with the optional [verifierd service](#verify-peer-sessions-with-verifierd).
+
+## Workload format 18
+
+Use **Atakit CLI v0.8.3** with Automata Linux
+[**v0.4.2**](https://github.com/automata-network/automata-linux/releases/tag/v0.4.2)
+or [**v0.4.2-debug**](https://github.com/automata-network/automata-linux/releases/tag/v0.4.2-debug).
+Both images require `format = 18` in `atakit-workload.toml` at startup and
+after reboot. Rebuild older workloads and update their trusted measurements.
+Automata Linux v0.4.1 still requires format 17.
+
+Each main container, dependency and baby instance has a private
+`/dev/shm`. Set `shm-size = "1GB"` on the service or slot to raise the
+default of 64 MiB. Use `[shared-dirs.<name>]` and explicit storage grants
+for [cross-container files and sockets](docs/atakit-workload-toml-spec.md#shared-memory-and-temporary-directories).
+
+A baby slot shares the parent service network by default. Set
+`network = "none"` under `[baby-container.slots.<name>]` to give each
+instance only private loopback, even when the emulator runs the parent
+on the host network. Choose `network = "workload"` for a separate IP on
+the service network and the alias `<instance_id>.<slot>.baby`. This requires
+a Compose bridge. With Docker, use the alias as written. On Automata
+Linux, append `.dns.podman` so missing names stay local to Podman.
+Linux emulation with required registration uses host
+networking and rejects that choice. See the [network and socket example](docs/atakit-workload-toml-spec.md#baby-container-networking).
+
+The emulator uses the startup copy of `atakit-workload.toml` for both
+Compose and baby containers. Use a fresh runtime directory after editing
+the workload definition. Compose emits a single named local `tmpfs`
+volume for each shared directory. The Podman CLI applies `noexec,nosuid,nodev`
+directly to baby container mounts. For Compose services, the engine and
+Compose provider determine which volume flags reach the container.
+The engine can discard contents when its last user stops. Host processes launched outside
+containers keep the host memory settings and do not receive these mounts.
+Test exact mount flags and lifetime on Portal.
 
 ## Install
 
-Use **Atakit CLI 0.7.9** with **Automata Linux v0.3.9** or
-**v0.3.9-debug**. Both images require workload manifest **format 16** at initial
-startup and after reboot. New workload templates use format 16. The workload
-library also reads older formats; that does not make them deployable on v0.3.9.
-
-Download `atakit-v0.7.9-linux-amd64` or `atakit-v0.7.9-macos-arm64` from the
-[v0.7.9 release](https://github.com/automata-network/atakit/releases/tag/v0.7.9).
+Download `atakit-v0.8.3-linux-amd64` or `atakit-v0.8.3-macos-arm64` from the
+[v0.8.3 release](https://github.com/automata-network/atakit/releases/tag/v0.8.3).
 Verify the matching `.sha256` file before putting
-the binary on your `PATH`. `atakit --version` must print `atakit 0.7.9`.
+the binary on your `PATH`. `atakit --version` must print `atakit 0.8.3`.
 
-To build from the signed release tag:
+To build from source, verify the signed release tag before checking it out.
 
 ```sh
-git checkout v0.7.9
+git verify-tag v0.8.3
+git checkout v0.8.3
 cargo install --locked --path crates/atakit-cli
 ```
 
-The checkout includes the `atakit-portal-chain` verifier in
-`crates/atakit-portal-chain`.
+The verifierd container is public and can be pulled separately without a GHCR login.
 
 For disk profiles, Local SSD, encryption queues, THP and CPU controls, see the
 [runtime configuration guide](docs/runtime-configuration.md).
 For owner-signed file and environment replacements, see
 [unmeasured-data updates](docs/unmeasured-data-update-spec.md).
+
+## Verify peer sessions with verifierd
+
+Add `"atakit-verifierd"` to the parent service's `depends_on` list in
+`atakit-workload.toml`. Pin the public [verifierd v0.1.0 image](https://github.com/orgs/automata-network/packages/container/package/atakit-verifierd)
+by its Linux AMD64 manifest digest.
+
+```toml
+[dependencies.atakit-verifierd]
+image = "ghcr.io/automata-network/atakit-verifierd@sha256:edb348f440bd878750eeb4f28ee516c99f82bfc8abbd6260bd136b537ed6cf13"
+```
+
+**Verify the downloaded image before building.** Compare the digest below
+with the v0.1.0 digest from a release source you trust. Stop if the pull
+fails or the digests differ.
+
+```sh
+image='ghcr.io/automata-network/atakit-verifierd@sha256:edb348f440bd878750eeb4f28ee516c99f82bfc8abbd6260bd136b537ed6cf13'
+podman pull --quiet --platform linux/amd64 "$image" >/dev/null &&
+  podman image inspect --format '{{.Digest}}' "$image"
+```
+
+`atakit workload build` bundles the verifier in the `.atawl` and includes
+its identity in the workload measurement. Run `atakit workload info <archive.atawl>`
+to confirm the dependency reference before publishing.
+
+On a trusted workload network, check `GET http://atakit-verifierd:9100/v1/health`.
+If untrusted containers share the network, use a
+[private Unix socket](crates/atakit-verifierd/README.md#configure-the-listener).
+Send the expected `base_image`, `workload` and your own trust inputs with
+each JSON request. Choose one POST route per verification.
+
+| Evidence | Registry (`chain`) | Signed archives (`trust_packs`) |
+|---|---|---|
+| Live `target_portal` | `/v1/verify/portal/chain` | `/v1/verify/portal/trust-packs` |
+| `session_evidence` and your original `expected_challenge` | `/v1/verify/session-bundle/chain` | `/v1/verify/session-bundle/trust-packs` |
+
+See the [verifierd README](crates/atakit-verifierd/README.md) for local
+testing, listener settings and the request fields for each trust source.
 
 ## Quickstart (GCP)
 
@@ -100,8 +169,8 @@ session_registry    = "0x7575BceC155b272077C87aD3Ae5Ef54Cf9DC6601"
 # workload_registry and base_image_registry are resolved from session_registry.
 tee_backend         = "auto"       # SNP -> ZK, TDX -> Solidity
 
-[owner_operations]
-op_expiry_seconds   = 3600
+[publish]
+owner_key = "owner"
 
 # secp256k1 private keys, read from the files created in step 1.
 [keys.owner]
@@ -133,12 +202,10 @@ provider = "gcp"
 vmtype   = "c3-standard-4"
 ```
 
-The example sets `owner_operations.op_expiry_seconds` to 3600 seconds. If
-omitted, it defaults to 300 seconds. Initial session registration uses this
-window for both proof generation and transaction submission; slow network
-proving can exhaust the default. This is the validity period of an owner-signed
-operation, not the lifetime of the registered session. A longer window keeps
-that signed operation valid for longer.
+For automatic registration, Portal v0.4.2 generates the proofs before
+starting the owner authorization window. The default window is 300 seconds.
+Caller-authorized operations keep their original deadlines. The registered
+session lifetime is separate.
 
 ### 3. Build and deploy
 
@@ -147,10 +214,11 @@ that signed operation valid for longer.
 atakit image ls --remote
 
 # Pull the base image for GCP into the local store
-atakit image pull <image_name>:<version> gcp
+atakit image pull automata-linux:v0.4.2 gcp
 
 # Scaffold + build a workload (or point -d at your own).
 atakit workload create my-service
+# Set workload.image in my-service/atakit-workload.toml to your application image.
 atakit workload build -d ./my-service
 
 # If the workload declares package data paths, measured files default to
@@ -162,7 +230,7 @@ atakit workload build -d ./my-service \
   --unmeasured-data-root ./unmeasured-data
 
 # Deploy it. The base image is uploaded to your GCP project automatically.
-atakit cloud deploy my-service:v0.0.1 --target gcp-tdx --image <image_name>:<version> \
+atakit cloud deploy my-service:v0.0.1 --target gcp-tdx --image automata-linux:v0.4.2 \
   --unmeasured-data-root ./operator-secrets
 ```
 
@@ -188,21 +256,21 @@ atakit image ls
 atakit image ls --remote
 
 # Inspect local publisher identity from baseimage.toml (unverified local metadata)
-atakit image inspect automata-linux:v0.3.7-debug
-atakit image inspect automata-linux:v0.3.7-debug --json
+atakit image inspect automata-linux:v0.4.2-debug
+atakit image inspect automata-linux:v0.4.2-debug --json
 
 # Query a specific GitHub repository
 atakit image ls --remote --repo automata-network/debug-linux
 
 # Pull an image for a specific platform
-atakit image pull automata-linux:v0.3.9-debug gcp
+atakit image pull automata-linux:v0.4.2-debug gcp
 
 # Remove a local image
-atakit image rm automata-linux:v0.3.9-debug
+atakit image rm automata-linux:v0.4.2-debug
 
 # Export/import portable .atabi archives
-atakit image export automata-linux:v0.3.9-debug
-atakit image import automata-linux-v0.3.9-debug-gcp.atabi
+atakit image export automata-linux:v0.4.2-debug
+atakit image import automata-linux-v0.4.2-debug-gcp.atabi
 ```
 
 ### Workload management
@@ -244,7 +312,7 @@ atakit workload spec <workload-id>
 
 Run workloads locally against a native Portal Unix socket (local-bound by default,
 no Anvil or signing keys required; opt into `--registration required` for a local
-Anvil fork with mocked hardware verifiers). Supports format-17 source configs,
+Anvil fork with mocked hardware verifiers). Supports format-18 source configs,
 direct `.atawl` archives, Compose parity, and all 11 `/baby-container/*` endpoints.
 
 ```sh
@@ -272,23 +340,23 @@ Requires a configured target in `config.toml` (see [Configuration](#configuratio
 
 ```sh
 # Deploy a workload to a cloud CVM
-atakit cloud deploy my-service:v0.0.1 --target my-gcp --image automata-linux:v0.3.9-debug
+atakit cloud deploy my-service:v0.0.1 --target my-gcp --image automata-linux:v0.4.2-debug
 
 # Check the same deployment without creating cloud resources or initialization credentials
-atakit cloud deploy my-service:v0.0.1 --target my-gcp --image automata-linux:v0.3.9-debug --check-only
+atakit cloud deploy my-service:v0.0.1 --target my-gcp --image automata-linux:v0.4.2-debug --check-only
 
 # Deploy with a custom instance name
-atakit cloud deploy my-service:v0.0.1 --target my-gcp --image automata-linux:v0.3.9-debug --name my-instance
+atakit cloud deploy my-service:v0.0.1 --target my-gcp --image automata-linux:v0.4.2-debug --name my-instance
 
 # Upload a base image to the cloud without deploying
-atakit cloud image upload automata-linux:v0.3.9-debug --provider gcp
+atakit cloud image upload automata-linux:v0.4.2-debug --provider gcp
 
 # Initialize an already-deployed instance with a workload
 atakit cloud init my-instance my-service:v0.0.1 --target my-gcp
 
 # Supply unmeasured data at deploy/init time when the workload declares it.
 atakit cloud deploy my-service:v0.0.1 --target my-gcp \
-  --image automata-linux:v0.3.9-debug \
+  --image automata-linux:v0.4.2-debug \
   --unmeasured-data-root ./unmeasured-data
 atakit cloud init my-instance my-service:v0.0.1 --target my-gcp \
   --unmeasured-data-root ./unmeasured-data
@@ -329,8 +397,11 @@ block number, it checks revocation and authenticates `getSignedWorkload` and
 `getSignedVariant` responses against the requested publisher-qualified IDs.
 It checks the signed workload's base-image permission and ordinary attribute
 requirements for the target platform and machine when both policies have valid
-signatures. A missing signature, or a signed-policy getter that reverts or returns
-no data, produces a warning and a `Continue? [y/N]` prompt before VM creation:
+signatures. If the variant signature is missing or the signed lookup reverts
+or returns no data, the CLI calls `getVariant` at the same block. A missing
+or mismatched variant stops deployment, including with `--yes`. For existing
+records, a missing or unavailable signature triggers a warning and a
+`Continue? [y/N]` prompt before VM creation.
 
 > Publisher policy signatures are missing or unavailable. Deployment may fail if
 > the selected image requires signed policies.
@@ -430,19 +501,18 @@ uefi     = "~/.local/share/atakit/firmware/ovmf.fd"
 
 [cloud.targets.qemu-local]
 provider  = "qemu"
-image     = "automata-linux:v0.3.9-debug"   # uses qemu_disk.qcow2 from the image store
+image     = "automata-linux:v0.4.2-debug"   # uses qemu_disk.qcow2 from the image store
 owner_key = "qemu-owner"
 ```
 
-Without `owner_key`, the CLI currently sends a self-generated owner descriptor
-that the portal rejects because it has no private key. This is a known
-producer/consumer mismatch; the explicit development key above is the working
-path.
+The CLI checks the provisioned owner key before deploying with immediate
+initialization. With `--skip-init`, you can supply the key later using
+`cloud init --owner-key qemu-owner`. Image-only deployments need no owner key.
 
-Then:
+Run the workload with the configured target.
 
 ```sh
-atakit image pull automata-linux:v0.3.9-debug qemu
+atakit image pull automata-linux:v0.4.2-debug qemu
 atakit cloud deploy my-service:v0.0.1 --target qemu-local
 
 atakit cloud ls                              # qemu deployments listed alongside cloud
@@ -545,8 +615,7 @@ owner_key = "owner"
 # identifies the chain relayer and may be self_generated. ZK prover credentials
 # are selected by a named [provers] profile referenced from [chains]. With
 # registration = "off", chain, gas_wallet, and prover credentials may be
-# omitted, but the owner-key producer/consumer mismatch described above still
-# requires an owner_key until the implementation is fixed.
+# omitted. The portal still needs the provisioned owner key.
 [cloud.providers.gcp]
 platform = "gcp"
 project  = "my-gcp-project"
@@ -566,12 +635,12 @@ gas_wallet   = "gas"
 [cloud.targets.gcp-tdx]
 provider = "gcp"
 vmtype   = "c3-standard-4"          # c3-standard-* → TDX, n2d-standard-* → SEV-SNP
-image    = "automata-linux:v0.3.9-debug"
+image    = "automata-linux:v0.4.2-debug"
 
 [cloud.targets.azure-snp]
 provider = "azure"
 vmtype   = "Standard_DC2as_v5"      # *as_v5/v6 → SEV-SNP, *es_v6 → TDX
-image    = "automata-linux:v0.3.9-debug"
+image    = "automata-linux:v0.4.2-debug"
 ```
 
 ### CPU choices and open-file limits
@@ -598,7 +667,7 @@ for permissions and status fields.
 A workload developer can set `nofile` on the main workload, a dependency or a
 baby slot. This sets both the soft and hard per-process open-file limit; sockets
 count toward it. Omission emits JSON `null` and uses the base-image default.
-For v0.3.9, both the default and ceiling are 1,048,576. These are signed workload
+For v0.4.2, both the default and ceiling are 1,048,576. These are signed workload
 settings, not operator overrides. See the
 [workload specification](docs/atakit-workload-toml-spec.md).
 
@@ -607,7 +676,7 @@ settings, not operator overrides. See the
 Each workload is defined by a single `atakit-workload.toml` file:
 
 ```toml
-format = 16
+format = 18
 
 [package]
 measured-data = ["/config/cert.pem"]
@@ -616,6 +685,8 @@ unmeasured-data = ["/runtime.env"]
 [workload]
 name = "my-service"
 version = "v0.0.1"
+base-image-mode = "whitelist"
+base-image = ["0xaef8fc89416f01494ec6534de68d30aab26d7598db8a05967b0ba7d3ecb259d2/automata-linux:v0.4.2"]
 
 image = { build = ".", containerfile = "Containerfile" }
 ports = ["3000:3000"]
@@ -631,6 +702,9 @@ RUST_LOG = "info"
 "atakit.attestation.v1.tee.amd-sev-snp.debug.enabled" = [false]
 ```
 
+The example allows the v0.4.2 release image. Verify the publisher
+fingerprint against a trusted copy before building.
+
 Package data paths are logical absolute paths. `/config/cert.pem` is read from
 `<workload-dir>/measured-data/config/cert.pem` by default and included in the
 archive. `/runtime.env` is declared in the archive, but its contents are
@@ -643,14 +717,14 @@ declarations from another root, and on `cloud deploy`, `cloud init`, or
 `--unmeasured-data-dir` remains as a deprecated alias for the deploy/init
 commands.
 
-Format 16 always emits the measured `manifest.json` `config.attributes` map,
+Format 18 always emits the measured `manifest.json` `config.attributes` map,
 even when `[workload.attributes]` is absent. Custom attribute names accept
 string arrays. An empty custom array requires the base image to declare the
 attribute and accepts any declared value; it does not deny every value. The six
 reserved verified TEE names use Boolean arrays, Intel TDX TCB status names, or
 one packed AMD SEV-SNP bytes32 value as defined by the full specification.
 
-See [`docs/atakit-workload-toml-spec.md`](docs/atakit-workload-toml-spec.md) for the full specification.
+See [the workload manifest reference](docs/atakit-workload-toml-spec.md) for the full specification.
 
 ## Project structure
 
@@ -665,6 +739,7 @@ crates/
   atakit-workload/     # Workload build, registry, and on-chain operations
   atakit-attestation/  # Network-free attestation verification
   atakit-attestation-client/ # Read-only RPC and portal verification client
+  atakit-verifierd/    # Stateless peer verification over HTTP or a Unix socket
   atakit-cloud/        # GCP, Azure, AWS, and QEMU deployment backends
   atakit-cli/          # CLI parsing, presentation, and external subcommands
 ```

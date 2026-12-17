@@ -22,7 +22,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.8.1"
+version = "0.8.3"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -36,6 +36,7 @@ tracing = "0.1"
 thiserror = "2"
 libc = "0.2"
 alloy-primitives = { version = "1.6.1", features = ["rlp"] }
+alloy-hardforks = "0.2.13"
 alloy-sol-types = "1.6.1"
 alloy-rlp = "0.3"
 

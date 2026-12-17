@@ -26,6 +26,20 @@ select another folder. Use `--target NAME` instead of the target prefix if desir
 confirmation. `cloud reboot` currently supports AWS; other providers use their
 normal reboot mechanism.
 
+The development CLI accepts signed trust packs for `update` (including
+`--check`), `status` and `discard`. Supply `--collateral-trust-pack`, `--collateral-publisher-key`,
+`--workload-trust-pack` and `--workload-publisher-key` together. Use
+`--no-chain` if the deployment or target selects a chain. The CLI rejects
+a mix of packs with chain verification, explicit measurements, manual workload
+PCR values or explicit vendor trust inputs.
+
+Before collecting local files or signing any of these requests, the CLI checks the
+workload publisher, name, version, verified base image, both PCR23 policies
+and required attributes against the signed workload pack. This also applies
+after failed startup. A matching signed policy authenticates the fetched
+manifest without a saved workload archive. The publisher keys verify packs.
+The owner key still authorizes updates, status requests and discards.
+
 Both update modes fetch the exact manifest from verified Portal. The client
 checks the saved workload identity and the manifest measurement when the
 workload is bound. Failed startup resets PCR23; that case relies on the trusted

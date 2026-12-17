@@ -28,7 +28,9 @@ use crate::portal::session::{
 use crate::trust::builder::TrustAnchorsBuilder;
 use crate::trust::measurement::write_tls_attestation_report;
 use crate::trust::request::CollateralRequest;
-use crate::trust::source::{ChainTrustSource, ExplicitTrustSource, PackTrustSource, TrustSource};
+use crate::trust::source::{
+    ChainTrustSource, ExplicitTrustSource, PackCollateralPolicy, PackTrustSource, TrustSource,
+};
 use atakit_cvm_types::AppRef;
 
 const MAX_TLS_ATTESTATION_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -236,14 +238,8 @@ impl PortalTlsVerificationMode {
 
 /// Resolve Intel TDX DCAP collateral for the selected trust source.
 ///
-/// In trust-pack mode the configured packs are consulted first, and only a
-/// genuine miss reaches the configured collateral source. Vendor collateral is
-/// self-authenticating, so fetching what a pack does not contain is an
-/// availability choice rather than a trust one — but an entry that is present
-/// and unusable fails the verification, because fetching past a broken pinned
-/// entry would make pinning advisory.
-///
-/// Every other mode resolves exactly as before.
+/// The CLI prefers matching snapshots. Online verification checks the
+/// configured source even when the caller supplied a matching snapshot.
 async fn resolve_tdx_dcap_for_source(
     response: &TlsAttestationResponse,
     trust_source: &TrustSource,
@@ -260,6 +256,7 @@ pub(crate) async fn resolve_tdx_dcap_for_source_quote(
     };
     if let TrustSource::Packs(packs) = trust_source {
         match packs.select_tdx_dcap_collateral(&quote) {
+            Ok(Some(_)) if packs.collateral_policy == PackCollateralPolicy::Online => {}
             Ok(Some(collateral)) => return Ok(Some(collateral)),
             Err(error) => return Err(error.to_string()),
             Ok(None) => {
@@ -552,6 +549,11 @@ async fn prepare(
     // The window is checked before anything else, including before the portal
     // is contacted, because this is the boundary every caller crosses.
     if let TrustSource::Packs(source) = trust_source {
+        if source.collateral_policy == PackCollateralPolicy::Offline {
+            return Err(PortalVerificationError::Config {
+                message: "offline verification requires a supplied session bundle".into(),
+            });
+        }
         source.ensure_valid_now()?;
     }
     let measurement_policy = Some(match cached {
@@ -642,11 +644,7 @@ async fn prepare(
             )
         } else {
             let resolved = async {
-                let amd_snp_crls = match trust_source {
-                    TrustSource::Explicit(source) => source.amd_snp_crls().to_vec(),
-                    TrustSource::Packs(source) => source.amd_snp_crls().to_vec(),
-                    TrustSource::Chain(_) => Vec::new(),
-                };
+                let amd_snp_crls = trust_source.amd_snp_crls();
                 let intel = resolve_tdx_dcap_for_source(&response, trust_source)
                     .await
                     .map_err(|detail| ("tdx-dcap-collateral", detail))?;

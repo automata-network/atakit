@@ -1,6 +1,6 @@
 # Native workload emulator
 
-`atakit emulator` runs format-17 workloads locally against per-service Portal
+`atakit emulator` runs format-18 workloads locally against per-service Portal
 Unix sockets, supporting both:
 
 - **Local-bound mode (`--registration off`, default):** Requires no Anvil and no
@@ -109,6 +109,12 @@ the developer retains control of A. The diagram shows the default native socket
 transport and example ports. Forking A from a public chain is optional when A
 already contains the required contracts.
 
+Anvil chooses the gas limit for each local transaction. The emulator checks
+`eth_estimateGas` before submitting the same request with `eth_sendTransaction`.
+If estimation fails, it stops before consuming a nonce. Both requests and
+`eth_call` omit the `gas` field. The emulator logs the estimate and the gas
+used on receipt. The active node and fork determine which limits apply.
+
 ## Prerequisites
 
 - Build/install the current `atakit` CLI and put Foundry's `anvil` on `PATH`.
@@ -148,8 +154,9 @@ Use `--runtime-dir PATH` consistently when managing a nondefault runtime.
 
 ## Start
 
-Run your development Anvil A first. It may already contain your deployed business
-contracts and may itself fork Hoodi. Keep it running with historical states enabled:
+For chain-bound sessions, start your development Anvil A first. It may already
+contain your deployed business contracts and may itself fork Hoodi. Keep it
+running with historical states enabled:
 
 ```sh
 anvil --fork-url https://ethereum-hoodi-rpc.publicnode.com \
@@ -165,7 +172,7 @@ Chain selection is CLI/file `chain`, then the selected cloud target’s `chain`
 B inherits A's actual chain ID, including when it differs from the public chain.
 
 ```sh
-atakit emulator up --workload ./atakit-workload.toml
+atakit emulator up --registration required --workload ./atakit-workload.toml
 atakit emulator status
 atakit emulator env --format dotenv
 atakit emulator exec -- cargo run
@@ -173,7 +180,28 @@ atakit emulator stop  # save chain/session state for restart
 ```
 
 `up` starts a managed background process. Use `--foreground` for terminal logs and
-Ctrl-C shutdown. Its Anvil B defaults to `127.0.0.1:8546`; `--anvil-port` changes it.
+Ctrl-C shutdown. In chain-bound mode Anvil B defaults to `127.0.0.1:8546`.
+Use `--anvil-port` to change the port.
+
+### Chain-bound hardfork
+
+For a new environment, `--hardfork auto` (the default) starts Anvil B with its
+own default. The emulator requires Osaka or later and checks that the P-256
+precompile at `0x100` accepts a valid signature and rejects an invalid one.
+If the default is too old or fails this check, the emulator retries once with
+Osaka at the same block. RPC and startup errors are reported directly.
+
+Use `--hardfork osaka` or a newer concrete name supported by Anvil to select a
+fork explicitly. This overrides the top-level `hardfork` setting in
+`atakit-emulator.toml`. An incompatible explicit choice fails immediately.
+Local sessions (`--registration off`) run without Anvil.
+
+`atakit emulator status --json` reports the active `hardfork`. Target detection,
+startup, refresh and automatic resume use the same concrete fork. Checkpoints
+without this field resume on Osaka. Use a fresh `--runtime-dir` to change forks
+without losing a saved environment. If a newer Anvil cannot decode a checkpoint,
+restart with the Anvil version that wrote it.
+
 The default Portal socket is created directly at `<runtime>/<instance>/root/run/atakit-portal.sock`.
 Use `--output-socket /absolute/path/portal.sock` to override it. No socket alias is created; clients using an override must connect to that explicit path.
 Add generated `portal.sock` and the private runtime directory to your project
@@ -202,6 +230,7 @@ Save the configuration as `atakit-emulator.toml` in your project directory:
 ```toml
 fork-url = "http://127.0.0.1:8545"
 anvil-port = 8546
+hardfork = "auto"  # Used with registration = "required", minimum Osaka
 runtime-dir = ".atakit-emulator"
 
 [[workloads]]

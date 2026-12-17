@@ -13,7 +13,9 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
-use crate::collateral::amd_snp::resolve_amd_snp_collateral_for_session_bundle;
+use crate::collateral::amd_snp::{
+    gcp_snp_collateral, resolve_amd_snp_collateral_for_session_bundle,
+};
 use crate::collateral::intel_tdx::tdx_collateral_quote_from_session_bundle;
 use crate::portal::session::{
     build_supplied_session_trust, committed_session_maa_keys, enforce_required_binding,
@@ -22,7 +24,7 @@ use crate::portal::session::{
 use crate::portal::tls::{resolve_tdx_dcap_for_source_quote, session_authority};
 use crate::trust::builder::TrustAnchorsBuilder;
 use crate::trust::request::CollateralRequest;
-use crate::trust::source::{TrustProvenance, TrustSource};
+use crate::trust::source::{PackCollateralPolicy, PackTrustSource, TrustProvenance, TrustSource};
 use crate::{AttestationClientError, PortalVerificationError, SessionVerificationMode};
 
 /// The exact response returned by `GET /session/evidence-bundle`.
@@ -33,6 +35,36 @@ pub struct ChallengeBoundSessionEvidence {
     request_binding: SessionRequestBinding,
 }
 
+// Serde accepts positional arrays for derived structs. Walk the signed
+// value after typed decoding, which already checks field names, bounds and
+// hash strings. Format 3 uses arrays only for PCR records and event hashes.
+fn check_bundle_objects(value: &serde_json::Value) -> Result<(), serde_json::Error> {
+    use serde_json::Value;
+    let fields = value
+        .as_object()
+        .ok_or_else(|| serde_json::Error::custom("expected evidence object"))?;
+    for (key, field) in fields {
+        match field {
+            Value::Object(_) => check_bundle_objects(field)?,
+            Value::Array(items) => match key.as_str() {
+                "pcr_values" | "event_log_hashes" | "pcr_specs256" | "pcr_specs384" => {
+                    for item in items {
+                        check_bundle_objects(item)?;
+                    }
+                }
+                "sha256" | "sha384" => {}
+                _ => {
+                    return Err(serde_json::Error::custom(
+                        "unexpected positional array in evidence",
+                    ))
+                }
+            },
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl ChallengeBoundSessionEvidence {
     /// Validate an exact portal evidence-bundle value without changing the
     /// value that `request_binding.signature` covers.
@@ -41,6 +73,7 @@ impl ChallengeBoundSessionEvidence {
         request_binding: SessionRequestBinding,
     ) -> Result<Self, serde_json::Error> {
         let typed_bundle = serde_json::from_value(evidence_bundle.clone())?;
+        check_bundle_objects(&evidence_bundle)?;
         Ok(Self {
             evidence_bundle: typed_bundle,
             signed_evidence_bundle: evidence_bundle,
@@ -72,19 +105,41 @@ impl<'de> Deserialize<'de> for ChallengeBoundSessionEvidence {
         #[serde(deny_unknown_fields)]
         struct WireEvidence {
             evidence_bundle: Box<RawValue>,
-            request_binding: SessionRequestBinding,
+            request_binding: Box<RawValue>,
         }
 
-        let wire = WireEvidence::deserialize(deserializer)?;
+        // Also require a map when a caller uses the library directly.
+        struct EvidenceVisitor;
+        impl<'de> serde::de::Visitor<'de> for EvidenceVisitor {
+            type Value = WireEvidence;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a session evidence object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<WireEvidence, M::Error> {
+                WireEvidence::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        let wire = deserializer.deserialize_map(EvidenceVisitor)?;
+        // RawValue starts at the first JSON token. Parse the original
+        // bytes so duplicate field checks still run.
+        if !wire.request_binding.get().starts_with('{') {
+            return Err(D::Error::custom("expected request_binding object"));
+        }
+        let request_binding =
+            serde_json::from_str(wire.request_binding.get()).map_err(D::Error::custom)?;
         let evidence_bundle =
             serde_json::from_str::<SessionEvidenceBundle>(wire.evidence_bundle.get())
                 .map_err(D::Error::custom)?;
         let signed_evidence_bundle =
             serde_json::from_str(wire.evidence_bundle.get()).map_err(D::Error::custom)?;
+        check_bundle_objects(&signed_evidence_bundle).map_err(D::Error::custom)?;
         Ok(Self {
             evidence_bundle,
             signed_evidence_bundle,
-            request_binding: wire.request_binding,
+            request_binding,
         })
     }
 }
@@ -167,7 +222,8 @@ impl PreparedSuppliedSessionBundleVerification {
 }
 
 /// Resolve every asynchronous input for a caller-supplied session bundle
-/// without contacting a peer portal.
+/// without contacting a peer portal. Pack callers can require offline
+/// verification with [`PackCollateralPolicy::Offline`].
 pub async fn prepare_supplied_session_bundle(
     request: SuppliedSessionBundleVerificationRequest,
 ) -> Result<PreparedSuppliedSessionBundleVerification, PortalVerificationError> {
@@ -211,16 +267,28 @@ async fn prepare_bundle(
     if let TrustSource::Packs(source) = &trust_source {
         source.ensure_valid_now()?;
     }
-
     let tdx_quote =
         tdx_collateral_quote_from_session_bundle(&typed_bundle).map_err(bundle_resolution_error)?;
-    let intel_tdx_dcap_collateral = resolve_tdx_dcap_for_source_quote(tdx_quote, &trust_source)
-        .await
-        .map_err(bundle_resolution_error)?;
-    let amd_snp_collateral =
-        resolve_amd_snp_collateral_for_session_bundle(&typed_bundle, trust_source.amd_snp_crls())
+    // Keep the offline path separate from every network-capable resolver.
+    let (intel_tdx_dcap_collateral, amd_snp_collateral) = match &trust_source {
+        TrustSource::Packs(packs) if packs.collateral_policy == PackCollateralPolicy::Offline => {
+            match tdx_quote {
+                Some(quote) => (Some(packed_tdx_collateral(packs, &quote)?), None),
+                None => (None, packed_snp_collateral(packs, &typed_bundle)?),
+            }
+        }
+        _ => (
+            resolve_tdx_dcap_for_source_quote(tdx_quote, &trust_source)
+                .await
+                .map_err(bundle_resolution_error)?,
+            resolve_amd_snp_collateral_for_session_bundle(
+                &typed_bundle,
+                trust_source.amd_snp_crls(),
+            )
             .await
-            .map_err(bundle_resolution_error)?;
+            .map_err(bundle_resolution_error)?,
+        ),
+    };
     let collateral_request =
         CollateralRequest::from_session_bundle(&typed_bundle, amd_snp_collateral.as_ref())
             .map_err(bundle_resolution_error)?;
@@ -329,6 +397,48 @@ fn client_error(error: AttestationClientError) -> PortalVerificationError {
             PortalVerificationError::SessionVerification { failure }
         }
         error => bundle_resolution_error(error.to_string()),
+    }
+}
+
+fn packed_tdx_collateral(
+    packs: &PackTrustSource,
+    quote: &[u8],
+) -> Result<atakit_attestation::IntelTdxDcapCollateral, PortalVerificationError> {
+    packs
+        .select_tdx_dcap_collateral(quote)?
+        .ok_or_else(|| missing_collateral("trust packs lack matching Intel TDX DCAP collateral"))
+}
+
+fn packed_snp_collateral(
+    packs: &PackTrustSource,
+    bundle: &SessionEvidenceBundle,
+) -> Result<Option<atakit_attestation::AmdSnpVerificationCollateral>, PortalVerificationError> {
+    if !bundle.platform.tee.eq_ignore_ascii_case("sev-snp") {
+        return Ok(None);
+    }
+    // AWS and Azure need additional certificates from AMD's key service.
+    if !bundle.platform.cloud.eq_ignore_ascii_case("gcp") {
+        return Err(missing_collateral(
+            "offline SEV-SNP verification requires GCP evidence with a certificate table",
+        ));
+    }
+    let crls = packs.amd_snp_crls();
+    if crls.is_empty() {
+        return Err(missing_collateral(
+            "trust packs lack AMD SEV-SNP certificate revocation lists",
+        ));
+    }
+    gcp_snp_collateral(bundle.tee_evidence.auxiliary.as_deref(), crls.to_vec())
+        .map(Some)
+        .map_err(bundle_resolution_error)
+}
+
+fn missing_collateral(message: &'static str) -> PortalVerificationError {
+    PortalVerificationError::SessionVerification {
+        failure: Box::new(atakit_attestation::SessionVerificationFailure {
+            checks: Vec::new(),
+            errors: vec![message.to_owned()],
+        }),
     }
 }
 
@@ -512,6 +622,9 @@ mod tests {
         });
         let canonical_signed = serde_json_canonicalizer::to_vec(&evidence_bundle)
             .expect("canonicalize exact portal bundle");
+
+        let positional = serde_json::json!([evidence_bundle, fixture["request_binding"]]);
+        assert!(serde_json::from_value::<ChallengeBoundSessionEvidence>(positional).is_err());
 
         let parsed: ChallengeBoundSessionEvidence = serde_json::from_value(serde_json::json!({
             "evidence_bundle": evidence_bundle,

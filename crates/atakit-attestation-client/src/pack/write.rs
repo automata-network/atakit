@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use sha2::{Digest, Sha256};
 
 use crate::pack::{
@@ -78,13 +79,7 @@ impl TrustPackBuilder {
                 kind: self.kind.as_str(),
             });
         }
-        if bytes.len() as u64 > self.limits.max_entry_bytes {
-            return Err(TrustPackError::LimitExceeded {
-                limit: "single entry size",
-                allowed: self.limits.max_entry_bytes,
-                actual: bytes.len() as u64,
-            });
-        }
+        self.check_entry_size(&bytes)?;
         if self.payload.contains_key(&path) {
             return Err(TrustPackError::UnacceptableEntry {
                 path,
@@ -92,6 +87,17 @@ impl TrustPackBuilder {
             });
         }
         self.payload.insert(path, bytes);
+        Ok(())
+    }
+
+    fn check_entry_size(&self, bytes: &[u8]) -> Result<(), TrustPackError> {
+        if bytes.len() as u64 > self.limits.max_entry_bytes {
+            return Err(TrustPackError::LimitExceeded {
+                limit: "single entry size",
+                allowed: self.limits.max_entry_bytes,
+                actual: bytes.len() as u64,
+            });
+        }
         Ok(())
     }
 
@@ -133,11 +139,26 @@ impl TrustPackBuilder {
         &self,
         sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, E>,
     ) -> Result<Vec<u8>, TrustPackError> {
+        // A signer can be an external service. Check everything already
+        // known before asking it to sign, including any late limit changes.
+        let count = self.payload.len() + 2;
+        if count > self.limits.max_entries {
+            return Err(TrustPackError::LimitExceeded {
+                limit: "entry count",
+                allowed: self.limits.max_entries as u64,
+                actual: count as u64,
+            });
+        }
+        for bytes in self.payload.values() {
+            self.check_entry_size(bytes)?;
+        }
         let index = self.index_bytes()?;
+        self.check_entry_size(&index)?;
         let signature = sign(&index).map_err(|error| TrustPackError::Signature {
             kind: self.kind.as_str().to_string(),
             message: format!("signing failed: {error}"),
         })?;
+        self.check_entry_size(&signature)?;
         if signature.is_empty() {
             return Err(TrustPackError::Signature {
                 kind: self.kind.as_str().to_string(),
@@ -152,14 +173,6 @@ impl TrustPackBuilder {
                 .iter()
                 .map(|(path, bytes)| (path.as_str(), bytes.as_slice())),
         );
-        if entries.len() > self.limits.max_entries {
-            return Err(TrustPackError::LimitExceeded {
-                limit: "entry count",
-                allowed: self.limits.max_entries as u64,
-                actual: entries.len() as u64,
-            });
-        }
-
         let tar = build_tar(&entries)?;
         // The reader bounds total decompressed size and compression ratio, so
         // the writer must too. Producing an archive that this crate's own
@@ -177,14 +190,8 @@ impl TrustPackBuilder {
                 message: format!("zstd compression failed: {error}"),
             }
         })?;
-        let ratio = tar.len() as u64 / archive.len().max(1) as u64;
-        if ratio > self.limits.max_compression_ratio {
-            return Err(TrustPackError::LimitExceeded {
-                limit: "compression ratio",
-                allowed: self.limits.max_compression_ratio,
-                actual: ratio,
-            });
-        }
+        self.limits
+            .check_compression_ratio(tar.len() as u64, archive.len() as u64)?;
         Ok(archive)
     }
 
@@ -348,8 +355,14 @@ fn collateral_next_update(path: &str, bytes: &[u8]) -> Result<u64, TrustPackErro
                 path: path.to_string(),
                 message: format!("payload.{field} is missing or not a string"),
             })?;
+        let decoded = URL_SAFE_NO_PAD
+            .decode(signed)
+            .map_err(|error| TrustPackError::Payload {
+                path: path.to_string(),
+                message: format!("payload.{field} is not unpadded base64url: {error}"),
+            })?;
         let parsed: serde_json::Value =
-            serde_json::from_str(signed).map_err(|error| TrustPackError::Payload {
+            serde_json::from_slice(&decoded).map_err(|error| TrustPackError::Payload {
                 path: path.to_string(),
                 message: format!("payload.{field} is not JSON: {error}"),
             })?;
@@ -446,6 +459,74 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_tdx_documents_require_unpadded_base64url() {
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&crate::pack::fixture::tdx_dcap_document()).unwrap();
+        for field in ["tcbInfoSignedJson", "qeIdentitySignedJson"] {
+            let original = doc["payload"][field].take();
+            for bad in [format!("{}=", original.as_str().unwrap()), "{}".into()] {
+                doc["payload"][field] = bad.into();
+                let error =
+                    collateral_next_update("test", &serde_json::to_vec(&doc).unwrap()).unwrap_err();
+                assert!(error
+                    .to_string()
+                    .contains(&format!("payload.{field} is not unpadded base64url")));
+            }
+            doc["payload"][field] = original;
+        }
+    }
+
+    #[test]
+    fn final_entry_limits_cover_index_signature_and_late_payload_limits() {
+        for (limit, payload_len, signature_len) in [(128, 72, 64), (512, 72, 513), (512, 513, 64)] {
+            let mut builder =
+                TrustPackBuilder::new(TrustPackKind::WorkloadTrust, "publisher", 1, 1, 2);
+            builder
+                .insert("payload/workload-spec.json", vec![b' '; payload_len])
+                .unwrap();
+            let mut signed = false;
+            let err = builder
+                .with_limits(ArchiveLimits {
+                    max_entry_bytes: limit,
+                    ..Default::default()
+                })
+                .build(|_| {
+                    signed = true;
+                    Ok::<_, std::convert::Infallible>(vec![1; signature_len])
+                })
+                .unwrap_err();
+            assert_eq!(signed, signature_len as u64 > limit);
+            assert!(
+                matches!(err,TrustPackError::LimitExceeded{limit:"single entry size",allowed,actual} if allowed==limit && actual>limit),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn entry_count_includes_index_and_signature_before_signing() {
+        let mut builder = TrustPackBuilder::new(TrustPackKind::WorkloadTrust, "publisher", 1, 1, 2);
+        builder
+            .insert("payload/workload-spec.json", b"{}".to_vec())
+            .unwrap();
+        let err = builder
+            .with_limits(ArchiveLimits {
+                max_entries: 2,
+                ..Default::default()
+            })
+            .build::<std::convert::Infallible>(|_| panic!("unexpected signing request"))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            TrustPackError::LimitExceeded {
+                limit: "entry count",
+                actual: 3,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn insert_rejects_duplicate_payload_paths() {

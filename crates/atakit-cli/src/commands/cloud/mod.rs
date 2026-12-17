@@ -608,6 +608,45 @@ fn hex0x(bytes: impl AsRef<[u8]>) -> String {
     format!("0x{}", hex::encode(bytes))
 }
 
+// Portal derives the owner fingerprint on every init, including registration off.
+pub(crate) fn init_owner_key(config: &Config, name: &str) -> Result<InitKeyConfig> {
+    if name.is_empty() {
+        bail!("initialization requires a provisioned es256k owner key (configure owner_key or pass --owner-key)");
+    }
+    let spec = config
+        .keys
+        .get(name)
+        .with_context(|| format!("owner key '{name}' not found in [keys]"))?;
+    if spec.mode != KeyMode::Provisioned || spec.key_type != crate::config::KeyType::Es256k {
+        bail!("owner key '{name}' must be a provisioned es256k key");
+    }
+    let key = init_key_from_config(name, spec, true)?;
+    let text = key
+        .private_key
+        .as_deref()
+        .context("missing owner key material")?;
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(text.strip_prefix("0x").unwrap_or(text), &mut bytes[..])
+        .map_err(|_| anyhow::anyhow!("owner key '{name}' must contain 32 hex-encoded bytes"))?;
+    k256::SecretKey::from_slice(&bytes[..]).context("invalid es256k owner key")?;
+    Ok(key)
+}
+
+// Validate the TLS assertion before saving it for resume. --image can still be a provider alias.
+pub(crate) fn validate_base_image_arg(value: Option<&str>) -> Result<()> {
+    if let Some(value) = value {
+        let reference = value.parse::<atakit_cvm_types::AppRef>().with_context(|| {
+            format!("invalid --base-image {value:?}, expected <publisher>/<name>:<version>")
+        })?;
+        if !atakit_core::is_valid_ref_name(&reference.name)
+            || !atakit_core::is_valid_ref_version(&reference.version)
+        {
+            bail!("invalid --base-image name or version in {value:?}");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn init_key_from_config(
     key_name: &str,
     spec: &KeySpec,
@@ -918,7 +957,7 @@ fn read_measured_base_image_ref(store: &ImageStore, image_ref: &ImageRef) -> Res
 /// Resolved workload source: archive path + name/version + declared ports + disks.
 pub(crate) struct ResolvedWorkload {
     /// Policy parsed from the same archive snapshot as archive_sha256.
-    pub manifest: atakit_workload::manifest::Manifest,
+    pub inspection: atakit_workload::InspectResult,
     pub archive_path: PathBuf,
     /// SHA-256 of the same immutable archive bytes used to parse the manifest.
     pub archive_sha256: [u8; 32],
@@ -1017,7 +1056,7 @@ pub(crate) fn resolve_workload(
                 attributes: result.manifest.config.attributes.clone(),
                 unmeasured_data_paths: unmeasured_paths,
                 workload_dir: None,
-                manifest: result.manifest,
+                inspection: result,
             });
         }
 
@@ -1058,7 +1097,7 @@ pub(crate) fn resolve_workload(
             attributes: result.manifest.config.attributes.clone(),
             unmeasured_data_paths: unmeasured_paths,
             workload_dir: None,
-            manifest: result.manifest,
+            inspection: result,
         });
     }
 
@@ -1130,7 +1169,7 @@ pub(crate) fn resolve_workload(
         attributes: result.manifest.config.attributes.clone(),
         unmeasured_data_paths: unmeasured_paths,
         workload_dir: Some(workload_dir),
-        manifest: result.manifest,
+        inspection: result,
     })
 }
 
@@ -1843,7 +1882,6 @@ pub(super) fn build_cloud_image_record(
             }
         }
         PlatformKind::Azure => {
-            // Only gallery/image fields are used here; storage_account isn't.
             let names =
                 AzureResourceNames::for_azure(instance_name, image_ref, &provider_config.region);
             CloudImage {
@@ -1885,11 +1923,10 @@ pub(super) struct UploadResult {
     pub uploaded: bool,
 }
 
-/// Ensure a cloud image is uploaded to the given provider. Checks the local
-/// `CloudImages` state first to avoid redundant cloud API calls.
+/// Check for an existing cloud image and upload it if necessary.
 ///
 /// Records the upload in `CloudImages` on success.
-/// Returns `uploaded: false` if the image already exists (in local state or cloud).
+/// Returns `uploaded: false` when reusing an existing cloud image.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn ensure_cloud_image(
     image_ref: &str,
@@ -1902,10 +1939,7 @@ pub(super) async fn ensure_cloud_image(
     env: &Env,
     verbose: bool,
 ) -> Result<UploadResult> {
-    let _image_lock = CloudImages::lock(&env.data_dir, image_ref, provider_name)?;
-    let mut cloud_imgs = CloudImages::load(&env.data_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
-    cloud_imgs.ensure_not_removing(image_ref, provider_name)?;
-
+    let runner = ProcessRunner::new(verbose);
     let cloud_provider: Box<dyn CloudProvider> = match provider_config.platform {
         PlatformKind::Gcp => {
             let project = provider_config.project.clone().ok_or_else(|| {
@@ -1937,12 +1971,21 @@ pub(super) async fn ensure_cloud_image(
         ),
     };
 
-    let runner = ProcessRunner::new(verbose);
-
     // Check deps.
     cloud_provider
         .execute_step(&DeployStep::CheckDeps, &runner, verbose)
         .await?;
+
+    let (_image_lock, reused) = CloudImages::lock_for_upload(
+        &env.data_dir,
+        image_ref,
+        provider_name,
+        provider_config,
+        force,
+        &runner,
+    )
+    .await?;
+    CloudImages::load(&env.data_dir)?.ensure_not_removing(image_ref, provider_name)?;
 
     // Check existence before uploading so we can report accurately.
     let already_exists = match provider_config.platform {
@@ -1957,22 +2000,7 @@ pub(super) async fn ensure_cloud_image(
             .map_err(|e| anyhow::anyhow!("failed to check image existence: {e}"))?;
             exists && !force
         }
-        PlatformKind::Azure => {
-            let subscription = provider_config.subscription.as_deref().unwrap();
-            // Image-existence check; storage_account isn't used.
-            let names = AzureResourceNames::for_azure("upload", image_ref, &provider_config.region);
-            let exists = atakit_cloud::azure::image::check_image_version_exists(
-                subscription,
-                &names.gallery_rg,
-                &names.gallery,
-                &names.image_definition,
-                &names.image_version,
-                &runner,
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("failed to check image existence: {e}"))?;
-            exists && !force
-        }
+        PlatformKind::Azure => reused.is_some(),
         PlatformKind::Aws => {
             let names = atakit_cloud::naming::ResourceNames::for_aws("upload", image_ref);
             let exists =
@@ -1991,14 +2019,12 @@ pub(super) async fn ensure_cloud_image(
     if already_exists {
         // Record in tracking (may be missing if uploaded before tracking existed).
         let record = build_cloud_image_record(provider_config, image_ref, "upload", cc_types);
-        cloud_imgs.record(image_ref, provider_name, record);
-        cloud_imgs
-            .save(&env.data_dir)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        CloudImages::record_upload(&env.data_dir, image_ref, provider_name, record)?;
         return Ok(UploadResult { uploaded: false });
     }
 
     // Upload.
+    let mut uploaded = true;
     match provider_config.platform {
         PlatformKind::Gcp => {
             let names = atakit_cloud::naming::ResourceNames::for_gcp("upload", image_ref);
@@ -2013,28 +2039,15 @@ pub(super) async fn ensure_cloud_image(
             cloud_provider.execute_step(&step, &runner, verbose).await?;
         }
         PlatformKind::Azure => {
-            // Image-upload path. The VHD staging storage account lives in the
-            // shared, region-scoped gallery RG (`atakit-images-<region>`), which
-            // the UploadImageAzure executor ensures itself (it creates the
-            // storage account in `gallery_rg` and ignores the step's
-            // `resource_group` field). There is intentionally NO separate staging
-            // RG: a previous `CreateResourceGroup { upload-rg }` here was dead
-            // (nothing consumed it) and broke multi-region uploads, because the
-            // fixed `upload-rg` name cannot exist in two regions at once.
-            let names = AzureResourceNames::for_azure("upload", image_ref, &provider_config.region);
             let step = DeployStep::UploadImageAzure {
-                resource_group: names.resource_group,
-                storage_account: names.storage_account,
-                gallery_rg: names.gallery_rg,
-                gallery: names.gallery,
-                image_definition: names.image_definition,
-                image_version: names.image_version,
+                image_ref: image_ref.to_string(),
                 source_path: Some(source_path.to_string()),
                 certs_dir: certs_dir.map(str::to_string),
                 cc_types: cc_types.to_vec(),
                 force,
             };
-            cloud_provider.execute_step(&step, &runner, verbose).await?;
+            let result = cloud_provider.execute_step(&step, &runner, verbose).await?;
+            uploaded = result.resource_updates.storage_account.is_some();
         }
         PlatformKind::Aws => {
             let names = atakit_cloud::naming::ResourceNames::for_aws("upload", image_ref);
@@ -2054,12 +2067,9 @@ pub(super) async fn ensure_cloud_image(
     };
 
     let record = build_cloud_image_record(provider_config, image_ref, "upload", cc_types);
-    cloud_imgs.record(image_ref, provider_name, record);
-    cloud_imgs
-        .save(&env.data_dir)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    CloudImages::record_upload(&env.data_dir, image_ref, provider_name, record)?;
 
-    Ok(UploadResult { uploaded: true })
+    Ok(UploadResult { uploaded })
 }
 
 /// Parse metadata key=value strings into a map.

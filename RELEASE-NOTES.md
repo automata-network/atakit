@@ -1,33 +1,40 @@
-# atakit CLI v0.8.1
+# atakit CLI v0.8.3
 
-Atakit creates, deploys, and manages workloads on confidential virtual machines.
-This release targets Automata Linux v0.4.1 and v0.4.1-debug with workload
-manifest format 17.
+Use atakit CLI v0.8.3 with Automata Linux v0.4.2 or v0.4.2-debug.
+Both images require workload format 18 at startup and after reboot.
+Automata Linux v0.4.1 still requires format 17.
 
-## Changes in v0.8.1
+## Changes
 
-- Enforce TLS 1.3 `X25519MLKEM768` and format-3 Exported Keying Material (EKM) channel binding on `/tls-attestation`.
-- Cache AMD KDS VCEK certificates locally with jittered `429 Too Many Requests` retry/backoff.
-- Support non-interactive disk passphrase inputs (`--passphrase-file` and `--passphrase-fd`) and saved trust-pack disk unlock with strict PCR 23 and workload policy enforcement.
-- Add `atakit trust-pack fetch-roots` for downloading and fingerprinting official vendor trust roots and CRLs.
-- Support `--no-chain` and target `chain = ""` overrides for explicit-trust workflows without clearing shared defaults.
-- Enforce strict canonical hash-ordering for `workload-spec.json` requirements and allowed values.
-- Support explicit existing disk reattachment (`--attach-disk`) across AWS, Azure, and GCP, local image publisher inspection (`atakit image inspect`), and local CVM emulator workflows.
+- Set the size of each container's private shared memory with `shm-size`.
+  Use `shared-dirs` and explicit access grants to share files or sockets.
+- Select a network for each baby container slot with `network = "parent"`,
+  `"none"` or `"workload"`. The local emulator supports format 18.
+- Let Anvil estimate gas and choose a compatible Ethereum hardfork for
+  chain registration in the emulator. The default is `--hardfork auto`,
+  with Osaka as the minimum. Repeated local launches ignore Anvil options.
+- Keep shared directory paths literal in Compose and use the same volume
+  and network names for services and baby containers.
+- Use signed trust packs across cloud commands. The CLI checks the owner
+  key before initialization, even with registration off. Live status now
+  recognizes local sessions when a chain supplies verification data.
+- Share Azure upload storage across images in one subscription and region.
+  Each image reference has its own upload path. Use a hyphenated Azure
+  subscription ID and a region code such as `eastus`.
+- Verify live sessions or supplied evidence with verifierd v0.1.0. Supply
+  chain settings or signed trust packs with each request. The session
+  bundle route for trust packs also supports offline verification.
 
 ## Installation
 
-Choose the binary for your operating system from this release:
+Download `atakit-v0.8.3-linux-amd64` or `atakit-v0.8.3-macos-arm64` and
+the matching `.sha256` file. Verify the checksum before installation.
+Run `atakit --version` and check that it prints `atakit 0.8.3`.
 
-- `atakit-v0.8.1-linux-amd64`
-- `atakit-v0.8.1-macos-arm64`
+## Deployment checks
 
-Verify the binary against its matching `.sha256` file before installation.
-After installation, `atakit --version` must print `atakit 0.8.1`.
-Use `atakit --help` to list commands.
-
-## Compatibility
-
-Automata Linux v0.4.1 and v0.4.1-debug require workload manifest format 17 and
-format-3 EKM-bound TLS attestation. Cloud machine types and disk options must be
-supported by the selected image and cloud provider. Operators supply their own
-cloud credentials and keys.
+With active registration and a known base image, `cloud deploy` checks
+that the registry contains the selected machine variant even if the
+publisher signature is unavailable. A missing variant stops both
+`--check-only` and `--yes`. Existing unsigned records still produce a
+warning. Portal selects the exact Azure SEV-SNP firmware after boot.

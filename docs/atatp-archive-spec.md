@@ -287,8 +287,15 @@ This material is vendor-signed and therefore self-authenticating, which makes
 it the one thing a `trust-pack` mode verifier may still fetch. Its presence in
 a pack is an **availability** choice, not a trust one.
 
-**In every policy-authority mode, collateral the configured inputs do not
-contain may be fetched from a configured collateral source** — an HTTP
+The CLI prefers packed collateral and may fetch missing data. On both
+trust-pack routes, verifierd checks AMD revocation lists or Intel TDX data
+online on each verification by default. A failed lookup fails verification
+even when a pack contains a copy. Only the [verifierd session bundle
+trust-pack route](atakit-verifierd-spec.md#12-session-bundle-routes) accepts
+`offline: true`. This disables all network requests and requires the caller
+to supply all required data.
+
+Online sources include an HTTP
 Provisioning Certificate Caching Service, Automata on-chain PCCS, or AMD Key
 Distribution Service. A read-only Automata on-chain PCCS query is not a policy
 fallback: no measurement policy, workload policy, trust anchor, or identity is
@@ -304,9 +311,10 @@ Four rules bound it:
   on-chain PCCS is permitted under `chain`, `trust-pack`, and `explicit` policy
   authority. Those read-only collateral calls MUST NOT read a base-image
   measurement policy or workload policy from registry contracts.
-- **A configured entry that exists but is invalid, expired, or does not match
-  the presented quote fails the verification.** It must not trigger a fetch.
-  Fetching past a broken pinned entry would make pinning advisory.
+- **An invalid, expired or mismatched entry selected for verification fails
+  the check.** A verifier must never retry with another source to bypass
+  that failure. Online verifierd selects the vendor source for AMD revocation
+  lists and Intel TDX data up front. Pack validation still applies.
 - **A miss with no configured collateral source fails closed**, naming the
   missing collateral identity.
 

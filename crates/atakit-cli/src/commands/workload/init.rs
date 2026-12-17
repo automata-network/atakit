@@ -17,6 +17,7 @@ use crate::progress::IndicatifReporter;
 
 pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
     crate::commands::cloud::disk::protect_named_passphrase_fds(&args.disk_passphrase_fd);
+    crate::commands::cloud::validate_base_image_arg(args.base_image.as_deref())?;
     // 1. Parse address into (host, init_port). Default port 1024; status = init + 1000.
     let (host, init_port) = parse_address(&args.address)?;
     let status_port = init_port
@@ -61,7 +62,7 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
     let unmeasured_tar = resolve_unmeasured_tar(
         &env.cache_dir,
         &resolved.unmeasured_data_paths,
-        &resolved.manifest.unmeasured_env_files,
+        &resolved.inspection.manifest.unmeasured_env_files,
         args.unmeasured_data_root.as_ref(),
         args.unmeasured_data_dir.as_ref(),
         resolved.workload_dir.as_ref(),
@@ -130,15 +131,10 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
         }
     };
     let registration_off = registration_is_off(registration);
-    let owner_init = match owner_key_name.as_deref() {
-        Some(name) => match config.keys.get(name) {
-            Some(spec) => init_key_from_config(name, spec, false)?,
-            None if registration_off => synthesize_self_generated_key(),
-            None => bail!("key '{name}' not found in [keys]"),
-        },
-        None if registration_off => synthesize_self_generated_key(),
-        None => bail!("owner key required: pass --owner-key or set [cloud.defaults] owner_key"),
-    };
+    let owner_init = crate::commands::cloud::init_owner_key(
+        config,
+        owner_key_name.as_deref().unwrap_or_default(),
+    )?;
     let gas_init = match gas_wallet_name.as_deref() {
         Some(name) => match config.keys.get(name) {
             Some(spec) => init_key_from_config(name, spec, false)?,

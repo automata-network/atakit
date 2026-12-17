@@ -26,8 +26,17 @@ use tokio_rustls::{rustls, TlsAcceptor};
 const PCR0: [u8; 32] = [0x42; 32];
 const REQUIRED: &str = "publisher.release-channel";
 
+fn publisher(seed: u8) -> [u8; 32] {
+    let key = k256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+    atakit_cvm_encoding::key_fingerprint(3, key.verifying_key().to_encoded_point(false).as_bytes())
+}
+
+fn base_id() -> [u8; 32] {
+    compute_base_image_id(&publisher(5), "base", "v1")
+}
+
 fn signed_measurements(dir: &Path, pcr23: &str) -> MeasurementPackArtifact {
-    let id = compute_base_image_id(&[2; 32], "base", "v1");
+    let id = base_id();
     let profile = compute_platform_profile_id(&id, "gcp-sev");
     let rule = |index, value| {
         let comparison = atakit_cvm_encoding::pcr_comparison::encode_static256(value);
@@ -42,7 +51,7 @@ fn signed_measurements(dir: &Path, pcr23: &str) -> MeasurementPackArtifact {
         "revision": 1,
         "published_at": 1,
         "subject": {
-            "name": "base", "version": "v1", "publisher": hex::encode([2; 32]), "id": hex::encode(id)
+            "name": "base", "version": "v1", "publisher": format!("0x{}", hex::encode(publisher(5))), "id": format!("0x{}", hex::encode(id))
         },
         "measurements": {"profiles": [{
             "name": "gcp-sev",
@@ -74,6 +83,10 @@ fn workload(dir: &Path) -> (PathBuf, atakit_workload::InspectResult) {
     let mut manifest: Value = serde_json::from_str(&template.manifest_raw).unwrap();
     manifest["config"]["attributes"] =
         json!({PLATFORM_PROFILES_ALLOWED:["gcp-sev"], REQUIRED:["stable"]});
+    archive_manifest(dir, &manifest)
+}
+
+fn archive_manifest(dir: &Path, manifest: &Value) -> (PathBuf, atakit_workload::InspectResult) {
     let staging = atakit_workload::archive::StagingDir::create(dir, "test-service").unwrap();
     staging.write_manifest(&manifest.to_string()).unwrap();
     let progress = atakit_core::NullReporter.create("test", 0);
@@ -105,6 +118,7 @@ impl QuoteSigner {
         let ca_key = KeyPair::generate().unwrap();
         let root = ca.self_signed(&ca_key).unwrap();
         fs::write(dir.join("root.der"), root.der()).unwrap();
+        fs::write(dir.join("root.pem"), root.pem()).unwrap();
         let mut ak = CertificateParams::new(vec![]).unwrap();
         ak.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         // Zone z, project number 1, project p, instance 1, name n, IsProduction true.
@@ -206,13 +220,20 @@ fn serve(
     let sha256 = manifest.pcr23_sha256.clone();
     let measurements =
         json!({"pcrs":[{"index":23,"sha256":sha256,"sha384":manifest.pcr23_sha384}]}).to_string();
+    let publisher = hex::decode(manifest.manifest.meta.publisher.trim_start_matches("0x")).unwrap();
     let manifest = manifest.manifest_raw.clone();
     let id = atakit_cvm_encoding::workload_id(&atakit_cvm_types::AppRef::new(
-        [0x11; 32],
+        publisher.try_into().unwrap(),
         "test-service",
         "v1",
     ));
-    let status = json!({"state":"Running","workload_id":hex::encode(id),"disks":{"data":{"state":"awaiting_passphrase"}}}).to_string();
+    let status = json!({
+        "state": "Running",
+        "base_image_id": format!("0x{}", hex::encode(base_id())),
+        "workload_id": hex::encode(id),
+        "disks": {"data": {"state": "awaiting_passphrase"}}
+    })
+    .to_string();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let log = requests.clone();
     let handler = Arc::new(move |path: &str, method: &hyper::Method, ekm: &[u8; 32]| {
@@ -232,6 +253,17 @@ fn serve(
                 "/workload/manifest" => manifest.clone(),
                 "/status" => status.clone(),
                 "/platform-measurements" => measurements.clone(),
+                "/unmeasured-data/challenge" => {
+                    json!({"boot_id":"boot", "challenge":"nonce"}).to_string()
+                }
+                "/runtime-config/challenge" => json!({"challenge":"nonce"}).to_string(),
+                "/runtime-config" => json!({"state":"unchanged"}).to_string(),
+                "/session/status" => json!({"state":"idle"}).to_string(),
+                "/unmeasured-data/status" => {
+                    json!({"pending":true,"last_update":"none"}).to_string()
+                }
+                "/unmeasured-data/discard" => json!({"state":"discarded"}).to_string(),
+                "/unmeasured-data/update" => json!({"state":"pending"}).to_string(),
                 _ => "{}".into(),
             }
         }
@@ -280,6 +312,59 @@ fn serve(
     (requests, disconnect)
 }
 
+fn save_deployment(root: &Path, port: u16, archive: &Path, publisher: &str) {
+    fs::create_dir(root.join("config")).unwrap();
+    fs::write(root.join("owner.key"), hex::encode([1; 32])).unwrap();
+    fs::write(root.join("roots.key"), hex::encode([7; 32])).unwrap();
+    fs::write(
+        root.join("config/config.toml"),
+        format!(
+            r#"
+[cloud.providers.local]
+platform="qemu"
+[cloud.targets.local]
+provider="local"
+registration="off"
+owner_key="owner"
+[keys.owner]
+type="es256k"
+mode="provisioned"
+file="{}"
+[keys.roots]
+type="es256k"
+mode="provisioned"
+file="{}"
+"#,
+            root.join("owner.key").display(),
+            root.join("roots.key").display()
+        ),
+    )
+    .unwrap();
+    // QEMU port mappings select loopback without a cloud VM lookup.
+    let mut state = DeployState::new(NewDeployParams {
+        instance_name: "vm".into(),
+        target_name: "local".into(),
+        provider_name: "local".into(),
+        platform: atakit_cloud::PlatformKind::Qemu,
+        workload_publisher: publisher.into(),
+        workload_name: "test-service".into(),
+        workload_version: "v1".into(),
+        image_ref: "base:v1".into(),
+        base_image_ref: None,
+        archive_path: archive.display().to_string(),
+        archive_hash: hex::encode(Sha256::digest(fs::read(archive).unwrap())),
+        init_env: Default::default(),
+        portal_ports: Default::default(),
+        total_steps: 1,
+    });
+    state.resources.qemu = Some(QemuResources {
+        host_status_port: port,
+        host_init_port: port,
+        ..Default::default()
+    });
+    state.save(&root.join("data")).unwrap();
+}
+
 #[tokio::test]
 async fn missing_publisher_attribute_blocks_disk_unlock_and_unmeasured_data_upload() {
     let dir = tempfile::tempdir().unwrap();
@@ -295,50 +380,7 @@ async fn missing_publisher_attribute_blocks_disk_unlock_and_unmeasured_data_uplo
         &manifest,
         AttestationReply::Verified,
     );
-    fs::create_dir(root.join("config")).unwrap();
-    fs::write(root.join("owner.key"), hex::encode([1; 32])).unwrap();
-    fs::write(
-        root.join("config/config.toml"),
-        format!(
-            r#"
-[cloud.providers.local]
-platform="qemu"
-[cloud.targets.local]
-provider="local"
-registration="off"
-owner_key="owner"
-[keys.owner]
-type="es256k"
-mode="provisioned"
-file="{}"
-"#,
-            root.join("owner.key").display()
-        ),
-    )
-    .unwrap();
-    // QEMU port mappings select loopback without a cloud VM lookup.
-    let mut state = DeployState::new(NewDeployParams {
-        instance_name: "vm".into(),
-        target_name: "local".into(),
-        provider_name: "local".into(),
-        platform: atakit_cloud::PlatformKind::Qemu,
-        workload_publisher: format!("0x{}", hex::encode([0x11; 32])),
-        workload_name: "test-service".into(),
-        workload_version: "v1".into(),
-        image_ref: "base:v1".into(),
-        base_image_ref: None,
-        archive_path: archive.display().to_string(),
-        archive_hash: hex::encode(Sha256::digest(fs::read(&archive).unwrap())),
-        init_env: Default::default(),
-        portal_ports: Default::default(),
-        total_steps: 1,
-    });
-    state.resources.qemu = Some(QemuResources {
-        host_status_port: port,
-        host_init_port: port,
-        ..Default::default()
-    });
-    state.save(&root.join("data")).unwrap();
+    save_deployment(root, port, &archive, &manifest.manifest.meta.publisher);
 
     for args in [
         vec!["cloud", "disk", "unlock", "local/vm", "--disk", "data"],
@@ -372,26 +414,17 @@ file="{}"
         if is_upload {
             fs::remove_file(&archive).unwrap(); // Explicit PCR pins authenticate the fetched manifest.
         }
-        let output = tokio::time::timeout(
-            Duration::from_secs(20),
-            tokio::process::Command::new(env!("CARGO_BIN_EXE_atakit"))
-                .args(&args)
-                .arg("--measurements")
-                .arg(root)
-                .arg("--measurement-publisher-key")
-                .arg(signed.publisher_key_text())
-                .arg("--gcp-ak-root-cert")
-                .arg(root.join("root.der"))
-                .env("ATAKIT_CONFIG_DIR", root.join("config"))
-                .env("ATAKIT_DATA_DIR", root.join("data"))
-                .env("ATAKIT_CACHE_DIR", root.join("cache"))
-                .env("NO_PROXY", "127.0.0.1")
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let mut command = args.clone();
+        let public = signed.publisher_key_text();
+        command.extend([
+            "--measurements",
+            root.to_str().unwrap(),
+            "--measurement-publisher-key",
+            &public,
+            "--gcp-ak-root-cert",
+            "root.der",
+        ]);
+        let output = local_cli(root, &command).await;
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(
             !output.status.success()
@@ -438,6 +471,621 @@ file="{}"
                 .count(),
             if is_upload { 2 } else { 1 }
         );
+    }
+}
+
+async fn local_cli(root: &Path, args: &[&str]) -> std::process::Output {
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_atakit"))
+            .current_dir(root)
+            .env("PATH", root.join("bin"))
+            .args(args)
+            .env("ATAKIT_CONFIG_DIR", root.join("config"))
+            .env("ATAKIT_DATA_DIR", root.join("data"))
+            .env("ATAKIT_CACHE_DIR", root.join("cache"))
+            .env("NO_PROXY", "127.0.0.1")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+struct CloudPacks {
+    roots_key: String,
+    workload_key: String,
+    manifest: atakit_workload::InspectResult,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl CloudPacks {
+    async fn new(root: &Path) -> Self {
+        let (_, template) = workload(root);
+        let mut raw: Value = serde_json::from_str(&template.manifest_raw).unwrap();
+        raw["meta"]["format"] = json!(18);
+        raw["config"]["shm-size"] = json!(67108864);
+        raw["shared-dirs"] = json!({});
+        raw["meta"]["publisher"] = json!(format!("0x{}", hex::encode(publisher(1))));
+        raw["config"]["base-image"] = json!([format!("0x{}/base:v1", hex::encode(publisher(5)))]);
+        raw["config"]["attributes"] = json!({PLATFORM_PROFILES_ALLOWED:["gcp-sev"]});
+        raw["unmeasured-data"] = json!(["unmeasured-data/example"]);
+        let (archive, manifest) = archive_manifest(root, &raw);
+        let signed = signed_measurements(root, &manifest.pcr23_sha256);
+        fs::write(
+            root.join("measurement-pack.pubkey"),
+            signed.publisher_key_text(),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        save_deployment(
+            root,
+            listener.local_addr().unwrap().port(),
+            &archive,
+            &manifest.manifest.meta.publisher,
+        );
+        let (requests, _) = serve(
+            listener,
+            test_identity(),
+            Arc::new(QuoteSigner::new(root)),
+            &manifest,
+            AttestationReply::Verified,
+        );
+        fs::write(
+            root.join("collateral.toml"),
+            "platforms=['gcp-sev']\ngcp_ak_root_cert='root.pem'",
+        )
+        .unwrap();
+        let workload_args = [
+            "workload",
+            archive.to_str().unwrap(),
+            "--measurement-pack",
+            "measurement-pack.json",
+        ];
+        for (name, signer, input) in [
+            (
+                "roots.atatp",
+                "roots",
+                &["collateral", "--config", "collateral.toml"][..],
+            ),
+            ("policy.atatp", "owner", &workload_args[..]),
+            ("other.atatp", "owner", &workload_args[..]),
+        ] {
+            if name == "other.atatp" {
+                // Same publisher, workload ID and base image, different measured file list.
+                raw["unmeasured-data"] = json!([]);
+                archive_manifest(root, &raw);
+            }
+            let mut args = vec!["trust-pack", "build"];
+            args.extend_from_slice(input);
+            args.extend(["--signing-key", signer, "--valid-for", "1h", "--out", name]);
+            let output = local_cli(root, &args).await;
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let public = |seed| {
+            let key = k256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+            hex::encode(key.verifying_key().to_encoded_point(false).as_bytes())
+        };
+        let roots_key = public(7);
+        let workload_key = public(1);
+        Self {
+            roots_key,
+            workload_key,
+            manifest,
+            requests,
+        }
+    }
+
+    fn command<'a>(&'a self, operation: &'a str, pack: &'a str) -> Vec<&'a str> {
+        let mut args = vec!["cloud"];
+        args.extend(operation.split_whitespace());
+        args.extend([
+            "--no-chain",
+            "--collateral-trust-pack",
+            "roots.atatp",
+            "--collateral-publisher-key",
+            &self.roots_key,
+            "--workload-trust-pack",
+            pack,
+            "--workload-publisher-key",
+            &self.workload_key,
+        ]);
+        args
+    }
+}
+#[tokio::test]
+async fn cloud_operations_check_signed_packs_before_authorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let packs = CloudPacks::new(root).await;
+    let requests = &packs.requests;
+    let manifest = &packs.manifest;
+    // Unmeasured-data operations authenticate the fetched manifest without a local archive.
+    fs::remove_file(root.join("test-service-v1.atawl")).unwrap();
+    let update = "unmeasured-data update local/vm --json";
+    let mut mixed = packs.command(update, "policy.atatp");
+    mixed.extend(["--check", "--measurements", "measurement-pack.json"]);
+    let output = local_cli(root, &mixed).await;
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && error.contains("do not combine"),
+        "{error}"
+    );
+    assert!(requests.lock().unwrap().is_empty());
+
+    for check in [true, false] {
+        let mut args = packs.command(update, "other.atatp");
+        if check {
+            args.push("--check");
+        }
+        let output = local_cli(root, &args).await;
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains("workload trust pack PCR23"),
+            "{error}"
+        );
+    }
+    fs::create_dir(root.join("unmeasured-data")).unwrap();
+    fs::write(root.join("unmeasured-data/example"), "test").unwrap();
+    let mut preview = packs.command(update, "policy.atatp");
+    preview.extend(["--check", "--owner-key", "absent"]);
+    let output = local_cli(root, &preview).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "validated");
+    assert_eq!(result["preview"]["file_count"], 1);
+    assert!(requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|path| !path.contains("/unmeasured-data/")));
+    let output = local_cli(root, &packs.command(update, "policy.atatp")).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["state"],
+        "pending"
+    );
+    assert_eq!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with("POST "))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["POST /unmeasured-data/update"]
+    );
+
+    for (operation, expected) in [
+        (
+            "unmeasured-data status local/vm --json",
+            "POST /unmeasured-data/status",
+        ),
+        (
+            "unmeasured-data discard local/vm --json",
+            "POST /unmeasured-data/discard",
+        ),
+        ("configure local/vm --check --reset", "POST /runtime-config"),
+    ] {
+        if operation.starts_with("configure") {
+            archive_manifest(root, &serde_json::from_str(&manifest.manifest_raw).unwrap());
+        }
+        requests.lock().unwrap().clear();
+        let output = local_cli(root, &packs.command(operation, "other.atatp")).await;
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains("workload trust pack PCR23"),
+            "{operation}: {error}"
+        );
+        assert!(requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| !r.starts_with("POST ") && !r.ends_with("/challenge")));
+        let output = local_cli(root, &packs.command(operation, "policy.atatp")).await;
+        assert!(
+            output.status.success(),
+            "{operation}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(requests.lock().unwrap().iter().any(|r| r == expected));
+    }
+    let mut state = DeployState::load(&root.join("data"), "local", "vm").unwrap();
+    state
+        .set_status(
+            atakit_cloud::DeployStatus::Deployed {
+                ip: "127.0.0.1".into(),
+            },
+            &root.join("data"),
+        )
+        .unwrap();
+    let output = local_cli(
+        root,
+        &packs.command("session status local/vm", "policy.atatp"),
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r == "GET /session/status"));
+    for (operation, message) in [
+        ("status local/vm --live", "--live --verify"),
+        ("session renew local/vm", "chain-bound predecessor"),
+        ("session new local/vm", "workload trust pack PCR23"),
+    ] {
+        requests.lock().unwrap().clear();
+        let output = local_cli(root, &packs.command(operation, "other.atatp")).await;
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(message),
+            "{operation}: {error}"
+        );
+        assert!(requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| !r.starts_with("POST ")));
+    }
+    // Init must parse the same pack arguments and reject conflicting inputs
+    // before persisting a request or sending any workload bytes.
+    requests.lock().unwrap().clear();
+    let mut init = packs.command(
+        "init local/vm test-service-v1.atawl --no-unmeasured-data",
+        "policy.atatp",
+    );
+    init.extend(["--measurements", "measurement-pack.json"]);
+    let output = local_cli(root, &init).await;
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && error.contains("do not combine"),
+        "{error}"
+    );
+    assert!(requests.lock().unwrap().is_empty());
+    assert!(DeployState::load(&root.join("data"), "local", "vm")
+        .unwrap()
+        .initialization
+        .is_none());
+
+    // A valid signed policy for the same workload but different PCR23 must
+    // stop initialization before the owner key or workload reaches Portal.
+    let output = local_cli(
+        root,
+        &packs.command(
+            "init local/vm test-service-v1.atawl --no-unmeasured-data --yes",
+            "other.atatp",
+        ),
+    )
+    .await;
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && error.contains("workload trust pack PCR23"),
+        "{error}"
+    );
+    assert!(requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| !r.starts_with("POST ")));
+
+    assert!(DeployState::load(&root.join("data"), "local", "vm")
+        .unwrap()
+        .initialization
+        .is_none());
+}
+
+#[cfg(unix)]
+async fn mock_gcp(root: &Path) -> CloudPacks {
+    use std::os::unix::fs::PermissionsExt;
+    let packs = CloudPacks::new(root).await;
+    archive_manifest(
+        root,
+        &serde_json::from_str(&packs.manifest.manifest_raw).unwrap(),
+    );
+    let cfg = root.join("config/config.toml");
+    let original = fs::read_to_string(&cfg).unwrap();
+    fs::write(
+        &cfg,
+        original
+            .replace(
+                "platform=\"qemu\"",
+                "platform=\"gcp\"\nproject=\"p\"\nregion=\"us-central1-a\"",
+            )
+            .replace(
+                "provider=\"local\"",
+                "provider=\"local\"\nvmtype=\"n2d-standard-2\"\nspot=true",
+            ),
+    )
+    .unwrap();
+    // local_cli restricts PATH to this directory. Record every provider call.
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let cli = bin.join("gcloud");
+    fs::write(&cli,r#"#!/bin/sh
+echo "$1 $2 $3" >> provider_calls
+case "$*" in
+  *"value(id)"*) echo 1; exit 0;;
+  *"natIP"*) echo 127.0.0.1; exit 0;;
+esac
+echo '{"region":"mock","guestCpus":2,"quotas":[],"id":"1","status":"RUNNING","networkInterfaces":[{"accessConfigs":[{"natIP":"127.0.0.1"}]}],"confidentialInstanceConfig":{"confidentialInstanceType":"SEV"}}'
+"#).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let data = root.join("data");
+    let mut state = DeployState::load(&data, "local", "vm").unwrap();
+    state.provisioning_complete = true;
+    state.platform = atakit_cloud::PlatformKind::Gcp;
+    state.cloud_instance_id = Some("1".into());
+    state.portal_ports.status = state.resources.qemu.take().unwrap().host_status_port;
+    // Leave the init port closed so the matching init can be resumed from Prepared.
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    state.portal_ports.init = socket.local_addr().unwrap().port();
+    state.resources.gcp = Some(atakit_cloud::state::GcpResources {
+        external_ip: Some("127.0.0.1".into()),
+        project: "p".into(),
+        zone: "z".into(),
+        instance: Some("n".into()),
+        firewall_rule: Some("fixture".into()),
+        ..Default::default()
+    });
+    state
+        .set_status(
+            atakit_cloud::DeployStatus::Deployed {
+                ip: "127.0.0.1".into(),
+            },
+            &data,
+        )
+        .unwrap();
+    packs
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn initialization_rejects_invalid_inputs_before_provider_calls_and_allows_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let packs = mock_gcp(root).await;
+    let cfg = root.join("config/config.toml");
+    let mut config = fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("owner_key=\"owner\"", "");
+    config.push_str("\n[keys.generated]\ntype=\"es256k\"\nmode=\"self_generated\"\n");
+    config.push_str("\n[keys.wrong]\ntype=\"es256\"\nmode=\"provisioned\"\nenv=\"UNUSED\"\n");
+    config.push_str("\n[cloud.defaults]\nregistration=\"off\"\n");
+    fs::write(cfg, config).unwrap();
+    for (extra, expected) in [
+        ("", "provisioned es256k"),
+        ("--base-image base:v1", "invalid --base-image"),
+    ] {
+        let cmd = format!("workload init 127.0.0.1:1024 test-service-v1.atawl --no-chain --no-unmeasured-data --yes {extra}");
+        let result = local_cli(root, &cmd.split_whitespace().collect::<Vec<_>>()).await;
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success() && err.contains(expected), "{err}");
+    }
+    let deploy = "deploy test-service-v1.atawl --check-only --target local --image mock-existing --no-unmeasured-data";
+    let init = "init local/vm test-service-v1.atawl --no-unmeasured-data --yes";
+    let saved = || DeployState::load(&root.join("data"), "local", "vm").unwrap();
+    let image = format!("0x{}/base:v1", hex::encode(publisher(5)));
+    let bad_name = format!(
+        "--base-image {} --owner-key owner",
+        image.replace("/base", "/bad/name")
+    );
+    let bad_version = format!("--base-image {image}:extra --owner-key owner");
+    for operation in [deploy, init] {
+        for (extra, expected) in [
+            (
+                "--base-image base:v1 --owner-key owner",
+                "invalid --base-image",
+            ),
+            (
+                "--base-image bogus/base:v1 --owner-key owner",
+                "invalid --base-image",
+            ),
+            (bad_name.as_str(), "invalid --base-image"),
+            (bad_version.as_str(), "invalid --base-image"),
+            ("", "provisioned es256k"),
+            ("--owner-key missing", "not found in [keys]"),
+            ("--owner-key generated", "provisioned es256k"),
+            ("--owner-key wrong", "provisioned es256k"),
+        ] {
+            let mut cmd = format!("cloud {operation} --no-chain {extra}");
+            if !extra.contains("--base-image") {
+                cmd.push_str(&format!(" --base-image {image}"));
+            }
+            let result = local_cli(root, &cmd.split_whitespace().collect::<Vec<_>>()).await;
+            let err = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                !result.status.success() && err.contains(expected),
+                "{cmd}: {err}"
+            );
+        }
+        let mut args = packs.command(operation, "policy.atatp");
+        args.extend(["--owner-key", "owner", "--base-image", &image]);
+        for bad in [
+            "zz".repeat(32),
+            "01".repeat(31),
+            "00".repeat(32),
+            "ff".repeat(32),
+        ] {
+            fs::write(root.join("owner.key"), &bad).unwrap();
+            let result = local_cli(root, &args).await;
+            let err = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                !result.status.success() && err.contains("owner key") && !err.contains(&bad),
+                "{err}"
+            );
+        }
+        fs::write(root.join("owner.key"), format!("0x{}\n", "01".repeat(32))).unwrap();
+        assert!(saved().initialization.is_none());
+        assert!(saved().base_image_ref.is_none());
+        assert!(!root.join("provider_calls").exists());
+        assert!(packs.requests.lock().unwrap().is_empty());
+    }
+    let mut skip = vec!["cloud"];
+    skip.extend(deploy.split_whitespace());
+    skip.extend(["--no-chain", "--skip-init", "--base-image", &image]);
+    let result = local_cli(root, &skip).await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for operation in [deploy, init] {
+        let mut args = packs.command(operation, "policy.atatp");
+        args.extend(["--owner-key", "owner", "--base-image", &image]);
+        let result = local_cli(root, &args).await;
+        if operation == deploy {
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        } else {
+            // The mock leaves the init port closed after saving the validated inputs.
+            assert!(!result.status.success());
+            assert_eq!(saved().base_image_ref.as_ref(), Some(&image));
+            assert_eq!(
+                saved().initialization.unwrap().phase,
+                atakit_cloud::resume::InitializationPhase::Prepared
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deploy_checks_signed_manifest_before_provider_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let packs = mock_gcp(root).await;
+    let image = format!("0x{}/base:v1", hex::encode(publisher(5)));
+    for policy in ["other.atatp", "policy.atatp"] {
+        let mut args=packs.command("deploy test-service-v1.atawl --check-only --target local --image mock-existing --no-unmeasured-data", policy);
+        args.extend(["--base-image", &image]);
+        let result = local_cli(root, &args).await;
+        let err = String::from_utf8_lossy(&result.stderr);
+        if policy == "other.atatp" {
+            assert!(
+                !result.status.success() && err.contains("workload trust pack PCR23"),
+                "{err}"
+            );
+            assert!(!root.join("provider_calls").exists());
+        } else {
+            assert!(result.status.success(), "{err}");
+            assert!(fs::read_to_string(root.join("provider_calls"))
+                .unwrap()
+                .contains("compute zones describe"));
+        }
+    }
+    assert!(packs.requests.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn init_checks_signed_manifest_before_firewall_and_resume_rechecks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let packs = mock_gcp(root).await;
+    let init = "init local/vm test-service-v1.atawl --no-unmeasured-data --yes";
+    let result = local_cli(root, &packs.command(init, "other.atatp")).await;
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !result.status.success() && err.contains("workload trust pack PCR23"),
+        "{err}"
+    );
+    assert!(
+        !root.join("provider_calls").exists(),
+        "unexpected provider call before policy check"
+    );
+    assert!(packs.requests.lock().unwrap().is_empty());
+    let saved = || {
+        DeployState::load(&root.join("data"), "local", "vm")
+            .unwrap()
+            .initialization
+    };
+    assert!(saved().is_none());
+
+    let retry = local_cli(root, &packs.command(init, "policy.atatp")).await;
+    assert!(!retry.status.success());
+    assert_eq!(
+        saved().expect("retry should reach closed init port").phase,
+        atakit_cloud::resume::InitializationPhase::Prepared
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("provider_calls"))
+            .unwrap()
+            .trim(),
+        "compute firewall-rules update"
+    );
+    fs::copy(root.join("other.atatp"), root.join("policy.atatp")).unwrap();
+    packs.requests.lock().unwrap().clear();
+    let result = local_cli(
+        root,
+        &["cloud", "resume", "local/vm", "--wait-timeout", "7"],
+    )
+    .await;
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !result.status.success() && err.contains("workload trust pack PCR23"),
+        "{err}"
+    );
+    assert!(packs
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| !r.starts_with("POST ")));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn verified_status_and_diagnose_check_signed_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let packs = mock_gcp(root).await;
+    let requests = &packs.requests;
+    for operation in [
+        "diagnose local/vm",
+        "status local/vm --live --verify --json",
+    ] {
+        for pack in ["other.atatp", "policy.atatp"] {
+            requests.lock().unwrap().clear();
+            let output = local_cli(root, &packs.command(operation, pack)).await;
+            if operation == "diagnose local/vm" {
+                let report = String::from_utf8_lossy(&output.stdout);
+                assert!(report.contains("signed trust packs"), "{report}");
+            }
+            let paths = requests.lock().unwrap();
+            let requested_evidence = paths
+                .iter()
+                .any(|s| s.starts_with("GET /session/evidence-bundle?"));
+            // The fixture deliberately supplies no signed session bundle.
+            assert!(
+                paths.iter().any(|s| s.starts_with("GET /tls-attestation?"))
+                    && requested_evidence == (pack == "policy.atatp"),
+                "{operation} {pack}: {paths:?} {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!output.status.success());
+        }
     }
 }
 
