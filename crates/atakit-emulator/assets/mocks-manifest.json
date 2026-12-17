@@ -1,0 +1,12 @@
+{
+  "EmulatorDcapAttestation": {
+    "source": "contracts/EmulatorDcapAttestation.sol",
+    "source_sha256": "6a3c1942272f6b98142cb7440b95c5c6a5c2668c490b3b33e0edbc8bb8ef9d8d",
+    "runtime_sha256": "8553bfd4a64f1412107c6b7d76cb54a5d4a6751a9adfeb56133491e1864c3c1e"
+  },
+  "EmulatorTpmAttestation": {
+    "source": "contracts/EmulatorTpmAttestation.sol",
+    "source_sha256": "a3a31fcec412c717004c8c9f7ddfac83477db95cc8e14d70262fc409dc9e1e74",
+    "runtime_sha256": "2bee3849316f81e35a315b5a769fb47c51e40ee34de2e47342a52a61ff189485"
+  }
+}

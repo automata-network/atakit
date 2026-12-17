@@ -1,0 +1,38 @@
+[package]
+name = "atakit-verifierd"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+atakit-attestation.workspace = true
+atakit-attestation-client.workspace = true
+atakit-cvm-encoding.workspace = true
+atakit-cvm-types.workspace = true
+atakit-core.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+toml.workspace = true
+axum.workspace = true
+base64.workspace = true
+hex.workspace = true
+http-body-util = "0.1"
+mime = "0.3"
+ipnet = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error = "0.1"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+futures-util.workspace = true
+k256.workspace = true
+tempfile.workspace = true
+tower = "0.5"
+alloy = { workspace = true, features = ["sol-types"] }
+automata-tee-workload-measurement.workspace = true
