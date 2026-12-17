@@ -29,7 +29,7 @@ use crate::{
         validate_checkpoint, write_ownership_marker, BackendCheckpoint, Checkpoint, PreparedLaunch,
         CHECKPOINT_VERSION,
     },
-    config::LaunchConfig,
+    config::ResolvedWorkload,
     endpoints::{EndpointInfo, RegistrationMode, WorkloadEndpoint},
     fork::{AnvilFork, ForkOptions},
     lock::try_lock_exclusive,
@@ -209,6 +209,14 @@ pub async fn control_with_payload(
     Ok(value)
 }
 
+fn validate_dependency_name(name: &str, main: &str, launch: &str) -> Result<()> {
+    validate_service_name(name)?;
+    if name == main || name == launch {
+        bail!("dependency `{name}` cannot share the main workload service name or launch name");
+    }
+    Ok(())
+}
+
 fn validate_service_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name == "."
@@ -226,10 +234,9 @@ fn validate_service_name(name: &str) -> Result<()> {
     }
 }
 
-fn hashes(launch: &LaunchConfig) -> Result<BTreeMap<String, String>> {
+fn hashes(workloads: &[ResolvedWorkload]) -> Result<BTreeMap<String, String>> {
     use sha2::{Digest, Sha256};
-    launch
-        .workloads
+    workloads
         .iter()
         .map(|w| {
             Ok((w.name.clone(), {
@@ -352,7 +359,8 @@ pub async fn run_foreground_with_startup_lock(
         },
     }
     let mut loaded_inputs: BTreeMap<String, LoadedWorkloadInput> = BTreeMap::new();
-    for w in &p.launch.workloads {
+    let mut frozen = p.launch.workloads.clone();
+    for w in &mut frozen {
         let target = dir.join(&w.name);
         private_dir(&target)?;
         if let Some(archive_path) = &w.archive_path {
@@ -360,6 +368,10 @@ pub async fn run_foreground_with_startup_lock(
             private_dir(&archive_dir)?;
             let staged = crate::images::stage_archive(archive_path, &archive_dir)?;
             crate::plan::validate_startup_format(staged.manifest.meta.format)?;
+            staged
+                .manifest
+                .validate_container_settings()
+                .map_err(anyhow::Error::msg)?;
             let manifest_path = archive_dir.join("manifest.json");
             loaded_inputs.insert(
                 w.name.clone(),
@@ -369,6 +381,10 @@ pub async fn run_foreground_with_startup_lock(
                 },
             );
         } else {
+            // Freeze once, before policy, measurement and Compose can diverge.
+            let source = std::fs::read(&w.config_file)?;
+            w.config_file = target.join("atakit-workload.toml");
+            write_private_bytes(&w.config_file, &source)?;
             let config = atakit_workload::config::WorkloadConfig::from_file(&w.config_file)?;
             crate::environment::validate_features(&config)?;
             loaded_inputs.insert(
@@ -397,12 +413,7 @@ pub async fn run_foreground_with_startup_lock(
             LoadedWorkloadInput::Config(config) => {
                 validate_service_name(&config.workload.name)?;
                 for dep_name in config.dependencies.keys() {
-                    validate_service_name(dep_name)?;
-                    if dep_name == &config.workload.name {
-                        bail!(
-                            "dependency `{dep_name}` cannot share the main workload service name"
-                        );
-                    }
+                    validate_dependency_name(dep_name, &config.workload.name, &w.name)?;
                 }
                 let owners = config
                     .baby_container
@@ -433,12 +444,7 @@ pub async fn run_foreground_with_startup_lock(
                     .flatten()
                     .map(|(k, _)| k)
                 {
-                    validate_service_name(dep_name)?;
-                    if dep_name == &staged.manifest.meta.name {
-                        bail!(
-                            "dependency `{dep_name}` cannot share the main workload service name"
-                        );
-                    }
+                    validate_dependency_name(dep_name, &staged.manifest.meta.name, &w.name)?;
                 }
                 let owners = if staged.manifest.config.baby_container.enabled {
                     staged
@@ -512,8 +518,7 @@ pub async fn run_foreground_with_startup_lock(
     }
     write_private(&manifest, &socket_records)?;
 
-    let mut config_hashes = hashes(&p.launch)?;
-    let mut frozen = p.launch.workloads.clone();
+    let mut config_hashes = hashes(&frozen)?;
     for w in &mut frozen {
         let source = w.workload_dir.clone();
         let target = dir.join(&w.name);
@@ -526,10 +531,9 @@ pub async fn run_foreground_with_startup_lock(
             w.workload_dir = target;
             continue;
         }
-        let parsed = atakit_workload::config::WorkloadConfig::from_file(&w.config_file)?;
-        let config_bytes = std::fs::read(&w.config_file)?;
-        w.config_file = target.join("atakit-workload.toml");
-        std::fs::write(&w.config_file, config_bytes)?;
+        let LoadedWorkloadInput::Config(parsed) = &loaded_inputs[&w.name] else {
+            unreachable!("archives handled above")
+        };
         for relative in crate::inputs::measured_files(
             &source.join("measured-data"),
             parsed.measured_data_paths(),
@@ -618,31 +622,30 @@ pub async fn run_foreground_with_startup_lock(
             ))
         }
         RegistrationMode::Required => {
-            let saved_chain = match saved.as_ref().map(|c| &c.state) {
-                Some(BackendCheckpoint::Chain {
-                    snapshot,
-                    dump,
-                    sessions,
-                    disabled,
-                }) => Some((
-                    snapshot.clone(),
-                    dump.clone(),
-                    sessions.clone(),
-                    disabled.clone(),
-                )),
+            let mut options = ForkOptions::from_launch(&p.launch, dir.join("anvil.log"));
+            let saved_chain = match saved.as_ref() {
+                Some(Checkpoint {
+                    prepared,
+                    state:
+                        BackendCheckpoint::Chain {
+                            snapshot,
+                            dump,
+                            sessions,
+                            disabled,
+                        },
+                    ..
+                }) => {
+                    options.block_number = Some(snapshot.block_number);
+                    options.hardfork.clone_from(&prepared.launch.hardfork);
+                    Some((snapshot, dump, sessions, disabled))
+                }
                 _ => None,
             };
-            let fork = AnvilFork::spawn(ForkOptions {
-                upstream_url: p.launch.fork_url.clone(),
-                block_number: saved_chain
-                    .as_ref()
-                    .map(|(s, _, _, _)| s.block_number)
-                    .or(p.launch.fork_block),
-                port: p.launch.anvil_port,
-                log_path: dir.join("anvil.log"),
-                load_state: None,
-            })
-            .await?;
+            let fork = AnvilFork::spawn(options).await?;
+            checkpoint_prepared
+                .launch
+                .hardfork
+                .clone_from(&fork.hardfork);
             if let Some((saved_snap, dump, _, _)) = &saved_chain {
                 if saved_snap.block_hash != fork.snapshot.block_hash
                     || saved_snap.chain_id != fork.snapshot.chain_id
@@ -650,13 +653,11 @@ pub async fn run_foreground_with_startup_lock(
                 {
                     bail!("UpstreamSnapshotUnavailable: saved fork anchor changed");
                 }
-                if fork.rpc.request("anvil_loadState", json!([dump])).await? != true {
-                    bail!("B rejected saved chain state");
-                }
+                fork.restore(dump).await?;
             }
             let engine = engine(&fork, &p).await?;
             let (sessions, disabled) = saved_chain
-                .map(|(_, _, sessions, disabled)| (sessions, disabled))
+                .map(|(_, _, sessions, disabled)| (sessions.clone(), disabled.clone()))
                 .unwrap_or_default();
             SessionBackend::Chain(Box::new(ChainBackend {
                 fork,
@@ -680,6 +681,8 @@ pub async fn run_foreground_with_startup_lock(
                 .as_nanos()
         ),
         registration: p.registration,
+        hardfork: (p.registration == RegistrationMode::Required)
+            .then(|| checkpoint_prepared.launch.hardfork.clone()),
         upstream_rpc_url: backend.upstream_rpc_url(),
         anchor_number,
         anchor_hash,
@@ -701,13 +704,9 @@ pub async fn run_foreground_with_startup_lock(
         .publisher_fingerprint
         .clone()
         .unwrap_or_else(|| B256::ZERO.to_string());
-    let runtime_hash = {
-        use sha2::{Digest, Sha256};
-        let digest = hex::encode(Sha256::digest(dir.as_os_str().as_encoded_bytes()));
-        digest[..12].to_string()
-    };
+    let runtime_hash = crate::plan::runtime_hash(dir);
 
-    for w in &p.launch.workloads {
+    for (w, snapshot) in p.launch.workloads.iter().zip(&frozen) {
         private_dir(&dir.join("data").join(&w.name))?;
         let state = Arc::new(RwLock::new(None));
         let (wl_meta_name, wl_version, wl_publisher_fp, staged_manifest, archive_root, baby_policy) =
@@ -771,6 +770,23 @@ pub async fn run_foreground_with_startup_lock(
                     )
                 }
             };
+        if !baby_policy.host_network_services.is_empty()
+            && baby_policy.slots.values().any(|slot| {
+                slot.network == Some(atakit_core::workload_manifest::BabyNetwork::Workload)
+            })
+        {
+            bail!("baby network 'workload' requires a Compose bridge, unavailable with host networking");
+        }
+        // Compose also advertises the launch name as a service alias.
+        for (slot, policy) in &baby_policy.slots {
+            atakit_core::workload_manifest::BabyNetwork::validate_slot(
+                crate::plan::STARTUP_FORMAT,
+                policy.network,
+                slot,
+                std::iter::once(&w.name),
+            )
+            .map_err(anyhow::Error::msg)?;
+        }
         let baby_scratch = dir.join(&w.name).join("baby-scratch");
         private_dir(&baby_scratch)?;
         let baby_engine: Arc<dyn crate::baby::BabyEngine> = Arc::new(
@@ -833,7 +849,13 @@ pub async fn run_foreground_with_startup_lock(
             w.name.clone(),
             WorkloadEndpoint {
                 version: Some(wl_version),
-                config_file: w.config_file.clone(),
+                // Keep relative build contexts and unmeasured data in the source
+                // directory. Only the workload definition comes from the snapshot.
+                config_file: if w.archive_path.is_some() {
+                    w.config_file.clone()
+                } else {
+                    snapshot.config_file.clone()
+                },
                 workload_dir: w.workload_dir.clone(),
                 portal_socket: w.output_socket.clone(),
                 service_sockets,
@@ -893,8 +915,8 @@ pub async fn run_foreground_with_startup_lock(
         eprintln!("emulator state={} registration=off", endpoints.state);
     } else {
         eprintln!(
-            "emulator state={} rpc={}",
-            endpoints.state, endpoints.rpc_url
+            "emulator state={} rpc={} hardfork={}",
+            endpoints.state, endpoints.rpc_url, checkpoint_prepared.launch.hardfork
         );
     }
     if p.launch.foreground {
@@ -1064,11 +1086,8 @@ pub async fn run_foreground_with_startup_lock(
                                     chain.disabled.clear();
                                     chain.fork.stop().await?;
                                     chain.fork = AnvilFork::spawn(ForkOptions {
-                                        upstream_url: p.launch.fork_url.clone(),
                                         block_number: None,
-                                        port: p.launch.anvil_port,
-                                        log_path: dir.join("anvil.log"),
-                                        load_state: None,
+                                        ..ForkOptions::from_launch(&checkpoint_prepared.launch, dir.join("anvil.log"))
                                     }).await?;
                                     chain.engine = self::engine(&chain.fork, &p).await?;
                                 }
@@ -1294,7 +1313,15 @@ async fn publish(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_service_name;
+    use super::{validate_dependency_name, validate_service_name};
+
+    #[test]
+    fn dependencies_must_be_distinct_from_both_main_names() {
+        assert!(validate_dependency_name("api", "app", "example").is_ok());
+        for name in ["app", "example"] {
+            assert!(validate_dependency_name(name, "app", "example").is_err());
+        }
+    }
 
     #[test]
     fn service_name_rejects_path_traversal_and_absolute_paths() {

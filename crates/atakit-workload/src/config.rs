@@ -13,6 +13,8 @@ pub use atakit_core::tee_attributes::{AttributeRequirements, AttributeValue};
 /// Top-level structure of `atakit-workload.toml`.
 #[derive(Debug, Deserialize)]
 pub struct WorkloadConfig {
+    #[serde(default, rename = "shared-dirs", deserialize_with = "deserialize_dirs")]
+    pub shared_dirs: Option<atakit_core::memory::SharedDirs>,
     pub format: u32,
     #[serde(default)]
     pub package: Option<PackageSection>,
@@ -89,6 +91,29 @@ impl LoggingSection {
     }
 }
 
+fn deserialize_shm<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    atakit_core::memory::parse_size(&String::deserialize(d)?)
+        .map(Some)
+        .map_err(de::Error::custom)
+}
+fn deserialize_dirs<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<atakit_core::memory::SharedDirs>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Dir {
+        size: String,
+    }
+    BTreeMap::<String, Dir>::deserialize(d)?
+        .into_iter()
+        .map(|(name, dir)| {
+            let size = atakit_core::memory::parse_size(&dir.size).map_err(de::Error::custom)?;
+            Ok((name, atakit_core::memory::SharedDir { size }))
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
 impl WorkloadConfig {
     /// Read and parse `atakit-workload.toml` from a workload directory.
     pub fn from_dir(workload_dir: &std::path::Path) -> Result<Self, WorkloadError> {
@@ -123,9 +148,21 @@ impl WorkloadConfig {
         Ok(config)
     }
 
-    /// Populate defaults that depend on field interactions (currently logging
-    /// driver-specific option defaults). Called after toml deserialization.
+    /// Apply source defaults that depend on the format or logging driver.
     fn inject_defaults(&mut self) {
+        if self.format >= atakit_core::memory::FORMAT {
+            self.shared_dirs.get_or_insert_default();
+            for size in std::iter::once(&mut self.workload.shm_size)
+                .chain(self.dependencies.values_mut().map(|dep| &mut dep.shm_size))
+                .chain(
+                    self.baby_container
+                        .iter_mut()
+                        .flat_map(|b| b.slots.values_mut().map(|slot| &mut slot.shm_size)),
+                )
+            {
+                size.get_or_insert(atakit_core::memory::DEFAULT_SHM_SIZE);
+            }
+        }
         self.workload.logging.inject_defaults();
         for dep in self.dependencies.values_mut() {
             dep.logging.inject_defaults();
@@ -134,6 +171,9 @@ impl WorkloadConfig {
             if let Some(baby) = self.baby_container.as_mut() {
                 for slot in baby.slots.values_mut() {
                     slot.logging.inject_defaults();
+                    if self.format >= atakit_core::workload_manifest::BabyNetwork::FORMAT {
+                        slot.network.get_or_insert_default();
+                    }
                 }
             }
         }
@@ -209,6 +249,13 @@ pub struct WorkloadSection {
     pub cpuset_policy: Option<atakit_core::cpu_config::CpusetRules>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nofile: Option<u64>,
+    #[serde(
+        default,
+        rename = "shm-size",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_shm"
+    )]
+    pub shm_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<bool>,
     #[serde(default, rename = "cpu-idle", skip_serializing_if = "Option::is_none")]
@@ -460,6 +507,13 @@ pub struct DependencySection {
     pub cpuset_policy: Option<atakit_core::cpu_config::CpusetRules>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nofile: Option<u64>,
+    #[serde(
+        default,
+        rename = "shm-size",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_shm"
+    )]
+    pub shm_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<bool>,
 
@@ -641,6 +695,7 @@ pub struct BabyContainerSection {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BabyContainerSlotSection {
+    pub network: Option<atakit_core::workload_manifest::BabyNetwork>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpuset: Option<String>,
     #[serde(
@@ -651,6 +706,13 @@ pub struct BabyContainerSlotSection {
     pub cpuset_policy: Option<atakit_core::cpu_config::CpusetRules>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nofile: Option<u64>,
+    #[serde(
+        default,
+        rename = "shm-size",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_shm"
+    )]
+    pub shm_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<bool>,
 
@@ -668,7 +730,7 @@ pub struct BabyContainerSlotSection {
     pub trust_policy: Option<String>,
     #[serde(default)]
     pub lifecycle: BabyContainerLifecycleSection,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "baby_storage")]
     pub storage: BTreeMap<String, BabyContainerStorageSection>,
     #[serde(default, rename = "ip-env")]
     pub ip_env: bool,
@@ -689,8 +751,25 @@ fn default_baby_slot_max_instances() -> u32 {
 pub struct ServiceStorageSection {
     #[serde(default)]
     pub access: Option<Vec<StorageAccess>>,
+    #[serde(
+        default,
+        rename = "shared-dir",
+        deserialize_with = "atakit_core::memory::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub shared_dir: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "atakit_core::memory::nonempty",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub disk: String,
     #[serde(rename = "base-path")]
+    #[serde(
+        default,
+        deserialize_with = "atakit_core::memory::nonempty",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub base_path: String,
     #[serde(rename = "mount-path")]
     pub mount_path: String,
@@ -700,6 +779,16 @@ pub struct ServiceStorageSection {
     pub executable: Option<bool>,
 }
 impl ServiceStorageSection {
+    fn memory_mount(&self) -> atakit_core::memory::Mount<'_> {
+        atakit_core::memory::Mount {
+            shared: self.shared_dir.as_deref(),
+            disk: &self.disk,
+            base: &self.base_path,
+            path: &self.mount_path,
+            access: self.access.as_deref(),
+            baby: None,
+        }
+    }
     pub fn read_only(&self) -> bool {
         storage_access::read_only(&self.access, self.read_only)
     }
@@ -771,16 +860,41 @@ fn default_baby_rootfs() -> String {
 pub struct BabyContainerStorageSection {
     #[serde(default)]
     pub access: Option<Vec<StorageAccess>>,
+    #[serde(
+        default,
+        rename = "shared-dir",
+        deserialize_with = "atakit_core::memory::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub shared_dir: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "atakit_core::memory::nonempty",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub disk: String,
     #[serde(rename = "base-path")]
+    #[serde(
+        default,
+        deserialize_with = "atakit_core::memory::nonempty",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub base_path: String,
     #[serde(rename = "mount-path")]
     pub mount_path: String,
-    #[serde(default = "default_baby_storage_retention")]
+    #[serde(
+        default,
+        deserialize_with = "atakit_core::memory::nonempty",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub retention: String,
     #[serde(default, rename = "parent-access")]
     pub parent_access: Option<Vec<StorageAccess>>,
-    #[serde(default = "default_baby_storage_scope")]
+    #[serde(
+        default,
+        deserialize_with = "atakit_core::memory::nonempty",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub scope: String,
     #[serde(default, rename = "read-only")]
     pub read_only: Option<bool>,
@@ -789,7 +903,39 @@ pub struct BabyContainerStorageSection {
     #[serde(default)]
     pub permissions: Option<BabyContainerStoragePermissionsSection>,
 }
+// Preserve the existing defaults on disk mounts only. A temporary
+// directory never has a disk retention policy or a per-instance scope.
+fn baby_storage<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, BabyContainerStorageSection>, D::Error> {
+    let mut mounts = BTreeMap::<String, BabyContainerStorageSection>::deserialize(d)?;
+    for mount in mounts.values_mut().filter(|m| m.shared_dir.is_none()) {
+        if mount.scope.is_empty() {
+            mount.scope = default_baby_storage_scope();
+        }
+        if mount.retention.is_empty() {
+            mount.retention = default_baby_storage_retention();
+        }
+    }
+    Ok(mounts)
+}
+
 impl BabyContainerStorageSection {
+    fn memory_mount(&self, writable_root: bool) -> atakit_core::memory::Mount<'_> {
+        atakit_core::memory::Mount {
+            shared: self.shared_dir.as_deref(),
+            disk: &self.disk,
+            base: &self.base_path,
+            path: &self.mount_path,
+            access: self.access.as_deref(),
+            baby: Some(atakit_core::memory::BabyStorage {
+                writable_root,
+                scope: &self.scope,
+                retention: &self.retention,
+                parent_access: self.parent_access.as_deref(),
+            }),
+        }
+    }
     pub fn read_only(&self) -> bool {
         storage_access::read_only(&self.access, self.read_only)
     }
@@ -903,6 +1049,28 @@ fn check_legacy_fields(content: &str) -> Result<(), WorkloadError> {
         Ok(v) => v,
         Err(_) => return Ok(()), // defer to real parser for syntax errors
     };
+
+    if value.get("network").is_some()
+        || value
+            .get("baby-container")
+            .and_then(|v| v.get("network"))
+            .is_some()
+    {
+        return Err(WorkloadError::Validation(
+            "place network under [baby-container.slots.<name>]".into(),
+        ));
+    }
+
+    if value.get("shm-size").is_some()
+        || value
+            .get("baby-container")
+            .and_then(|v| v.get("shm-size"))
+            .is_some()
+    {
+        return Err(WorkloadError::Validation(
+            "place shm-size under [workload], [dependencies.<name>] or [baby-container.slots.<name>]".into(),
+        ));
+    }
 
     let format = value.get("format").and_then(|v| v.as_integer());
     if let Some(fmt) = format {
@@ -1076,6 +1244,71 @@ fn expand_cpu_defaults(content: &str) -> Result<toml::Value, toml::de::Error> {
         }
     }
     Ok(root)
+}
+
+impl WorkloadConfig {
+    pub fn validate_container_settings(&self) -> Result<(), String> {
+        for (name, slot) in self.baby_container.iter().flat_map(|b| &b.slots) {
+            atakit_core::workload_manifest::BabyNetwork::validate_slot(
+                self.format,
+                slot.network,
+                name,
+                std::iter::once(&self.workload.name).chain(self.dependencies.keys()),
+            )
+            .map_err(|e| format!("baby-container.slots.{name}: {e}"))?;
+        }
+        self.validate_memory()
+    }
+
+    pub fn validate_memory(&self) -> Result<(), String> {
+        use atakit_core::memory::{validate_dirs, validate_service};
+        let format = self.format;
+        let dirs = self.shared_dirs.as_ref();
+        validate_dirs(format, dirs)?;
+        let config = &self.workload;
+        let deps = &self.dependencies;
+        validate_service(
+            format,
+            dirs,
+            config.shm_size,
+            config
+                .storage
+                .values()
+                .map(ServiceStorageSection::memory_mount),
+            std::iter::empty(),
+        )?;
+        for (name, d) in deps {
+            validate_service(
+                format,
+                dirs,
+                d.shm_size,
+                d.storage.values().map(ServiceStorageSection::memory_mount),
+                std::iter::empty(),
+            )
+            .map_err(|e| format!("dependencies.{name}: {e}"))?;
+        }
+        for (name, slot) in self.baby_container.iter().flat_map(|b| &b.slots) {
+            let parent = if slot.parent_service == config.name {
+                Some(&config.storage)
+            } else {
+                deps.get(&slot.parent_service).map(|d| &d.storage)
+            };
+            validate_service(
+                format,
+                dirs,
+                slot.shm_size,
+                slot.storage
+                    .values()
+                    .map(|m| m.memory_mount(slot.lifecycle.rootfs == "writable")),
+                parent
+                    .into_iter()
+                    .flat_map(|m| m.values())
+                    .map(ServiceStorageSection::memory_mount),
+            )
+            .map_err(|e| format!("baby-container.slots.{name}: {e}"))?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

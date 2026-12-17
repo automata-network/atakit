@@ -95,6 +95,7 @@ impl Default for BabySlotLifecycle {
 
 #[derive(Debug, Clone)]
 pub struct BabySlotStorage {
+    pub shared_dir: Option<(String, u64)>,
     pub disk: String,
     pub base_path: String,
     pub mount_path: String,
@@ -106,12 +107,14 @@ pub struct BabySlotStorage {
 
 #[derive(Debug, Clone)]
 pub struct BabySlotPolicy {
+    pub network: Option<atakit_core::workload_manifest::BabyNetwork>,
     pub parent_service: String,
     pub image_selection: String,
     pub max_instances: u32,
     pub cpuset: Option<String>,
     pub allowed_capabilities: Vec<String>,
     pub nofile: Option<u64>,
+    pub shm_size: u64,
     pub gpu: bool,
     pub ip_env: bool,
     pub lifecycle: BabySlotLifecycle,
@@ -122,12 +125,14 @@ pub struct BabySlotPolicy {
 impl BabySlotPolicy {
     pub fn minimal(parent_service: impl Into<String>) -> Self {
         Self {
+            network: Some(atakit_core::workload_manifest::BabyNetwork::Parent),
             parent_service: parent_service.into(),
             image_selection: "single".to_string(),
             max_instances: 1,
             cpuset: None,
             allowed_capabilities: Vec::new(),
             nofile: None,
+            shm_size: atakit_core::memory::DEFAULT_SHM_SIZE,
             gpu: false,
             ip_env: false,
             lifecycle: BabySlotLifecycle::default(),
@@ -161,6 +166,16 @@ impl BabyWorkloadPolicy {
                     storage.insert(
                         s_name.clone(),
                         BabySlotStorage {
+                            shared_dir: s.shared_dir.as_ref().map(|name| {
+                                (
+                                    name.clone(),
+                                    config
+                                        .shared_dirs
+                                        .as_ref()
+                                        .and_then(|dirs| dirs.get(name))
+                                        .map_or(0, |dir| dir.size),
+                                )
+                            }),
                             disk: s.disk.clone(),
                             base_path: s.base_path.clone(),
                             mount_path: s.mount_path.clone(),
@@ -174,12 +189,16 @@ impl BabyWorkloadPolicy {
                 slots.insert(
                     name.clone(),
                     BabySlotPolicy {
+                        network: slot.network,
                         parent_service: slot.parent_service.clone(),
                         image_selection: slot.image_selection.clone(),
                         max_instances: slot.max_instances,
                         cpuset: slot.cpuset.clone(),
                         allowed_capabilities: slot.allowed_capabilities.clone(),
                         nofile: slot.nofile,
+                        shm_size: slot
+                            .shm_size
+                            .unwrap_or(atakit_core::memory::DEFAULT_SHM_SIZE),
                         gpu: slot.gpu.unwrap_or(false),
                         ip_env: slot.ip_env,
                         lifecycle: BabySlotLifecycle {
@@ -225,6 +244,16 @@ impl BabyWorkloadPolicy {
                 storage.insert(
                     s_name.clone(),
                     BabySlotStorage {
+                        shared_dir: s.shared_dir.as_ref().map(|name| {
+                            (
+                                name.clone(),
+                                manifest
+                                    .shared_dirs
+                                    .as_ref()
+                                    .and_then(|dirs| dirs.get(name))
+                                    .map_or(0, |dir| dir.size),
+                            )
+                        }),
                         disk: s.disk.clone(),
                         base_path: s.base_path.clone(),
                         mount_path: s.mount_path.clone(),
@@ -238,12 +267,16 @@ impl BabyWorkloadPolicy {
             slots.insert(
                 name.clone(),
                 BabySlotPolicy {
+                    network: slot.network,
                     parent_service: slot.parent_service.clone(),
                     image_selection: slot.image_selection.clone(),
                     max_instances: slot.max_instances,
                     cpuset: slot.cpuset.clone(),
                     allowed_capabilities: slot.allowed_capabilities.clone(),
                     nofile: slot.nofile,
+                    shm_size: slot
+                        .shm_size
+                        .unwrap_or(atakit_core::memory::DEFAULT_SHM_SIZE),
                     gpu: slot.gpu.unwrap_or(false),
                     ip_env: slot.ip_env,
                     lifecycle: BabySlotLifecycle {
@@ -1586,6 +1619,11 @@ impl BabyRegistry {
     ) -> Result<BabyInstanceRecord, BabyOpError> {
         let run = replacement.is_none_or(|old| old.status == BabyInstanceStatus::Running);
         if let Some(instance_id) = &req.instance_id {
+            if slot.network == Some(atakit_core::workload_manifest::BabyNetwork::Workload) {
+                atakit_core::workload_manifest::BabyNetwork::validate_label(instance_id).map_err(
+                    |e| BabyOpError::simple(StatusCode::BAD_REQUEST, format!("instance_id: {e}")),
+                )?;
+            }
             if !is_stable_identifier(instance_id) {
                 return Err(BabyOpError::simple(
                     StatusCode::BAD_REQUEST,
@@ -1694,10 +1732,13 @@ impl BabyRegistry {
                     ));
                 };
                 inner.next_instance = seq;
-                let candidate = req
-                    .instance_id
-                    .clone()
-                    .unwrap_or_else(|| format!("{}-{seq}", path_key(&req.slot)));
+                let candidate = req.instance_id.clone().unwrap_or_else(|| {
+                    if slot.network == Some(atakit_core::workload_manifest::BabyNetwork::Workload) {
+                        format!("baby-{seq}")
+                    } else {
+                        format!("{}-{seq}", path_key(&req.slot))
+                    }
+                });
                 if req.instance_id.is_some()
                     || (!inner.instances.contains_key(&candidate)
                         && !inner.starting_instances.contains_key(&candidate))
@@ -1885,6 +1926,22 @@ impl BabyRegistry {
             if storage.baby_permission == "none" {
                 continue;
             }
+            if let Some((name, size)) = &storage.shared_dir {
+                atakit_core::memory::validate_size(*size)?;
+                let id = crate::plan::shared_volume(
+                    &self.config.runtime_hash,
+                    &self.config.workload_name,
+                    name,
+                    *size,
+                );
+                storage_mounts.push(BabyStorageMount {
+                    host_path: id.into(),
+                    container_path: storage.mount_path.clone(),
+                    read_only: storage.read_only,
+                    shared_size: Some(*size),
+                });
+                continue;
+            }
             if storage.disk.is_empty()
                 || storage.disk == "."
                 || storage.disk == ".."
@@ -1949,6 +2006,7 @@ impl BabyRegistry {
             let read_only = storage.read_only || storage.baby_permission == "ro";
             storage_mounts.push(BabyStorageMount {
                 host_path: canonical_host_path,
+                shared_size: None,
                 container_path: storage.mount_path.clone(),
                 read_only,
             });
@@ -1992,20 +2050,35 @@ impl BabyRegistry {
             self.writable_root_path(service_name, slot_name, gen)
         });
 
-        let parent_container_name =
-            crate::plan::container_name(&policy.workload_name, &slot.parent_service);
+        // Compose names the main container after the launch entry, which may
+        // differ from the service name in the measured workload.
+        let workload = &self.config.workload_name;
+        let parent = if slot.parent_service == policy.workload_name {
+            workload
+        } else {
+            &slot.parent_service
+        };
+        let parent_container_name = crate::plan::container_name(workload, parent);
         let parent_host_network = policy.host_network_services.contains(&slot.parent_service);
+        if slot.network == Some(atakit_core::workload_manifest::BabyNetwork::Workload) {
+            if parent_host_network {
+                return Err("baby network 'workload' requires a Compose bridge".into());
+            }
+            atakit_core::workload_manifest::BabyNetwork::validate_label(slot_name)?;
+            atakit_core::workload_manifest::BabyNetwork::validate_label(instance_id)?;
+        }
         let image_ref = self.scoped_tag(service_name, slot_name, image_id);
 
         Ok(BabyContainerLaunchSpec {
             container_name: container_name.to_string(),
             image_ref,
             image_id: image_id.to_string(),
-            workload_name: policy.workload_name.clone(),
+            workload_name: self.config.workload_name.clone(),
             runtime_hash: self.config.runtime_hash.clone(),
             parent_service: slot.parent_service.clone(),
             parent_container_name,
             parent_host_network,
+            network: slot.network.ok_or("missing baby slot network")?,
             slot_name: slot_name.to_string(),
             instance_id: instance_id.to_string(),
             uid_slot,
@@ -2013,6 +2086,7 @@ impl BabyRegistry {
             cap_add,
             gpu: slot.gpu,
             nofile: slot.nofile,
+            shm_size: slot.shm_size,
             ip_env: slot.ip_env,
             public_ip: self.config.public_ip.clone(),
             internal_ip: self.config.internal_ip.clone(),

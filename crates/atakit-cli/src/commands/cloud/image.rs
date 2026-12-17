@@ -68,9 +68,10 @@ pub async fn run_upload(
             }
         }
         PlatformKind::Azure => {
-            if provider_config.subscription.is_none() {
-                bail!("Azure provider '{}' requires 'subscription'", args.provider,);
-            }
+            atakit_cloud::azure::validate_image_scope(
+                provider_config.subscription.as_deref().unwrap_or_default(),
+                &provider_config.region,
+            )?;
         }
         PlatformKind::Aws => {
             // AWS providers need only a region, which is always present.
@@ -167,13 +168,14 @@ pub async fn run_upload(
 }
 
 pub async fn run_rm(args: CloudImageRmArgs, env: &Env, config: &Config) -> Result<()> {
-    let _image_lock = CloudImages::lock(&env.data_dir, &args.image, &args.provider)?;
     let provider = config.cloud.providers.get(&args.provider).ok_or_else(|| {
         anyhow::anyhow!(
             "provider '{}' not found in [cloud.providers]",
             args.provider
         )
     })?;
+    let _image_lock =
+        CloudImages::lock_for_removal(&env.data_dir, &args.image, &args.provider, provider)?;
     let images = CloudImages::load(&env.data_dir)?;
     let record = images.get(&args.image, &args.provider).ok_or_else(|| {
         anyhow::anyhow!(

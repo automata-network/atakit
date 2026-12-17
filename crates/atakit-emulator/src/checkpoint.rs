@@ -8,12 +8,13 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::config::LaunchConfig;
 use crate::endpoints::{redact_url, RegistrationMode};
 use crate::fork::ForkSnapshot;
+use crate::hardfork;
 use crate::session::{LocalSession, RegisteredSession};
 
 pub const CHECKPOINT_VERSION: u32 = 2;
@@ -67,6 +68,30 @@ pub struct Checkpoint {
     pub prepared: PreparedLaunch,
     pub state: BackendCheckpoint,
     pub config_hashes: BTreeMap<String, String>,
+}
+
+/// Target discovery runs before the daemon reads the checkpoint. Read only its
+/// launch metadata so the probe uses the saved fork even after an Anvil upgrade.
+pub fn probe_hardfork(launch: &LaunchConfig) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Header {
+        prepared: PreparedLaunch,
+    }
+    let path = launch.runtime_dir.join("checkpoint.json");
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(launch.hardfork.clone());
+        }
+        Err(error) => return Err(error).context("open emulator checkpoint for target discovery"),
+    };
+    let header: Header = serde_json::from_reader(std::io::BufReader::new(file))
+        .context("read saved launch for target discovery")?;
+    if header.prepared.registration == RegistrationMode::Required {
+        return hardfork::pinned(&launch.hardfork, &header.prepared.launch.hardfork)
+            .context("cannot change the checkpoint hardfork, use a fresh --runtime-dir");
+    }
+    Ok(launch.hardfork.clone())
 }
 
 pub const OWNERSHIP_MARKER_CONTENT: &[u8] = b"atakit-emulator-v2\n";
@@ -136,6 +161,9 @@ pub fn validate_checkpoint(
         ));
     }
     if let BackendCheckpoint::Chain { snapshot, .. } = &old.state {
+        if let Err(error) = hardfork::pinned(&new.launch.hardfork, &old.prepared.launch.hardfork) {
+            changes.push(error.to_string());
+        }
         if let Some(block) = new.launch.fork_block {
             if block != snapshot.block_number {
                 changes.push(format!(
@@ -308,6 +336,75 @@ mod tests {
             "config_hashes": {"signer": "old"}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn old_chain_checkpoints_require_the_original_hardfork() {
+        let old = saved();
+        assert_eq!(old.prepared.launch.hardfork, "osaka");
+        let mut new = old.prepared.clone();
+        new.launch.hardfork = "prague".into();
+        let message = validate_checkpoint(&old, &new, &old.config_hashes)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("hardfork: saved osaka, requested prague"));
+    }
+
+    #[test]
+    fn auto_resumes_an_explicit_saved_chain_fork() {
+        let mut old = saved();
+        old.prepared.launch.hardfork = "bpo2".into();
+        let mut new = old.prepared.clone();
+        new.launch.hardfork = "auto".into();
+        validate_checkpoint(&old, &new, &old.config_hashes).unwrap();
+        new.launch.hardfork = "Bpo2".into();
+        validate_checkpoint(&old, &new, &old.config_hashes).unwrap();
+        new.launch.hardfork = "osaka".into();
+        assert!(validate_checkpoint(&old, &new, &old.config_hashes)
+            .unwrap_err()
+            .to_string()
+            .contains("hardfork: saved bpo2, requested osaka"));
+    }
+
+    #[test]
+    fn target_probe_uses_the_saved_fork_and_refuses_to_switch_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = saved();
+        let mut launch = old.prepared.launch.clone();
+        launch.runtime_dir = dir.path().to_owned();
+        launch.hardfork = "auto".into();
+        assert_eq!(probe_hardfork(&launch).unwrap(), "auto");
+        let path = dir.path().join("checkpoint.json");
+        old.prepared.launch.hardfork = "bpo2".into();
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(probe_hardfork(&launch).unwrap(), "bpo2");
+        launch.hardfork = "osaka".into();
+        assert!(probe_hardfork(&launch).is_err());
+        launch.hardfork = "auto".into();
+        let mut legacy = serde_json::to_value(&old).unwrap();
+        legacy["prepared"]["launch"]
+            .as_object_mut()
+            .unwrap()
+            .remove("hardfork");
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(probe_hardfork(&launch).unwrap(), "osaka");
+        // A corrupt checkpoint must not be treated as a new environment.
+        std::fs::write(&path, b"{").unwrap();
+        assert!(probe_hardfork(&launch).is_err());
+    }
+
+    #[test]
+    fn local_checkpoints_are_independent_of_anvil() {
+        let mut old = saved();
+        old.prepared.registration = RegistrationMode::Off;
+        old.prepared.launch.registration = Some(RegistrationMode::Off);
+        old.state = BackendCheckpoint::Local {
+            sessions: BTreeMap::new(),
+            disabled: Vec::new(),
+        };
+        let mut new = old.prepared.clone();
+        new.launch.hardfork = "prague".into();
+        validate_checkpoint(&old, &new, &old.config_hashes).unwrap();
     }
 
     #[test]

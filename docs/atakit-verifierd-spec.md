@@ -1,6 +1,6 @@
 # atakit-verifierd API and Configuration Specification
 
-Status: Implemented
+For verifierd v0.1.0 setup, see the [public image and listener configuration](../crates/atakit-verifierd/README.md).
 
 `atakit-verifierd` lets a workload verify the current session of another atakit
 portal, or verify a challenge-bound session evidence bundle received through a
@@ -11,33 +11,62 @@ or proxy peer traffic.
 
 ## 1. HTTP API
 
-The default listener is `0.0.0.0:9100`. `VERIFIERD_LISTEN` may replace it with another IP address and port.
+All four POST routes require JSON objects with named fields. Positional arrays
+cannot replace request objects. The path chooses exactly one evidence
+source and one trust source. Supply both application references on every
+call. The daemon retains no caller authority, archives or results across
+calls. Omit optional parameters when unused. Reject duplicate, unexpected,
+null or missing required parameters. Keep the nulls required by format 3
+inside the evidence object.
 
-### 1.1 `POST /v1/verify`
+| Evidence | Registry | Signed packs |
+|---|---|---|
+| Live Portal | `POST /v1/verify/portal/chain` | `POST /v1/verify/portal/trust-packs` |
+| Supplied session | `POST /v1/verify/session-bundle/chain` | `POST /v1/verify/session-bundle/trust-packs` |
 
-The request body is JSON:
+Use `Content-Type: application/json`. The daemon also accepts types such as
+`application/vnd.example+json`. It ignores case in the media type and
+requires a nonempty subtype name before `+json`. Each body may contain up to 8 MiB (8,388,608
+bytes) including all encoded archives and evidence. Above this size the
+daemon returns HTTP 413, including when streaming a body without a declared
+length. Invalid JSON, wrong content type and malformed inputs return 400.
+Failed checks and invalid signed archives return 422.
+
+### 1.1 Live Portal routes
+
+The chain request below uses example identities. For the trust pack route,
+replace the `chain` member with [`trust_packs`](#32-trust-pack-mode).
 
 ```json
 {
-  "portal": { "host": "peer.example", "port": 2024 },
-  "base_image": "0x1111111111111111111111111111111111111111111111111111111111111111/automata-linux:v0.3.0-debug",
-  "workload": "0x2222222222222222222222222222222222222222222222222222222222222222/peer-attestation-demo:v0.0.5"
+  "chain": {
+    "rpc_url": "https://rpc.example",
+    "chain_id": 560048,
+    "session_registry": "0x3333333333333333333333333333333333333333"
+  },
+  "target_portal": { "host": "peer.example", "port": 2024 },
+  "base_image": "0x1111111111111111111111111111111111111111111111111111111111111111/automata-linux:v0.4.2-debug",
+  "workload": "0x2222222222222222222222222222222222222222222222222222222222222222/peer-attestation-demo:v0.0.7"
 }
 ```
 
-All three top-level fields are required. Unknown fields are rejected at both
-levels. `portal.host` MUST contain exactly one DNS name or IP address. It MUST
+The four fields shown are required. The daemon rejects unknown fields at both
+levels. `target_portal.host` MUST contain exactly one DNS name or IP address. It MUST
 NOT contain a URL scheme, path, query, credentials, port, or surrounding
-whitespace. `portal.port` MUST be an integer from 1 through 65535.
+whitespace. `target_portal.port` MUST be an integer from 1 through 65535.
 `base_image` and `workload` MUST use the canonical
-`<publisher>/<name>:<version>` form.
+`<publisher>/<name>:<version>` form. The publisher is a 32-byte fingerprint
+in lowercase `0x` hex. The name must start with an ASCII letter or digit
+and may then include hyphens. The version starts with `v` followed by at
+least one ASCII letter, digit, period, hyphen or underscore. All four
+routes reject invalid references with HTTP 400 before any network lookup.
 
-`portal` is untrusted routing input. It selects where verification is
+`target_portal` is untrusted routing input. It selects where verification is
 attempted. It does not select the measurement policy, workload policy, trust
 anchors, session binding, or accepted identity. Those values come from the
 selected trust authority and the verified evidence.
 
-A successful response has HTTP status 200 and this shape:
+A successful chain response has HTTP status 200 and this shape. Pack responses add the `trust_packs` summaries defined below.
 
 ```json
 {
@@ -52,18 +81,21 @@ A successful response has HTTP status 200 and this shape:
   "binding_registry": "0x...",
   "attestation_mode": "hardware",
   "sources": { "inputs": {} },
+  "gpu": {"status": "not_supplied", "driver_reference": null, "vbios_reference": null, "driver_reference_tag_id": null, "vbios_reference_tag_id": null},
   "checks": []
 }
 ```
 
-The daemon recomputes `workload_id` and `base_image_id` from the requested canonical references. It obtains every other value from the verified portal TLS and session evidence paths.
+The daemon recomputes `workload_id` and `base_image_id` from the requested
+canonical references. It returns the verified session identity and records
+the sources used for the checks.
 
 A malformed request or destination rejected by the destination policy has
 HTTP status 400. A failed portal or session verification has HTTP status 422.
 When all eight verification slots are occupied, the daemon returns HTTP status
 429 without resolving or connecting to the requested portal. A verification
 that exceeds 360 seconds returns HTTP status 504. Every failure uses the
-`SessionVerificationFailure` shape:
+following `SessionVerificationFailure` shape.
 
 ```json
 {
@@ -80,35 +112,46 @@ results, or local trust configuration. The daemon returns a fixed error
 category instead. This prevents a caller-selected HTTPS service from using an
 error response as a read channel.
 
-The maximum `POST /v1/verify` request body is 16 KiB.
+### 1.2 Session bundle routes
 
-### 1.2 `POST /v1/verify-session-bundle`
+Both routes verify a session evidence bundle the caller already holds.
+They skip Portal address resolution, peer connections and Portal TLS checks.
 
-This endpoint verifies a session evidence bundle already held by the caller. It
-does not resolve a portal destination, open a connection to the peer, or perform
-portal TLS verification.
-
-The request body is JSON:
+This example uses the chain route and abbreviates the evidence. For the
+pack route, replace the `chain` member with `trust_packs`.
 
 ```json
 {
+  "chain": {
+    "rpc_url": "https://rpc.example",
+    "chain_id": 560048,
+    "session_registry": "0x3333333333333333333333333333333333333333"
+  },
   "session_evidence": {
-    "evidence_bundle": { "format": 2 },
+    "evidence_bundle": { "format": 3, "gpu_attestation": null },
     "request_binding": {
       "challenge": "<32-byte unpadded base64url>",
       "signature": "0x..."
     }
   },
   "expected_challenge": "<32-byte unpadded base64url>",
-  "base_image": "0x1111111111111111111111111111111111111111111111111111111111111111/automata-linux:v0.3.0-debug",
-  "workload": "0x2222222222222222222222222222222222222222222222222222222222222222/peer-attestation-demo:v0.0.5"
+  "base_image": "0x1111111111111111111111111111111111111111111111111111111111111111/automata-linux:v0.4.2-debug",
+  "workload": "0x2222222222222222222222222222222222222222222222222222222222222222/peer-attestation-demo:v0.0.7"
 }
 ```
 
-All four top-level fields are required. Unknown fields are rejected in the
+All four verification routes accept an optional `expected_gcp_instance` with `project`, `zone`, and unsigned 64-bit `instance_id`. A pin requires an exact Google-certified plain-SEV instance match. Public verifiers may omit it. Google includes these values in the served certificate. The trusted workload policy must explicitly allow `gcp-sev`. Trust packs must include the Google AK roots for this profile.
+
+Every successful plain-SEV verification records `gcp-sev-certified-instance`. A matched caller pin adds `gcp-sev-instance`. Live verification pins the resolved socket address for every Portal connection and checks that TLS and session evidence use the same AK certificate. This adds `gcp-sev-tls-ak`.
+
+All four routes return HTTP 413 when the body exceeds the route’s byte limit and HTTP 400 for a stream read error. All four routes return HTTP 504 if the body takes more than 30 seconds to arrive or the total verification deadline expires first. All four routes accept `require_gpu` (default false) and optional `nvidia_collateral`. Supplying collateral requires `require_gpu: true`, otherwise the daemon returns HTTP 400. The object requires `driver_reference`, `vbios_reference` and `revocation_responses`. The first two fields contain unpadded base64url XML files, up to 64 KiB decoded each. The third holds up to 16 unordered unpadded base64url OCSP responses, up to 8 KiB decoded each. Every entry must parse. The verifier checks all required responses. It never downloads missing or stale entries to supplement supplied files. With `offline: true`, setting `require_gpu: true` without `nvidia_collateral` returns HTTP 422 before session checks. Otherwise, a required check without supplied files authenticates the local GPU report before fetching collateral from NVIDIA within the request deadline. The daemon keeps no cross-request GPU cache.
+
+Successful responses include `gpu`. Its `status` is `not_supplied` for null evidence and `not_checked` for present evidence when the caller omits the GPU requirement. All four reference fields are null in these states. A passing required check returns `verified`. The GPU signature authenticates the fields used to construct the NVIDIA lookup IDs `driver_reference` and `vbios_reference`. The NVIDIA reference signing chain authenticates `driver_reference_tag_id` and `vbios_reference_tag_id`, the respective XML `SoftwareIdentity/@tagId` values. Malformed supplied collateral encoding returns HTTP 400 before verification. Failed required checks return HTTP 422 with the passed session checks and a failed `gpu-verification` check. The `sources.inputs` map records the vendor endpoint for downloaded files and `kind: "request"` with the SHA-256 digest for supplied files.
+
+Unknown fields are rejected in the
 top-level object, `session_evidence`, `request_binding`, and every object inside
 `evidence_bundle`. `session_evidence` MUST be the exact JSON shape returned by
-`GET /session/evidence-bundle`: one format-2 `evidence_bundle` object and one
+`GET /session/evidence-bundle`: one format-3 `evidence_bundle` object and one
 `request_binding` object. `evidence_bundle.pcr_values`,
 `evidence_bundle.event_log_hashes`, and every PCR policy array are limited to
 24 entries. Each `sha256` or `sha384` array inside one event-log entry is
@@ -117,12 +160,27 @@ total. Every SHA-256 event hash MUST be a `0x`-prefixed 32-byte hexadecimal
 value. Every SHA-384 event hash MUST be a `0x`-prefixed 48-byte hexadecimal
 value. `expected_challenge` MUST be the canonical unpadded base64url encoding
 of exactly 32 bytes. `base_image` and `workload` use the same canonical
-reference rules as `POST /v1/verify`.
+reference rules as the live routes.
 
 The daemon resolves the measurement policy, workload policy, and trust anchors
-from its configured `chain`, `trust-pack`, or `explicit` authority. Vendor
-collateral comes from the existing platform-specific sources. The submitted
-`evidence_bundle.policy.platform_profile_id` and
+from the chain or signed packs supplied for this request.
+
+Only `POST /v1/verify/session-bundle/trust-packs` accepts the optional
+top-level boolean `offline`. Omitting it or setting it to `false` selects
+online verification. The other three routes reject the field with HTTP 400,
+even when it is `false`.
+
+With `offline: true`, the daemon MUST make no outbound requests. It uses
+only the supplied evidence, signed packs and optional GPU files. Missing
+required collateral returns HTTP 422. For Intel TDX, the packs
+must include a snapshot under `payload/tdx-dcap/` matching the quote's
+`fmspc`, `pceId` and `pckCa`. GCP SEV-SNP requires the
+certificate table in the evidence and revocation lists in the packs. AWS and
+Azure SEV-SNP currently require additional certificates from AMD, so this
+offline option rejects them. The daemon still checks validity periods.
+Offline checks cannot detect revocations published after the supplied data.
+
+The submitted `evidence_bundle.policy.platform_profile_id` and
 `evidence_bundle.policy.measurement_variant_id` never select trusted policy.
 The trusted measurement policy selects exactly one profile by `cloud` and
 `tee`, then exactly one variant by `machine_type`; the shared session verifier
@@ -143,7 +201,7 @@ The shared session verifier requires `request_binding.challenge` to equal
 verified session key's signature over the request-binding domain, that
 challenge, and the SHA-256 hash of the RFC 8785 canonical `evidence_bundle`.
 The response is the same `VerifyResponse` shape returned by
-`POST /v1/verify`, including the verified session public key and trust-input
+the live routes, including the verified session public key and trust-input
 provenance.
 
 Success proves that the submitted session evidence is valid under the selected
@@ -156,12 +214,12 @@ channel private key. A separate portal `/sign-message` signature may bind the
 verified session to that channel public key.
 
 A malformed request has HTTP status 400. A failed trust, policy, evidence,
-binding, or challenge verification has HTTP status 422. Both verification
+binding, or challenge verification has HTTP status 422. All four verification
 endpoints share the same eight verification slots. When all slots are occupied,
 the daemon returns HTTP status 429. A request that exceeds the shared 360-second
 total limit returns HTTP status 504. Every failure uses the
 `SessionVerificationFailure` shape, and a shared-verifier failure is returned
-without translation. For `POST /v1/verify-session-bundle`, the daemon acquires
+without translation. On all four routes, the daemon acquires
 a verification slot and starts the total deadline before collecting or parsing
 the request body. It parses the JSON on a blocking worker. If blocking JSON
 parsing or synchronous cryptographic verification is still running after an
@@ -169,7 +227,7 @@ HTTP 504 response, it continues to occupy its verification slot until the
 worker exits. A timed-out worker therefore cannot let the daemon start more
 than eight blocking verifications at once.
 
-For `POST /v1/verify`, the portal's successful
+For the live routes, the portal's successful
 `GET /session/evidence-bundle` response is limited to 8 MiB. A non-successful
 portal response is limited to 64 KiB. Exceeding either limit fails the request
 without buffering the remaining response. The daemon parses a successful
@@ -177,7 +235,7 @@ response through the bounded typed bundle before retaining the exact signed
 JSON value. It performs that parsing on a blocking worker that keeps its
 verification slot until parsing exits, including after an HTTP timeout.
 
-The complete `POST /v1/verify` and `POST /v1/verify-session-bundle`
+The complete live and supplied session
 verification workflows run on permit-owning blocking workers. Those workers
 drive asynchronous network requests through the Tokio runtime, but all portal
 response parsing, supplied-evidence parsing, base64url, ABI, CBOR, certificate,
@@ -187,27 +245,24 @@ its verification slot until it exits. The portal TLS response and decoded
 provider evidence use the structural and size limits in
 `tls-attestation-spec.md`.
 
-The maximum `POST /v1/verify-session-bundle` request body is 8 MiB.
-
 ### 1.3 `GET /v1/health`
 
 A running process returns HTTP status 200 and `{"status":"ok"}`.
 
 ### 1.4 `GET /v1/config`
 
-The response reports:
+Return only the effective restrictions on outbound Portal connections.
+With the default settings the daemon returns this JSON.
 
-- `trust_mode`;
-- `portal_allowed_ports`;
-- `portal_allowed_cidrs`, or `null` when no CIDR restriction is configured;
-- loaded trust-pack kind, issuer, revision, validity window, and digest; and
-- supported platforms. In `explicit` and `trust-pack` mode this means the loaded coarse trust inputs are complete. In `chain` mode this means the verifier implements the platform; the daemon checks the required registry records for the exact peer during each request.
+```json
+{"portal_allowed_ports":[2024],"portal_allowed_cidrs":null}
+```
 
-The response MUST NOT expose the chain RPC URL, Provisioning Certificate Caching Service URL, publisher public keys, or local trust-file paths.
+Never return file paths, service URLs or per-request trust inputs here.
 
 ## 2. Dynamic portal destinations
 
-This section applies only to `POST /v1/verify`.
+This section applies only to the two live Portal routes.
 
 The caller supplies the portal host and port for each request. The daemon
 parses the endpoint before it parses the two application references. It then
@@ -224,16 +279,16 @@ applies this sequence before opening a portal connection:
 5. When an allowed-CIDR set is present, the selected address MUST belong to
    that set. When it is absent, public and private unicast addresses are
    accepted.
-6. The selected socket address is installed in both the portal TLS bootstrap
-   client and the certificate-pinned current-session client. Neither client
-   resolves the DNS name again.
+6. The daemon opens one HTTP/2 connection directly to the selected socket
+   address without resolving the name again.
+   It uses that connection for both TLS attestation and current-session evidence.
 
 Portal HTTP clients MUST NOT follow redirects or use process proxy variables.
 Before portal TLS attestation succeeds, the daemon sends only the TLS
 handshake and a fixed `GET /tls-attestation?nonce=<fresh-random-nonce>`
-request. After portal TLS attestation succeeds, it requests the
-challenge-bound current-session evidence through the client pinned to the
-attested certificate.
+request. Format-3 attestation binds the evidence to the connection using TLS
+exported keying material (EKM). After verification, the daemon requests
+challenge-bound current-session evidence on the same HTTP/2 connection.
 
 `VERIFIERD_PORTAL_ALLOWED_PORTS` optionally replaces the default port set. Its
 value is a nonempty JSON array of nonzero integers. For example:
@@ -254,7 +309,7 @@ VERIFIERD_PORTAL_ALLOWED_CIDRS=["10.0.0.0/8","2001:db8::/32"]
 These variables restrict network destinations. They are not a trust authority
 and MUST NOT alter policy or evidence verification.
 
-This destination policy limits what `atakit-verifierd` can contact. It does
+This destination policy limits which Portal addresses `atakit-verifierd` can contact. It does
 not provide workload-wide exfiltration protection. The CVM portal currently
 allows workload containers to make outbound connections. Workload-wide or
 per-container outbound restrictions require a separate portal network policy.
@@ -265,21 +320,16 @@ The daemon scans the complete environment at startup. Any unknown `VERIFIERD_*` 
 
 ## 3. One trust authority
 
-`VERIFIERD_TRUST_MODE` is required. It accepts exactly `chain`, `trust-pack`, or `explicit`. It has no default.
-
-The variables for a mode that was not selected are an error. The daemon MUST NOT merge trust inputs from different modes.
-
-`VERIFIERD_TRUST_MODE` selects the trust authority. It does not select the
-session binding or a vendor collateral source. The daemon accepts either
-binding mode when all normal verification checks succeed. The current
-trust-pack and explicit inputs do not contain verifier-selected chain
-coordinates. A chain-bound session therefore fails closed under those modes
-because its chain claims cannot be authenticated, not because those trust
-authorities require local binding.
+The caller must choose trusted inputs independently of a peer. The daemon
+uses the selected authority for both live TLS and session checks. A
+locally bound session can verify with either authority. A chain-bound
+session requires matching chain and registry coordinates. Pack routes
+reject chain-bound sessions. Applications requiring active registration
+also check `isSessionActive(session_id)` on the expected registry.
 
 `VERIFIERD_PCCS_URL` is not a trust authority. It selects a direct HTTP Intel
 Provisioning Certificate Caching Service whose vendor-signed collateral is
-verified locally. It may be used in every mode. If it is absent, every mode
+verified locally. All online routes can use it. When it is absent, the daemon
 uses Automata on-chain PCCS through its default collateral RPC endpoint.
 Read-only collateral contract calls do not make the registry the measurement
 or workload policy authority.
@@ -295,44 +345,70 @@ VCEK, ASK, and ARK. Azure may retrieve VCEK, ASK, ARK, and certificate
 revocation lists from AMD KDS. AWS evidence may carry VLEK and may retrieve
 ASVK, ARK, and certificate revocation lists from AMD KDS. Chain mode checks
 that SHA-256 of the resolved ARK is approved by `SnpAttestation.rootCerts`.
-Trust-pack and explicit modes check the resolved ARK against their configured
+Pack routes check the resolved ARK against their configured
 roots. There is no AMD on-chain collateral reader.
 
 ### 3.1 Chain mode
 
-Chain mode requires:
+Require `chain.rpc_url` (HTTP or HTTPS), `chain.chain_id` (unsigned 64-bit
+integer) and `chain.session_registry` (nonzero 20-byte address in lowercase
+`0x` hex). Check the reported chain ID when creating each RPC client for
+registry discovery, direct contract reads, base image measurements and
+workload policy. Reuse one checked client for the contract reads within
+a single lookup, including all AMD root slots. Return the registry address
+in lowercase hex in `sources.inputs`. The caller must trust the RPC service.
+Reads may span blocks.
 
-- `VERIFIERD_RPC_URL`;
-- `VERIFIERD_SESSION_REGISTRY`.
-
-`VERIFIERD_CHAIN_ID` is optional. When present, the connected chain ID MUST match it.
-
-Chain mode resolves the base-image measurement policy, workload policy, trust
-anchors, and Azure MAA keys from the registry graph rooted at
-`VERIFIERD_SESSION_REGISTRY`. It also supplies verifier-selected chain
-coordinates for authenticating a chain-bound session. It accepts a valid
-local-bound or chain-bound session.
-
-A `.atatp` file in `/atakit-portal/unmeasured-data` is a startup error under
-chain mode.
+Only allow callers trusted to select outbound destinations. The deployment
+controls outbound access, including private RPC services. Portal restrictions
+do not apply to RPC. Direct calls and registry providers refuse redirects,
+limit each response to 8 MiB and time out each HTTP request after 60 seconds.
+The daemon omits RPC URLs from the returned chain source and errors.
 
 ### 3.2 Trust-pack mode
 
-Trust-pack mode requires:
+Require exactly one `trust_packs.workload` object and a nonempty
+`trust_packs.collateral` array. Each object requires exactly two fields.
 
-- `VERIFIERD_COLLATERAL_PUBLISHER_PUBKEY`;
-- `VERIFIERD_WORKLOAD_PUBLISHER_PUBKEY`;
-- at least one `collateral-trust` `.atatp` file; and
-- exactly one `workload-trust` `.atatp` file.
+| Field | Required value |
+|---|---|
+| `publisher_pubkey` | Trusted uncompressed secp256k1 public key, 65 bytes in lowercase hex beginning with `0x04` |
+| `data` | Entire compressed `.atatp` archive encoded in canonical unpadded Base64url |
 
-The daemon scans regular files ending in `.atatp` directly under `/atakit-portal/unmeasured-data`. It reads every archive through the bounds in the atatp archive specification. It verifies the declared kind with that role's configured key. It then constructs `PackTrustSource` at startup so duplicate or malformed claims fail before the listener starts.
+Verify each [archive](atatp-archive-spec.md#verification-procedure) against
+its supplied publisher and expected role. Reject duplicate digests, conflicting
+claims and identity mismatches. Bind the workload signer to the workload
+publisher and verify the selected base image measurements against the base
+image publisher. Check pack validity at selection and after the final GPU
+check. A malformed matching Intel snapshot fails verification.
 
-The following optional variables pin the SHA-256 digest of the canonical `trust-pack.json` bytes:
+For both trust-pack routes, online verification MUST fetch the applicable AMD
+SEV-SNP certificate revocation list or Intel TDX verification data from the
+configured source on each verification, even if the packs contain that data.
+If the lookup fails, verification fails. The daemon MUST NOT fall back to the
+packed copy. The source may itself serve a snapshot. A successful lookup
+does not guarantee that the source has seen the latest vendor update.
 
-- `VERIFIERD_COLLATERAL_TRUST_PACK_SHA256`;
-- `VERIFIERD_WORKLOAD_TRUST_PACK_SHA256`.
+Across all archives in one call, allow 64 MiB of decompressed tar data and
+1,024 entries including index and signature files. Limit each entry to 4 MiB
+and each compression ratio to 100:1. Return 413 for any exceeded limit.
 
-A pin applies to every pack of that role. A collateral pin therefore permits only packs with that one digest.
+Successful pack responses add `trust_packs.workload` and
+`trust_packs.collateral` in the same order as the request. Each summary
+contains `kind`, `issuer`, `revision`, `publisher_pubkey`,
+`publisher_key_fingerprint`, `digest`, `not_before` and `not_after`.
+The digest is SHA-256 over the canonical `trust-pack.json` bytes. Compare
+the returned digest with an independently approved value before using the
+session key if an exact revision matters. The daemon remembers no revision.
+
+Each pack entry in `sources.inputs` lists the issuers and digests that supplied
+that input, in request order. The resolver uses the selected root and AMD
+CPUID when available. For Azure MAA, it reports the packs that supplied
+candidate certificates. The signature check selects the key later.
+
+A pack read failure names `trust_packs.workload` or the zero-based
+`trust_packs.collateral[i]`. HTTP 422 distinguishes an expired pack from
+one that is not yet valid. The caller decides when to replace a pack.
 
 Trust-pack mode rechecks each pack validity window for every verification. It
 uses the exact Azure MAA signing certificates in the collateral trust pack.
@@ -342,47 +418,31 @@ A missing trusted input fails closed. With the current inputs, this mode can
 authenticate local-bound sessions but lacks the trusted chain coordinates
 needed to authenticate chain-bound claims.
 
-### 3.3 Explicit mode
-
-Explicit mode makes the operator the sole trust authority. It requires:
-
-- `VERIFIERD_MEASUREMENTS`;
-- `VERIFIERD_MEASUREMENT_PUBLISHER_PUBKEYS`, a nonempty JSON array of public keys;
-- `VERIFIERD_TRUSTED_WORKLOAD_PCR23_SHA256`, exactly 32 bytes as canonical `0x` lowercase hexadecimal; and
-- `VERIFIERD_TRUSTED_WORKLOAD_PCR23_SHA384`, exactly 48 bytes in the same form.
-
-The measurement pack signature and its publisher-qualified subject MUST verify. The `base_image` request MUST equal that subject.
-
-Explicit trust files use JSON arrays of paths:
-
-- `VERIFIERD_GCP_AK_ROOT_CERTS`;
-- `VERIFIERD_AZURE_MAA_CERTS`;
-- `VERIFIERD_AWS_NITRO_ROOT_CERTS`;
-- `VERIFIERD_AMD_ARK_ROOT_CERTS`;
-- `VERIFIERD_AMD_SNP_CRLS`.
-
-`VERIFIERD_AMD_SNP_SECURITY_POLICY` names one policy file.
-`VERIFIERD_TDX_DCAP_COLLATERAL` names one Intel TDX collateral file and cannot
-be combined with `VERIFIERD_PCCS_URL`. If neither is present, explicit mode uses
-Automata on-chain PCCS when and only when it verifies Intel TDX evidence.
-
-AWS NitroTPM document freshness uses these two variables together:
-
-- `VERIFIERD_AWS_DOCUMENT_MAXIMUM_AGE_SECONDS`;
-- `VERIFIERD_AWS_DOCUMENT_ALLOWED_FUTURE_CLOCK_DIFFERENCE_SECONDS`.
-
-Supplying only one is an error.
-`VERIFIERD_AWS_DOCUMENT_MAXIMUM_AGE_SECONDS` MUST be greater than zero.
-With the current inputs, explicit mode can authenticate local-bound sessions
-but lacks the trusted chain coordinates needed to authenticate chain-bound
-claims. A `.atatp` file in `/atakit-portal/unmeasured-data` is a startup error
-under explicit mode.
-
 ## 4. Startup and shutdown
 
-The daemon fully parses its configuration and trust files before binding the HTTP listener. Chain mode also connects to the configured chain before binding. Configuration failure, trust-pack failure, trust-file failure, and chain connection failure stop startup.
+Start `atakit-verifierd` with defaults or measured environment settings.
+For TOML use `atakit-verifierd --config /path/to/verifierd.toml`. See
+[listener configuration](../crates/atakit-verifierd/README.md#configure-the-listener).
+The daemon reads one source once, validates before binding and rejects
+unknown settings. Supplying any `VERIFIERD_*` variable together with
+`--config` fails startup. It never scans for files or connects to a chain
+during startup. No trust mode is configured.
 
-The process handles Ctrl-C and, on Unix, SIGTERM by stopping the HTTP listener gracefully.
+| TOML | Environment | Default |
+|---|---|---|
+| `listen` | `VERIFIERD_LISTEN` | `0.0.0.0:9100` |
+| `pccs-url` | `VERIFIERD_PCCS_URL` | Automata on-chain PCCS |
+| `portal.allowed-ports` | `VERIFIERD_PORTAL_ALLOWED_PORTS` | `[2024]` |
+| `portal.allowed-cidrs` | `VERIFIERD_PORTAL_ALLOWED_CIDRS` | No added range restriction |
+
+Use TOML arrays or JSON array strings in the environment. Use an IP
+address and port for TCP or `unix:/absolute/path.sock` on Unix. The socket
+directory must already exist, with verifierd as its only writer. Give
+clients a read-only mount of the directory and a matching group for mode
+`0660`. Exclude untrusted containers from that directory. Serve all routes
+on one listener. Never fall back to TCP. Only replace a stale socket after
+a refused connection and an identity check. On Ctrl-C or SIGTERM stop
+gracefully and remove the socket if the path still names the same socket.
 
 ## 5. Container package
 
@@ -393,5 +453,5 @@ interpreter and no `DT_NEEDED` shared-library entries.
 The runtime image MUST be pinned by digest. It MUST run as a non-root user and
 provide the certificate bundle named by `SSL_CERT_FILE`, because chain and
 off-chain collateral modes make HTTPS requests. The current package uses
-`gcr.io/distroless/static-debian12` as user 65532 with
+`gcr.io/distroless/static-debian12` as user 1000 with
 `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`.

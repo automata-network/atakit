@@ -6,8 +6,14 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use alloy::providers::{
+    fillers::{BlobGasFiller, ChainIdFiller, NonceFiller},
+    ProviderBuilder,
+};
+use alloy::rpc::{client::RpcClient, json_rpc::RequestPacket};
+use alloy::transports::{RpcError, TransportError, TransportErrorKind, TransportFut};
 use alloy_ext::core::primitives::{Address, B256};
-use alloy_ext::ext::{NetworkProvider, ProviderEx};
+use alloy_ext::ext::{BoostGasFiller, NetworkProvider, ProviderEx, StatefulNonceManager};
 use atakit_attestation::{
     AmdSnpSecurityPolicy, AzureMaaTrustKey, MeasurementPack, MeasurementPolicy, MeasurementProfile,
     MeasurementVariant, PcrBankSelection, PcrSpec256, PcrSpec384, SessionAttributeRequirement,
@@ -32,9 +38,8 @@ use sha2::{Digest as Sha2Digest, Sha256};
 use sha3::Keccak256;
 use thiserror::Error;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(37);
-const REQUEST_RETRIES: u64 = 100;
+// Bound the response before JSON decoding, including chunked responses.
+const MAX_RPC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const AMD_SEV_SNP_V1_PROGRAM_IDENTIFIER: [u8; 32] = [
     0x00, 0x75, 0x89, 0x38, 0x7c, 0x69, 0xb4, 0x03, 0xfe, 0x8d, 0x2b, 0x0e, 0x1c, 0x7d, 0xb0, 0x51,
     0x75, 0x15, 0x5d, 0xaf, 0xf7, 0x12, 0x5f, 0xc9, 0x81, 0xac, 0x6e, 0xcd, 0x19, 0x85, 0xd1, 0x8c,
@@ -191,15 +196,8 @@ impl AttestationClient {
             ));
         }
         let session_registry = parse_address("session_registry", &config.session_registry)?;
-        let provider = connect_provider(&config.rpc_url).await?;
+        let provider = connect_provider(&config.rpc_url, config.expected_chain_id).await?;
         let chain_id = provider.chain_id();
-        if let Some(expected) = config.expected_chain_id {
-            if expected != chain_id {
-                return Err(AttestationClientError::Config(format!(
-                    "expected_chain_id is {expected}, but rpc_url reports {chain_id}"
-                )));
-            }
-        }
 
         let registry = SessionRegistryInstance::new(session_registry, provider.clone());
         let workload_registry = registry.workloadRegistry().call().await.map_err(|error| {
@@ -244,11 +242,11 @@ impl AttestationClient {
 
         let context = ChainVerificationContext {
             chain_id,
-            session_registry: session_registry.to_string(),
-            base_image_registry: base_image_registry.to_string(),
-            workload_registry: workload_registry.to_string(),
-            tee_security_policy_verifier: tee_security_policy_verifier.to_string(),
-            amd_snp_security_policy_registry: amd_snp_security_policy_registry.to_string(),
+            session_registry: format!("{session_registry:#x}"),
+            base_image_registry: format!("{base_image_registry:#x}"),
+            workload_registry: format!("{workload_registry:#x}"),
+            tee_security_policy_verifier: format!("{tee_security_policy_verifier:#x}"),
+            amd_snp_security_policy_registry: format!("{amd_snp_security_policy_registry:#x}"),
         };
         Ok(Self { config, context })
     }
@@ -310,7 +308,7 @@ impl AttestationClient {
             "resolved BaseImageRegistry",
             &self.context.base_image_registry,
         )?;
-        let provider = connect_provider(&self.config.rpc_url).await?;
+        let provider = connect_provider(&self.config.rpc_url, Some(self.context.chain_id)).await?;
         let registry = BaseImageRegistry::new(registry_address, provider);
         let hierarchy = registry
             .get_hierarchy(base_image_id)
@@ -344,7 +342,7 @@ impl AttestationClient {
         let workload_id = B256::from(atakit_cvm_encoding::workload_id(&app_ref));
         let registry_address =
             parse_address("resolved WorkloadRegistry", &self.context.workload_registry)?;
-        let provider = connect_provider(&self.config.rpc_url).await?;
+        let provider = connect_provider(&self.config.rpc_url, Some(self.context.chain_id)).await?;
         let spec = WorkloadRegistry::new(registry_address, provider)
             .get_workload_spec(workload_id)
             .await
@@ -366,15 +364,16 @@ impl AttestationClient {
         root_der: &[u8],
     ) -> Result<[u8; 32], AttestationClientError> {
         let root_hash: [u8; 32] = Keccak256::digest(root_der).into();
-        let ak_collateral_verifier = self.resolve_ak_collateral_verifier().await?;
-        let tpm_attestation = self
+        let reads = self.registry_reads().await?;
+        let ak_collateral_verifier = reads.resolve_ak_collateral_verifier().await?;
+        let tpm_attestation = reads
             .resolve_address_call(
                 &ak_collateral_verifier,
                 "tpmAttestation()",
                 "AkCollateralVerifier.tpmAttestation",
             )
             .await?;
-        let trusted = self
+        let trusted = reads
             .resolve_bool_call(
                 &tpm_attestation,
                 encode_bytes32_arg_call("verifiedCA(bytes32)", root_hash),
@@ -398,21 +397,22 @@ impl AttestationClient {
         ark_der: &[u8],
     ) -> Result<[u8; 32], AttestationClientError> {
         let ark_hash: [u8; 32] = Sha256::digest(ark_der).into();
-        let tee_verifier = self
+        let reads = self.registry_reads().await?;
+        let tee_verifier = reads
             .resolve_address_call(
                 &self.context.session_registry,
                 "teeVerifier()",
                 "SessionRegistry.teeVerifier",
             )
             .await?;
-        let zk_verifier_registry = self
+        let zk_verifier_registry = reads
             .resolve_address_call(
                 &tee_verifier,
                 "zkVerifierRegistry()",
                 "TeeVerifier.zkVerifierRegistry",
             )
             .await?;
-        let adapter_result = self
+        let adapter_result = reads
             .eth_call(
                 &zk_verifier_registry,
                 encode_zk_verifier_adapter_call(1, 2, AMD_SEV_SNP_V1_PROGRAM_IDENTIFIER),
@@ -423,7 +423,7 @@ impl AttestationClient {
             &adapter_result,
             "ZkVerifierRegistry.resolveVerifierAdapter for amd_sev_snp.v1",
         )?;
-        let snp_attestation = self
+        let snp_attestation = reads
             .resolve_address_call(
                 &amd_sev_snp_adapter,
                 "snpAttestation()",
@@ -431,7 +431,7 @@ impl AttestationClient {
             )
             .await?;
         for processor_model in 0..8u64 {
-            let result = self
+            let result = reads
                 .eth_call(
                     &snp_attestation,
                     encode_uint_arg_call("rootCerts(uint8)", processor_model),
@@ -461,7 +461,8 @@ impl AttestationClient {
         root_der: &[u8],
     ) -> Result<[u8; 32], AttestationClientError> {
         let root_hash: [u8; 32] = Keccak256::digest(root_der).into();
-        let trusted = self
+        let reads = self.registry_reads().await?;
+        let trusted = reads
             .resolve_bool_call(
                 &self.context.session_registry,
                 encode_bytes32_arg_call("trustedAwsNitroRootCertHashes(bytes32)", root_hash),
@@ -483,14 +484,15 @@ impl AttestationClient {
     pub async fn resolve_aws_document_freshness_limits(
         &self,
     ) -> Result<(u64, u64), AttestationClientError> {
-        let maximum_age = self
+        let reads = self.registry_reads().await?;
+        let maximum_age = reads
             .eth_call(
                 &self.context.session_registry,
                 encode_no_arg_call("awsDocumentMaximumAgeSeconds()"),
                 "SessionRegistry.awsDocumentMaximumAgeSeconds",
             )
             .await?;
-        let allowed_future = self
+        let allowed_future = reads
             .eth_call(
                 &self.context.session_registry,
                 encode_no_arg_call("awsDocumentAllowedFutureClockDifferenceSeconds()"),
@@ -514,7 +516,8 @@ impl AttestationClient {
                 "AMD SEV-SNP CPUID 0x{cpuid:x} does not fit uint24"
             )));
         }
-        let result = self
+        let reads = self.registry_reads().await?;
+        let result = reads
             .eth_call(
                 &self.context.amd_snp_security_policy_registry,
                 encode_uint_arg_call("getActivePolicy(uint24)", u64::from(cpuid)),
@@ -536,8 +539,9 @@ impl AttestationClient {
                 "Azure MAA kid and issuer must not be empty".to_string(),
             ));
         }
-        let ak_collateral_verifier = self.resolve_ak_collateral_verifier().await?;
-        let maa_key_registry = self
+        let reads = self.registry_reads().await?;
+        let ak_collateral_verifier = reads.resolve_ak_collateral_verifier().await?;
+        let maa_key_registry = reads
             .resolve_address_call(
                 &ak_collateral_verifier,
                 "maaKeyRegistry()",
@@ -545,7 +549,7 @@ impl AttestationClient {
             )
             .await?;
         let kid_hash: [u8; 32] = Keccak256::digest(kid.as_bytes()).into();
-        let result = self
+        let result = reads
             .eth_call(
                 &maa_key_registry,
                 encode_bytes32_arg_call("getMaaSigningKey(bytes32)", kid_hash),
@@ -597,6 +601,24 @@ impl AttestationClient {
         self.resolve_azure_maa_signing_key(&kid, &issuer).await
     }
 
+    // Keep one checked transport for a single lookup, including multi-call
+    // lookups such as the eight AMD root slots. Check again on the next lookup.
+    async fn registry_reads(&self) -> Result<RegistryReads<'_>, AttestationClientError> {
+        let (rpc, _) =
+            checked_rpc_client(&self.config.rpc_url, Some(self.context.chain_id)).await?;
+        Ok(RegistryReads {
+            rpc,
+            context: &self.context,
+        })
+    }
+}
+
+struct RegistryReads<'a> {
+    rpc: RpcClient,
+    context: &'a ChainVerificationContext,
+}
+
+impl RegistryReads<'_> {
     async fn resolve_ak_collateral_verifier(&self) -> Result<String, AttestationClientError> {
         self.resolve_address_call(
             &self.context.session_registry,
@@ -634,58 +656,20 @@ impl AttestationClient {
         calldata: Vec<u8>,
         label: &str,
     ) -> Result<Vec<u8>, AttestationClientError> {
-        raw_eth_call(&self.config.rpc_url, contract, calldata, label).await
+        let call = serde_json::json!({
+            "to": contract, "data": hex0x(calldata), "value": "0x0"
+        });
+        let result: String = self
+            .rpc
+            .request("eth_call", (call, "latest"))
+            .await
+            .map_err(|error| {
+                AttestationClientError::Rpc(format!("{label}: {}", rpc_failure(error)))
+            })?;
+        hex::decode(result.strip_prefix("0x").unwrap_or(&result)).map_err(|error| {
+            AttestationClientError::Rpc(format!("decode {label} result as hex: {error}"))
+        })
     }
-}
-
-async fn raw_eth_call(
-    rpc_url: &str,
-    contract: &str,
-    calldata: Vec<u8>,
-    label: &str,
-) -> Result<Vec<u8>, AttestationClientError> {
-    let body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "eth_call",
-        "params": [
-            {
-                "to": contract,
-                "data": hex0x(calldata),
-                "value": "0x0"
-            },
-            "latest"
-        ]
-    });
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|error| AttestationClientError::Connect(error.to_string()))?;
-    let response: serde_json::Value = client
-        .post(rpc_url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|error| AttestationClientError::Rpc(format!("call {label}: {error}")))?
-        .json()
-        .await
-        .map_err(|error| {
-            AttestationClientError::Rpc(format!("decode {label} response: {error}"))
-        })?;
-    if let Some(error) = response.get("error") {
-        return Err(AttestationClientError::Rpc(format!(
-            "{label} returned JSON-RPC error: {error}"
-        )));
-    }
-    let result = response
-        .get("result")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            AttestationClientError::Rpc(format!("{label} response is missing result"))
-        })?;
-    hex::decode(result.strip_prefix("0x").unwrap_or(result)).map_err(|error| {
-        AttestationClientError::Rpc(format!("decode {label} result as hex: {error}"))
-    })
 }
 
 fn decode_amd_snp_security_policy_return(
@@ -745,15 +729,123 @@ struct MaaSigningKeyEntry {
     revoked: bool,
 }
 
-async fn connect_provider(rpc_url: &str) -> Result<NetworkProvider, AttestationClientError> {
-    NetworkProvider::with_http(
-        rpc_url,
-        Some(CONNECT_TIMEOUT),
-        Some(REQUEST_TIMEOUT),
-        REQUEST_RETRIES,
-    )
-    .await
-    .map_err(|error| AttestationClientError::Connect(error.to_string()))
+// Registry addresses and policies must come from the selected RPC endpoint.
+// Use the same transport constraints for direct calls and Alloy bindings.
+fn rpc_http_client() -> Result<reqwest::Client, AttestationClientError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|_| AttestationClientError::Connect("create RPC client".into()))
+}
+
+// Retain the failure category for CLI callers without echoing URLs or server bodies.
+fn rpc_http_failure(error: reqwest::Error) -> AttestationClientError {
+    let category = if error.is_timeout() {
+        "RPC request timed out"
+    } else if error.is_connect() {
+        "RPC connection failed"
+    } else if error.is_body() || error.is_decode() {
+        "failed to read RPC response"
+    } else {
+        "RPC request failed"
+    };
+    AttestationClientError::Rpc(category.into())
+}
+
+fn rpc_failure(error: TransportError) -> String {
+    match error {
+        RpcError::Transport(TransportErrorKind::Custom(cause)) => cause.to_string(),
+        RpcError::ErrorResp(payload) => format!("JSON-RPC error {}", payload.code),
+        _ => "invalid JSON-RPC response".into(),
+    }
+}
+
+async fn rpc_post<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+    body: &impl Serialize,
+) -> Result<T, AttestationClientError> {
+    let mut response = client
+        .post(url)
+        .json(body)
+        .send()
+        .await
+        .map_err(rpc_http_failure)?;
+    if !response.status().is_success() {
+        return Err(AttestationClientError::Rpc(format!(
+            "RPC returned HTTP {}",
+            response.status()
+        )));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(rpc_http_failure)? {
+        if chunk.len() > MAX_RPC_RESPONSE_BYTES - bytes.len() {
+            return Err(AttestationClientError::Rpc(
+                "RPC response exceeds limit".into(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| AttestationClientError::Rpc("invalid RPC response".into()))
+}
+
+async fn checked_rpc_client(
+    rpc_url: &str,
+    expected_chain_id: Option<u64>,
+) -> Result<(RpcClient, u64), AttestationClientError> {
+    let http = rpc_http_client()?;
+    let url = rpc_url.to_owned();
+    let transport = tower::service_fn(move |packet: RequestPacket| -> TransportFut<'static> {
+        let http = http.clone();
+        let url = url.clone();
+        Box::pin(async move {
+            rpc_post(&http, &url, &packet)
+                .await
+                .map_err(TransportErrorKind::custom)
+        })
+    });
+    let rpc = RpcClient::new(transport, false);
+    let chain_id = rpc
+        .request_noparams::<alloy::primitives::U64>("eth_chainId")
+        .await
+        .map_err(|error| {
+            AttestationClientError::Connect(format!("eth_chainId: {}", rpc_failure(error)))
+        })?
+        .to::<u64>();
+    if let Some(expected) = expected_chain_id {
+        if expected != chain_id {
+            return Err(AttestationClientError::Config(format!(
+                "expected_chain_id is {expected}, but rpc_url reports {chain_id}"
+            )));
+        }
+    }
+    Ok((rpc, chain_id))
+}
+
+async fn connect_provider(
+    rpc_url: &str,
+    expected_chain_id: Option<u64>,
+) -> Result<NetworkProvider, AttestationClientError> {
+    let (rpc, chain_id) = checked_rpc_client(rpc_url, expected_chain_id).await?;
+    // The registry crate requires alloy_ext's concrete NetworkProvider.
+    // Supply its standard filler stack with the bounded HTTP client.
+    let nonce_manager = StatefulNonceManager::new();
+    let provider = ProviderBuilder::new()
+        .disable_recommended_fillers()
+        .filler(ChainIdFiller::default())
+        .filler(BoostGasFiller::multiplied(100))
+        .filler(BlobGasFiller::default())
+        .filler(NonceFiller::new(nonce_manager.clone()))
+        .connect_client(rpc);
+    Ok(NetworkProvider::Http {
+        chain_id,
+        provider,
+        receipt_timeout: None,
+        nonce_manager,
+        config: Default::default(),
+    })
 }
 
 fn parse_address(field: &str, value: &str) -> Result<Address, AttestationClientError> {
@@ -1270,6 +1362,141 @@ fn abi_word_bool(word: &[u8]) -> Result<bool, String> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn rpc_response_limit_includes_json_framing() {
+        use axum::{routing::post, Router};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let router = Router::new()
+            .route(
+                "/exact",
+                post(|| async { format!("0{}", " ".repeat(MAX_RPC_RESPONSE_BYTES - 1)) }),
+            )
+            .route(
+                "/over",
+                post(|| async { format!("0{}", " ".repeat(MAX_RPC_RESPONSE_BYTES)) }),
+            );
+        let task = tokio::spawn(async move { axum::serve(server, router).await.unwrap() });
+        let http = rpc_http_client().unwrap();
+        assert_eq!(
+            rpc_post::<u64>(&http, &format!("{url}/exact"), &())
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            matches!(rpc_post::<u64>(&http, &format!("{url}/over"), &()).await, Err(AttestationClientError::Rpc(reason)) if reason == "RPC response exceeds limit")
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn rpc_connection_errors_keep_the_category_without_the_url() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/example-path", server.local_addr().unwrap());
+        drop(server);
+        let err = checked_rpc_client(&url, None)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("connection failed")
+                && !err.contains("127.0.0.1")
+                && !err.contains("example-path"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn selected_rpc_checks_chain_and_never_follows_redirects() {
+        use axum::{response::Redirect, routing::post, Json, Router};
+        use serde_json::{json, Value};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let chain_id = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(42));
+        let reported_id = chain_id.clone();
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let counts = std::sync::Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let seen = counts.clone();
+        let last_slot = hex0x(encode_uint_arg_call("rootCerts(uint8)", 7));
+        let router = Router::new()
+            .route("/redirect", post(|| async { Redirect::temporary("/rpc") }))
+            .route(
+                "/rpc",
+                post(move |Json(body): Json<Value>| async move {
+                    let result = if body["method"] == "eth_chainId" {
+                        seen.0.fetch_add(1, Relaxed);
+                        format!(
+                            "0x{:x}",
+                            reported_id.load(std::sync::atomic::Ordering::Relaxed)
+                        )
+                    } else {
+                        seen.1.fetch_add(1, Relaxed);
+                        if body["params"][0]["data"] == last_slot {
+                            hex0x(Sha256::digest(b"test ARK"))
+                        } else {
+                            format!("0x{:064x}", 123)
+                        }
+                    };
+                    Json(json!({"jsonrpc":"2.0","id":body["id"],"result":result}))
+                }),
+            );
+        let task = tokio::spawn(async move { axum::serve(server, router).await.unwrap() });
+        let mut config = AttestationClientConfig {
+            rpc_url: format!("{url}/rpc"),
+            session_registry: "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd".into(),
+            expected_chain_id: Some(42),
+            expected_base_image_registry: None,
+            expected_workload_registry: None,
+        };
+        let client = AttestationClient::connect(config.clone()).await.unwrap();
+        assert_eq!(client.context().chain_id, 42);
+        assert_eq!(client.context().session_registry, config.session_registry);
+        let before = (counts.0.load(Relaxed), counts.1.load(Relaxed));
+        client.resolve_amd_ark_root(b"test ARK").await.unwrap();
+        assert_eq!(counts.0.load(Relaxed) - before.0, 1);
+        assert_eq!(counts.1.load(Relaxed) - before.1, 12);
+        config.expected_chain_id = Some(43);
+        assert!(matches!(
+            AttestationClient::connect(config.clone()).await,
+            Err(AttestationClientError::Config(_))
+        ));
+        chain_id.store(43, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            client
+                .resolve_base_image_measurement_policy_by_id([0; 32], "test")
+                .await,
+            Err(AttestationClientError::Config(_))
+        ));
+        assert!(matches!(
+            client.resolve_aws_document_freshness_limits().await,
+            Err(AttestationClientError::Config(_))
+        ));
+        assert!(matches!(
+            client
+                .resolve_workload_policy(&format!("0x{}/example:v1", "11".repeat(32)), [0; 32])
+                .await,
+            Err(AttestationClientError::Config(_))
+        ));
+        chain_id.store(42, std::sync::atomic::Ordering::Relaxed);
+        config.rpc_url = format!("{url}/redirect");
+        config.expected_chain_id = Some(42);
+        let err = AttestationClient::connect(config.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("307") && !err.contains(&url), "{err}");
+        // Direct reads use the same checked transport.
+        let mut redirected = client;
+        redirected.config.rpc_url = config.rpc_url;
+        assert!(redirected
+            .resolve_aws_document_freshness_limits()
+            .await
+            .is_err());
+        task.abort();
+    }
+
     #[test]
     fn explicit_manifest_pcr23_policy_uses_canonical_workload_reference() {
         let policy = TrustedWorkloadSessionPolicy::from_manifest_pcr23(
@@ -1308,11 +1535,10 @@ mod tests {
             "storage-service:v0/1",
             "storage-service:v0:1",
         ] {
+            let workload = format!("0x{}/{workload}", "11".repeat(32));
             assert!(
                 TrustedWorkloadSessionPolicy::from_manifest_pcr23(
-                    workload,
-                    [0x55; 32],
-                    [0x66; 48],
+                    &workload, [0x55; 32], [0x66; 48],
                 )
                 .is_err(),
                 "accepted noncanonical workload reference {workload:?}"

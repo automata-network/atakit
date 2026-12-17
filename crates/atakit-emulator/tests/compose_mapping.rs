@@ -17,6 +17,7 @@ fn make_endpoint_info(
     EndpointInfo {
         environment_id: "test".into(),
         registration,
+        hardfork: None,
         upstream_rpc_url: if registration == RegistrationMode::Required {
             "http://localhost:8545".into()
         } else {
@@ -76,7 +77,7 @@ fn compose_scopes_service_environment_and_file_mounts() {
     std::fs::write(snapshot.join("main"), "frozen-main").unwrap();
     std::fs::write(snapshot.join("side"), "frozen-side").unwrap();
     let config = dir.join("atakit-workload.toml");
-    let base_toml = "format=17\n[workload]\nname='app'\nversion='1'\nbase-image-mode='whitelist'\ngpu=false\nimage={build='.'}\natakit-portal=true\nmeasured-data=['/main']\n[workload.environment]\nMAIN_SECRET='only-main'\nPORTAL_SOCKET='/run/atakit-portal.sock'\nRPC_URL='http://business-chain:8545'\nDATA_DIR='/custom-data'\nMEASURED_DATA_DIR='/custom-measured'\nUNMEASURED_DATA_DIR='/custom-unmeasured'\nSHARED='main'\nLITERAL='a${NOT_AN_ENV}b$tail'\n[dependencies.side]\nimage='example:2'\ngpu=false\nmeasured-data=['/side']\n[dependencies.side.environment]\nSHARED='side'\n";
+    let base_toml = "format=18\n[workload]\nname='app'\nversion='1'\nbase-image-mode='whitelist'\ngpu=false\nimage={build='.'}\natakit-portal=true\nmeasured-data=['/main']\n[workload.environment]\nMAIN_SECRET='only-main'\nPORTAL_SOCKET='/run/atakit-portal.sock'\nRPC_URL='http://business-chain:8545'\nDATA_DIR='/custom-data'\nMEASURED_DATA_DIR='/custom-measured'\nUNMEASURED_DATA_DIR='/custom-unmeasured'\nSHARED='main'\nLITERAL='a${NOT_AN_ENV}b$tail'\n[dependencies.side]\nimage='example:2'\ngpu=false\nmeasured-data=['/side']\n[dependencies.side.environment]\nSHARED='side'\n";
     std::fs::write(&config, base_toml).unwrap();
 
     let e = make_endpoint_info(
@@ -331,7 +332,7 @@ fn compose_emits_portal_runtime_parity_fields_and_escapes_dollars() {
 
     let config = dir.join("atakit-workload.toml");
     let toml = r#"
-format = 17
+format = 18
 
 [package]
 unmeasured-data = ["/present.conf", "/absent-optional.conf"]
@@ -446,7 +447,7 @@ entrypoint = "sh -c $BOOT"
 }
 
 #[test]
-fn compose_rejects_unavailable_required_cpuset_and_non_format_17() {
+fn compose_rejects_unavailable_required_cpuset_and_non_format_18() {
     let tmp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let dir = tmp.path();
     let config = dir.join("atakit-workload.toml");
@@ -455,7 +456,7 @@ fn compose_rejects_unavailable_required_cpuset_and_non_format_17() {
     // Required cpuset with unavailable CPU fails
     std::fs::write(
         &config,
-        "format=17\n[workload]\nname='app'\nversion='1'\nbase-image-mode='whitelist'\ngpu=false\nimage='example:1'\ncpuset='9999'\ncpuset-policy={required=true}\n",
+        "format=18\n[workload]\nname='app'\nversion='1'\nbase-image-mode='whitelist'\ngpu=false\nimage='example:1'\ncpuset='9999'\ncpuset-policy={required=true}\n",
     )
     .unwrap();
     let cpu_err = compose::project_with_transport(
@@ -469,7 +470,7 @@ fn compose_rejects_unavailable_required_cpuset_and_non_format_17() {
     .to_string();
     assert!(cpu_err.contains("unavailable on this host"), "{cpu_err}");
 
-    // Non-format-17 fails startup format gate
+    // Non-format-18 fails startup format gate
     std::fs::write(
         &config,
         "format=16\n[workload]\nname='app'\nversion='1'\nbase-image-mode='whitelist'\nimage='example:1'\n",
@@ -484,7 +485,7 @@ fn compose_rejects_unavailable_required_cpuset_and_non_format_17() {
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("format 17"), "{err}");
+    assert!(err.contains("format 18"), "{err}");
 }
 
 #[test]
@@ -495,7 +496,7 @@ fn compose_uses_per_service_portal_sockets_and_bridges() {
     std::fs::write(
         &config,
         r#"
-format = 17
+format = 18
 [workload]
 name = "app"
 version = "1"
@@ -595,7 +596,7 @@ fn compose_network_mode_switches_between_local_bridge_and_chain_host() {
     std::fs::write(
         &config,
         r#"
-format = 17
+format = 18
 [workload]
 name = "app"
 version = "1"
@@ -661,7 +662,7 @@ ports = ["16379:6379"]
         std::fs::write(
             &config,
             r#"
-format = 17
+format = 18
 [workload]
 name = "app"
 version = "1"
@@ -773,5 +774,79 @@ fn compose_paths_are_scoped_and_group_order_is_irrelevant() {
         vec!["compose".into()],
     ] {
         assert!(compose::default_output(dir.path(), &invalid).is_err());
+    }
+}
+
+#[test]
+fn private_memory_and_one_named_volume_per_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let config = dir.join("atakit-workload.toml");
+    std::fs::write(
+        &config,
+        r#"
+format = 18
+[shared-dirs.bus]
+size = "2MB"
+[workload]
+name = "app"
+version = "1"
+base-image-mode = "blacklist"
+image = "app:latest"
+atakit-portal = false
+[workload.storage.client]
+shared-dir = "bus"
+mount-path = "/run/client"
+access = ["read"]
+[dependencies.side]
+image = "worker:latest"
+shm-size = "1GB"
+[dependencies.side.storage.listener]
+shared-dir = "bus"
+mount-path = "/run/server"
+access = ["read","write"]
+"#,
+    )
+    .unwrap();
+    let endpoint = make_endpoint_info(
+        &dir,
+        &config,
+        RegistrationMode::Required,
+        "http://127.0.0.1:8546",
+        BTreeMap::new(),
+    );
+    let doc = compose::project_with_transport(
+        &endpoint,
+        &["app".into()],
+        &serde_json::Map::new(),
+        &dir,
+        PortalTransport::Native,
+    )
+    .unwrap();
+    let volumes = doc["volumes"].as_object().unwrap();
+    assert_eq!(volumes.len(), 1);
+    let (id, volume) = volumes.iter().next().unwrap();
+    assert_eq!(volume["driver_opts"]["type"], "tmpfs");
+    assert_eq!(
+        volume["driver_opts"]["o"],
+        "size=2097152,mode=1777,noexec,nosuid,nodev"
+    );
+    for (service, size, target, ro) in [
+        ("app", 67108864, "/run/client", true),
+        ("app-side", 1073741824, "/run/server", false),
+    ] {
+        let s = &doc["services"][service];
+        assert_eq!(s["ipc"], "private");
+        assert_eq!(s["shm_size"], size);
+        let m = s["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["target"] == target)
+            .unwrap();
+        assert_eq!(m["type"], "volume");
+        assert_eq!(m["source"], id.as_str());
+        assert_eq!(m["read_only"], ro);
+        assert_eq!(m["volume"]["nocopy"], true);
     }
 }

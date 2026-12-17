@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 alloy-primitives = { workspace = true, features = ["serde"] }
+alloy-hardforks.workspace = true
 alloy-sol-types.workspace = true
 anyhow.workspace = true
 atakit-attestation.workspace = true

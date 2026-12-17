@@ -236,85 +236,14 @@ impl VerifiedPortalTls {
             expected_workload,
             base_image_id,
         )?;
-        let mut saw_pcr23_256 = false;
-        for spec in &policy.pcr_specs256 {
-            if spec.pcr_index != 23 {
-                return Err(crate::pack::TrustPackError::Authority {
-                    message: format!(
-                        "workload trust pack specifies non-PCR23 SHA-256 register {} which disk unlock does not evaluate",
-                        spec.pcr_index
-                    ),
-                }
-                .into());
-            }
-            saw_pcr23_256 = true;
-            atakit_attestation::evaluate_session_pcr_policy(spec, pcr23_sha256, &[manifest_sha256])
-                .map_err(|message| crate::pack::TrustPackError::Authority {
-                    message: format!("workload trust pack PCR23 SHA-256 mismatch: {message}"),
-                })?;
+        crate::WorkloadManifestMeasurements {
+            pcr23_sha256,
+            pcr23_sha384,
+            manifest_sha256,
+            manifest_sha384,
+            attributes: verified_manifest_attributes,
         }
-        let mut saw_pcr23_384 = false;
-        for spec in &policy.pcr_specs384 {
-            if spec.pcr_index != 23 {
-                return Err(crate::pack::TrustPackError::Authority {
-                    message: format!(
-                        "workload trust pack specifies non-PCR23 SHA-384 register {} which disk unlock does not evaluate",
-                        spec.pcr_index
-                    ),
-                }
-                .into());
-            }
-            saw_pcr23_384 = true;
-            atakit_attestation::evaluate_session_pcr_policy384(
-                spec,
-                pcr23_sha384,
-                &[manifest_sha384],
-                0xff,
-            )
-            .map_err(|message| crate::pack::TrustPackError::Authority {
-                message: format!("workload trust pack PCR23 SHA-384 mismatch: {message}"),
-            })?;
-        }
-        if !saw_pcr23_256 || !saw_pcr23_384 {
-            return Err(crate::pack::TrustPackError::Authority {
-                message: "workload trust pack must specify both SHA-256 and SHA-384 PCR23 policies"
-                    .to_string(),
-            }
-            .into());
-        }
-        // TLS attestation already evaluated `verified_manifest_attributes`
-        // against the live TEE report and base-image policy. Fail closed if
-        // the signed workload trust pack introduces any duplicate key, extra
-        // attribute requirement, or differing allowed-values set.
-        let mut manifest_reqs = std::collections::HashMap::new();
-        for (name, allowed_values) in verified_manifest_attributes {
-            let (key, values) =
-                atakit_core::tee_attributes::encode_requirement(name, allowed_values).map_err(
-                    |message| crate::pack::TrustPackError::Authority {
-                        message: format!("encode workload manifest attribute '{name}': {message}"),
-                    },
-                )?;
-            manifest_reqs.insert(key, values);
-        }
-        let mut seen_keys = std::collections::HashSet::new();
-        for req in &policy.attribute_requirements {
-            if !seen_keys.insert(req.key) {
-                return Err(crate::pack::TrustPackError::Authority {
-                    message: "workload trust pack contains duplicate attribute requirement keys"
-                        .to_string(),
-                }
-                .into());
-            }
-            if manifest_reqs.get(&req.key) != Some(&req.allowed_values) {
-                return Err(crate::pack::TrustPackError::Authority {
-                    message: format!(
-                        "workload trust pack attribute requirement 0x{} is not satisfied by the verified workload manifest",
-                        hex::encode(req.key)
-                    ),
-                }
-                .into());
-            }
-        }
+        .check(&policy)?;
         Ok(())
     }
 }

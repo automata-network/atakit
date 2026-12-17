@@ -5,13 +5,13 @@
 # `atakit workload build` compiles it into a deterministic .atawl archive
 # containing manifest.json + images + measured-data.
 
-# Schema version. v0.4.0 Portal accepts only format 17.
-format = 17
+# Schema version. Portal requires format 18.
+format = 18
 # Optional nofile = 262144 under [workload], a dependency, or a baby slot.
 # Omit it to use the base-image default (1048576 on v0.3.6).
 # Each value sets both soft and hard limits, within the base-image ceiling.
 # Optional [workload.cpu-frequency]: governor = "performance", required = true.
-# CPU controls require format = 16 and a v0.3.6 or newer base image.
+# CPU controls require format 16 or later.
 # Add cpuset = "0-3" under [workload], a dependency, or a baby slot.
 # Optional [workload.cpu-idle]: driver = "intel_idle", governor = "menu",
 # disabled-states = ["C6"], required = true. Settings apply VM-wide.
@@ -53,6 +53,9 @@ format = 17
 # unmeasured-data = ["/runtime-data/signing-key.pem"]
 
 [workload]
+# Optional private /dev/shm size. Also accepted on a dependency or baby slot.
+# Use 1MB to 128GB. The default is 64MB. See shared-dirs at the end.
+# shm-size = "1GB"
 # Workload identity. The on-chain workload ID is derived from name + version
 # via keccak256, so changing either produces a new workload.
 #
@@ -296,3 +299,11 @@ image = "{{name}}:latest"
 # index = 10
 # size = "10GB"
 # encryption = { unlock_method = ["tpm"], bind = ["workload"] }
+
+# Optional memory-backed directory shared only by explicit storage grants.
+# [shared-dirs.sockets]
+# size = "1MB"
+# [workload.storage.sockets]
+# shared-dir = "sockets"
+# mount-path = "/run/sockets"
+# access = ["read", "write"]

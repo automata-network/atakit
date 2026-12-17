@@ -8,10 +8,9 @@ use atakit_attestation::gpu::{CollateralBytes, NvidiaCollateral};
 use atakit_attestation::{BindingMode, SessionVerificationFailure, VerifiedSession};
 use atakit_attestation_client::gpu::{verify_session_gpu_at, GpuResult};
 use atakit_attestation_client::{
-    prepare_portal_session_tls_verification, prepare_supplied_session_bundle, AttestationClient,
-    ChainTrustSource, ChallengeBoundSessionEvidence, ExplicitTrustSource, PackTrustSource,
-    PortalSessionVerificationRequest, PortalVerificationError, SessionVerificationMode,
-    SuppliedSessionBundleVerificationRequest, TrustProvenance, TrustedWorkloadSessionPolicy,
+    prepare_portal_session_tls_verification, prepare_supplied_session_bundle,
+    ChallengeBoundSessionEvidence, IntelTdxDcapCollateralConfig, PortalSessionVerificationRequest,
+    PortalVerificationError, SuppliedSessionBundleVerificationRequest, TrustProvenance,
 };
 use atakit_cvm_types::AppRef;
 use axum::body::{to_bytes, Body};
@@ -22,73 +21,26 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
-use crate::config::{LoadedPack, TrustModeConfig, VerifierdConfig};
-use crate::destination::{PortalDestinationPolicy, PortalEndpoint, ResolvedPortalEndpoint};
+mod request;
+mod trust;
 
-const MAX_VERIFY_REQUEST_BYTES: usize = 1024 * 1024;
-const MAX_SESSION_BUNDLE_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+use crate::config::{Listener, VerifierdConfig};
+use crate::destination::{PortalDestinationPolicy, PortalEndpoint, ResolvedPortalEndpoint};
+use request::{BundleChain, BundlePacks, Evidence, PortalChain, PortalPacks, RequestInput};
+pub use trust::{PackSummary, Packs};
+
+const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONCURRENT_VERIFICATIONS: usize = 8;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const VERIFICATION_TIMEOUT: Duration = Duration::from_secs(360);
 const VERIFIERD_REQUIRED_BINDING: Option<BindingMode> = None;
-const SUPPORTED_PLATFORMS: &[&str] = &[
-    "gcp-sev",
-    "gcp-tdx",
-    "gcp-sev-snp",
-    "azure-tdx",
-    "azure-sev-snp",
-    "aws-sev-snp",
-];
-
 #[derive(Debug, thiserror::Error)]
-pub enum StartError {
-    #[error("connect chain authority: {0}")]
-    Chain(#[from] atakit_attestation_client::AttestationClientError),
-    #[error("bind {address}: {source}")]
-    Bind {
-        address: std::net::SocketAddr,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("serve HTTP: {0}")]
-    Serve(std::io::Error),
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VerifyRequest {
-    #[serde(default)]
-    pub require_gpu: bool,
-    pub nvidia_collateral: Option<NvidiaCollateral>,
-    pub expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
-    pub portal: PortalRequest,
-    pub base_image: String,
-    pub workload: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PortalRequest {
-    pub host: String,
-    pub port: u16,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VerifySessionBundleRequest {
-    pub session_evidence: ChallengeBoundSessionEvidence,
-    pub expected_challenge: String,
-    #[serde(default)]
-    pub require_gpu: bool,
-    pub nvidia_collateral: Option<NvidiaCollateral>,
-    pub expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
-    pub base_image: String,
-    pub workload: String,
-}
+#[error("verifierd listener: {0}")]
+pub struct StartError(#[from] std::io::Error);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionPublicKeyResponse {
@@ -99,6 +51,8 @@ pub struct SessionPublicKeyResponse {
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifyResponse {
     pub verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_packs: Option<Packs<PackSummary>>,
     pub gpu: GpuResult,
     pub session_id: String,
     pub session_key_fingerprint: String,
@@ -120,32 +74,33 @@ pub struct HealthResponse {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigResponse {
-    pub trust_mode: String,
     pub portal_allowed_ports: Vec<u16>,
     pub portal_allowed_cidrs: Option<Vec<String>>,
-    pub packs: Vec<LoadedPack>,
-    pub supported_platforms: Vec<String>,
 }
 
 #[derive(Clone)]
 pub struct Verifierd {
     state: Arc<AppState>,
-    listen: std::net::SocketAddr,
+    listen: Listener,
 }
 
 struct AppState {
     portal_destination_policy: PortalDestinationPolicy,
     verification_slots: Arc<Semaphore>,
     verification_timeout: Duration,
-    config: ConfigResponse,
     runner: Arc<dyn VerificationRunner>,
 }
 
+struct VerificationOptions {
+    gpu: GpuRequest,
+    trust: trust::Trust,
+}
+
 struct VerifySessionBundleInput {
-    session_evidence: ChallengeBoundSessionEvidence,
+    session_evidence: Box<ChallengeBoundSessionEvidence>,
     expected_challenge: [u8; 32],
     expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
-    gpu: GpuRequest,
+    options: VerificationOptions,
     base_image: AppRef,
     workload: AppRef,
 }
@@ -158,7 +113,7 @@ trait VerificationRunner: Send + Sync {
         &self,
         portal: &ResolvedPortalEndpoint,
         expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
-        gpu: GpuRequest,
+        options: VerificationOptions,
         base_image: AppRef,
         workload: AppRef,
         permit: OwnedSemaphorePermit,
@@ -204,6 +159,7 @@ impl GpuRequest {
         mut sources: TrustProvenance,
         base: [u8; 32],
         workload: [u8; 32],
+        summaries: Option<Packs<PackSummary>>,
     ) -> Result<VerifyResponse, ApiError> {
         let gpu = verify_session_gpu_at(
             &mut session,
@@ -227,135 +183,79 @@ impl GpuRequest {
                 }
             }
         })?;
-        Ok(success_response(session, sources, base, workload, gpu))
+        // An archive can expire while fetching or verifying GPU collateral.
+        if let Some(packs) = &summaries {
+            packs.ensure_current()?;
+        }
+        Ok(success_response(
+            session, sources, base, workload, gpu, summaries,
+        ))
     }
-}
-
-enum RuntimeMode {
-    Chain(Box<ChainTrustSource>),
-    TrustPack(PackTrustSource),
-    Explicit {
-        source: Box<ExplicitTrustSource>,
-        measurement_policy: Box<atakit_attestation::MeasurementPolicy>,
-        base_image: AppRef,
-        workload_pcr23_sha256: [u8; 32],
-        workload_pcr23_sha384: [u8; 48],
-    },
 }
 
 struct RuntimeRunner {
-    mode: RuntimeMode,
+    tdx: IntelTdxDcapCollateralConfig,
 }
 
-impl RuntimeRunner {
-    fn session_verification_mode(
-        &self,
-        base_image: &AppRef,
-        workload: &AppRef,
-    ) -> Result<SessionVerificationMode, ApiError> {
-        match &self.mode {
-            RuntimeMode::Chain(source) => Ok(SessionVerificationMode::Chain {
-                source: source.as_ref().clone(),
-                base_image: base_image.clone(),
-                workload: workload.clone(),
-            }),
-            RuntimeMode::TrustPack(source) => Ok(SessionVerificationMode::Packs {
-                source: source.clone(),
-                base_image_id: atakit_cvm_encoding::base_image_id(base_image),
-                workload: workload.clone(),
-            }),
-            RuntimeMode::Explicit {
-                source,
-                measurement_policy,
-                base_image: configured_base_image,
-                workload_pcr23_sha256,
-                workload_pcr23_sha384,
-            } => {
-                if base_image != configured_base_image {
-                    return Err(ApiError::bad_request(format!(
-                        "base_image is {base_image}, but VERIFIERD_MEASUREMENTS is for {configured_base_image}"
-                    )));
-                }
-                let workload_policy = TrustedWorkloadSessionPolicy::from_manifest_pcr23(
-                    &workload.to_string(),
-                    *workload_pcr23_sha256,
-                    *workload_pcr23_sha384,
-                )
-                .map_err(|error| ApiError::bad_request(error.to_string()))?;
-                Ok(SessionVerificationMode::Explicit {
-                    source: source.as_ref().clone(),
-                    measurement_policy: measurement_policy.clone(),
-                    workload_policy,
-                })
-            }
-        }
-    }
+fn routes(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/v1/health", get(health))
+        .route("/v1/config", get(get_config))
+        .route("/v1/verify/portal/chain", post(verify::<PortalChain>))
+        .route("/v1/verify/portal/trust-packs", post(verify::<PortalPacks>))
+        .route(
+            "/v1/verify/session-bundle/chain",
+            post(verify::<BundleChain>),
+        )
+        .route(
+            "/v1/verify/session-bundle/trust-packs",
+            post(verify::<BundlePacks>),
+        )
+        .with_state(state)
 }
 
 impl Verifierd {
-    pub async fn from_config(config: VerifierdConfig) -> Result<Self, StartError> {
-        let report = config_response(&config);
-        let listen = config.listen;
-        let portal_destination_policy = config.portal_destination_policy;
-        let mode = match config.mode {
-            TrustModeConfig::Chain {
-                client,
-                tdx_dcap_collateral,
-            } => {
-                let client = AttestationClient::connect(client).await?;
-                RuntimeMode::Chain(Box::new(ChainTrustSource::from_client(
-                    client,
-                    tdx_dcap_collateral,
-                )))
-            }
-            TrustModeConfig::TrustPack { source, .. } => RuntimeMode::TrustPack(source),
-            TrustModeConfig::Explicit {
-                source,
-                measurement_policy,
-                base_image,
-                workload_pcr23_sha256,
-                workload_pcr23_sha384,
-            } => RuntimeMode::Explicit {
-                source,
-                measurement_policy,
-                base_image,
-                workload_pcr23_sha256,
-                workload_pcr23_sha384,
-            },
-        };
-        Ok(Self {
+    pub fn from_config(config: VerifierdConfig) -> Self {
+        Self {
+            listen: config.listen,
             state: Arc::new(AppState {
-                portal_destination_policy,
+                portal_destination_policy: config.portal_destination_policy,
                 verification_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFICATIONS)),
                 verification_timeout: VERIFICATION_TIMEOUT,
-                config: report,
-                runner: Arc::new(RuntimeRunner { mode }),
+                runner: Arc::new(RuntimeRunner {
+                    tdx: config.tdx_dcap_collateral,
+                }),
             }),
-            listen,
-        })
+        }
     }
-
     pub fn router(&self) -> Router {
-        Router::new()
-            .route("/v1/health", get(health))
-            .route("/v1/config", get(get_config))
-            .route("/v1/verify", post(verify))
-            .route("/v1/verify-session-bundle", post(verify_session_bundle))
-            .with_state(self.state.clone())
+        routes(self.state.clone())
     }
 
     pub async fn serve(self) -> Result<(), StartError> {
-        let listener = tokio::net::TcpListener::bind(self.listen)
-            .await
-            .map_err(|source| StartError::Bind {
-                address: self.listen,
-                source,
-            })?;
-        axum::serve(listener, self.router())
-            .with_graceful_shutdown(shutdown_signal())
-            .await
-            .map_err(StartError::Serve)
+        let router = self.router();
+        match self.listen {
+            Listener::Tcp(address) => {
+                let listener = tokio::net::TcpListener::bind(address).await?;
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(shutdown_signal())
+                    .await?;
+            }
+            #[cfg(unix)]
+            Listener::Unix(path) => {
+                let (listener, _guard) = crate::socket::bind(&path).await?;
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(shutdown_signal())
+                    .await?;
+            }
+        }
+        Ok(())
     }
+}
+
+enum VerificationTarget {
+    Portal(ResolvedPortalEndpoint),
+    Bundle(Box<ChallengeBoundSessionEvidence>, [u8; 32]),
 }
 
 #[async_trait]
@@ -364,106 +264,112 @@ impl VerificationRunner for RuntimeRunner {
         &self,
         portal: &ResolvedPortalEndpoint,
         expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
-        gpu: GpuRequest,
+        options: VerificationOptions,
         base_image: AppRef,
         workload: AppRef,
         permit: OwnedSemaphorePermit,
     ) -> Result<VerifyResponse, ApiError> {
-        let expected_base_image_id = atakit_cvm_encoding::base_image_id(&base_image);
-        let expected_workload_id = atakit_cvm_encoding::workload_id(&workload);
-        let mode = self.session_verification_mode(&base_image, &workload)?;
-        let request = PortalSessionVerificationRequest {
-            expected_gcp_instance,
-            host: portal.host().to_string(),
-            status_port: portal.port(),
-            resolved_address: Some(portal.socket_address()),
-            mode,
-            report_path: None,
-            required_binding: VERIFIERD_REQUIRED_BINDING,
-        };
         run_verification_worker(
             permit,
-            async move {
-                let prepared_tls = prepare_portal_session_tls_verification(request)
-                    .await
-                    .map_err(ApiError::verification)?;
-                let verified_tls = prepared_tls.verify_tls().map_err(ApiError::verification)?;
-                let fetched = verified_tls
-                    .fetch_session()
-                    .await
-                    .map_err(ApiError::verification)?;
-                let parsed = fetched.parse().map_err(ApiError::verification)?;
-                let prepared = parsed.prepare().await.map_err(ApiError::verification)?;
-                let verification_time = std::time::SystemTime::now();
-                let outcome = prepared
-                    .verify_at(verification_time)
-                    .map_err(ApiError::verification)?;
-                gpu.finish(
-                    verification_time,
-                    outcome.session,
-                    outcome.portal_tls.trust_provenance().clone(),
-                    expected_base_image_id,
-                    expected_workload_id,
-                )
-                .await
-            },
+            verify_peer(
+                self.tdx.clone(),
+                VerificationTarget::Portal(portal.clone()),
+                expected_gcp_instance,
+                options,
+                base_image,
+                workload,
+            ),
             "portal verification worker failed",
         )
         .await
     }
-
     async fn verify_session_bundle(
         &self,
         input: VerifySessionBundleInput,
         permit: OwnedSemaphorePermit,
     ) -> Result<VerifyResponse, ApiError> {
-        let VerifySessionBundleInput {
-            session_evidence,
-            expected_challenge,
-            expected_gcp_instance,
-            gpu,
-            base_image,
-            workload,
-        } = input;
-        let expected_base_image_id = atakit_cvm_encoding::base_image_id(&base_image);
-        let expected_workload_id = atakit_cvm_encoding::workload_id(&workload);
-        let mode = self.session_verification_mode(&base_image, &workload)?;
         run_verification_worker(
             permit,
-            async move {
-                let request = SuppliedSessionBundleVerificationRequest {
-                    session_evidence,
-                    expected_challenge,
-                    mode,
-                    required_binding: VERIFIERD_REQUIRED_BINDING,
-                };
-                let prepared = match expected_gcp_instance {
-                    Some(instance) => {
-                        atakit_attestation_client::prepare_gcp_sev_session_bundle(
-                            request, &instance,
-                        )
-                        .await
-                    }
-                    None => prepare_supplied_session_bundle(request).await,
-                }
-                .map_err(ApiError::bundle_verification)?;
-                let verification_time = std::time::SystemTime::now();
-                let outcome = prepared
-                    .verify_at(verification_time)
-                    .map_err(ApiError::bundle_verification)?;
-                gpu.finish(
-                    verification_time,
-                    outcome.session,
-                    outcome.trust_provenance,
-                    expected_base_image_id,
-                    expected_workload_id,
-                )
-                .await
-            },
+            verify_peer(
+                self.tdx.clone(),
+                VerificationTarget::Bundle(input.session_evidence, input.expected_challenge),
+                input.expected_gcp_instance,
+                input.options,
+                input.base_image,
+                input.workload,
+            ),
             "session bundle verification worker failed",
         )
         .await
     }
+}
+
+async fn verify_peer(
+    tdx: IntelTdxDcapCollateralConfig,
+    target: VerificationTarget,
+    expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
+    options: VerificationOptions,
+    base_image: AppRef,
+    workload: AppRef,
+) -> Result<VerifyResponse, ApiError> {
+    let base_id = atakit_cvm_encoding::base_image_id(&base_image);
+    let workload_id = atakit_cvm_encoding::workload_id(&workload);
+    let (mode, summaries) = options.trust.resolve(base_image, workload, tdx).await?;
+    let map_error = match &target {
+        VerificationTarget::Portal(_) => ApiError::verification,
+        VerificationTarget::Bundle(..) => ApiError::bundle_verification,
+    };
+    let map_error = |error| ApiError::peer_error(error, summaries.as_ref(), map_error);
+    let (session, sources, at) = match target {
+        VerificationTarget::Portal(portal) => {
+            let request = PortalSessionVerificationRequest {
+                expected_gcp_instance,
+                host: portal.host().to_owned(),
+                status_port: portal.port(),
+                resolved_address: Some(portal.socket_address()),
+                mode,
+                report_path: None,
+                required_binding: VERIFIERD_REQUIRED_BINDING,
+            };
+            let prepared_tls = prepare_portal_session_tls_verification(request)
+                .await
+                .map_err(map_error)?;
+            let verified_tls = prepared_tls.verify_tls().map_err(map_error)?;
+            let fetched = verified_tls.fetch_session().await.map_err(map_error)?;
+            let parsed = fetched.parse().map_err(map_error)?;
+            let prepared = parsed.prepare().await.map_err(map_error)?;
+            let at = std::time::SystemTime::now();
+            let outcome = prepared.verify_at(at).map_err(map_error)?;
+            (
+                outcome.session,
+                outcome.portal_tls.trust_provenance().clone(),
+                at,
+            )
+        }
+        VerificationTarget::Bundle(session_evidence, expected_challenge) => {
+            let request = SuppliedSessionBundleVerificationRequest {
+                session_evidence: *session_evidence,
+                expected_challenge,
+                mode,
+                required_binding: VERIFIERD_REQUIRED_BINDING,
+            };
+            let prepared = match expected_gcp_instance {
+                Some(instance) => {
+                    atakit_attestation_client::prepare_gcp_sev_session_bundle(request, &instance)
+                        .await
+                }
+                None => prepare_supplied_session_bundle(request).await,
+            }
+            .map_err(map_error)?;
+            let at = std::time::SystemTime::now();
+            let outcome = prepared.verify_at(at).map_err(map_error)?;
+            (outcome.session, outcome.trust_provenance, at)
+        }
+    };
+    options
+        .gpu
+        .finish(at, session, sources, base_id, workload_id, summaries)
+        .await
 }
 
 /// Run one complete verification on a blocking worker while asynchronous I/O
@@ -495,13 +401,37 @@ async fn health() -> Json<HealthResponse> {
 }
 
 async fn get_config(State(state): State<Arc<AppState>>) -> Json<ConfigResponse> {
-    Json(state.config.clone())
+    let policy = &state.portal_destination_policy;
+    Json(ConfigResponse {
+        portal_allowed_ports: policy.allowed_ports().iter().copied().collect(),
+        portal_allowed_cidrs: policy
+            .allowed_cidrs()
+            .map(|nets| nets.iter().map(ToString::to_string).collect()),
+    })
 }
 
-async fn verify(
+fn parse_reference(field: &str, value: &str) -> Result<AppRef, ApiError> {
+    let reference = value
+        .parse::<AppRef>()
+        .map_err(|_| ApiError::bad_request(format!("invalid {field} reference")))?;
+    if !atakit_core::is_valid_ref_name(&reference.name)
+        || !atakit_core::is_valid_ref_version(&reference.version)
+    {
+        return Err(ApiError::bad_request(format!(
+            "invalid {field} name or version"
+        )));
+    }
+    Ok(reference)
+}
+
+async fn verify<T>(
     State(state): State<Arc<AppState>>,
     request: Request<Body>,
-) -> Result<Json<VerifyResponse>, ApiError> {
+) -> Result<Json<VerifyResponse>, ApiError>
+where
+    T: serde::de::DeserializeOwned + Send + 'static,
+    RequestInput: TryFrom<T, Error = ApiError>,
+{
     let permit = state
         .verification_slots
         .clone()
@@ -509,105 +439,66 @@ async fn verify(
         .map_err(|_| ApiError::busy("too many verifications are already running"))?;
     let deadline = Instant::now() + state.verification_timeout;
     let result = tokio::time::timeout_at(deadline, async move {
-        let (permit, request, gpu) = read_request::<VerifyRequest>(
-            request,
-            permit,
-            MAX_VERIFY_REQUEST_BYTES,
-            "/v1/verify",
-            deadline,
-            |request| (request.require_gpu, request.nvidia_collateral.take()),
-        )
-        .await?;
-        let portal = PortalEndpoint::parse(&request.portal.host, request.portal.port)
-            .map_err(|error| ApiError::bad_request(error.to_string()))?;
-        let base_image = request
-            .base_image
-            .parse::<AppRef>()
-            .map_err(|error| ApiError::bad_request(format!("invalid base_image: {error}")))?;
-        let workload = request
-            .workload
-            .parse::<AppRef>()
-            .map_err(|error| ApiError::bad_request(format!("invalid workload: {error}")))?;
-        let portal = state
-            .portal_destination_policy
-            .resolve(portal)
-            .await
-            .map_err(|error| ApiError::bad_request(error.to_string()))?;
-        state
-            .runner
-            .verify(
-                &portal,
-                request.expected_gcp_instance,
-                gpu,
-                base_image,
-                workload,
-                permit,
-            )
-            .await
+        let (permit, req, gpu) = read_request::<T>(request, permit, deadline).await?;
+        let base_image = parse_reference("base_image", &req.base_image)?;
+        let workload = parse_reference("workload", &req.workload)?;
+        let options = VerificationOptions {
+            gpu,
+            trust: req.trust,
+        };
+        match req.evidence {
+            Evidence::Portal(target) => {
+                let portal = state
+                    .portal_destination_policy
+                    .resolve(target)
+                    .await
+                    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+                state
+                    .runner
+                    .verify(
+                        &portal,
+                        req.expected_gcp_instance,
+                        options,
+                        base_image,
+                        workload,
+                        permit,
+                    )
+                    .await
+            }
+            Evidence::Bundle(evidence, expected_challenge) => {
+                state
+                    .runner
+                    .verify_session_bundle(
+                        VerifySessionBundleInput {
+                            session_evidence: evidence,
+                            expected_challenge,
+                            expected_gcp_instance: req.expected_gcp_instance,
+                            options,
+                            base_image,
+                            workload,
+                        },
+                        permit,
+                    )
+                    .await
+            }
+        }
     })
     .await
-    .map_err(|_| ApiError::timeout("portal verification exceeded its total time limit"))?;
-    result.map(Json)
-}
-
-async fn verify_session_bundle(
-    State(state): State<Arc<AppState>>,
-    request: Request<Body>,
-) -> Result<Json<VerifyResponse>, ApiError> {
-    let permit = state
-        .verification_slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::busy("too many verifications are already running"))?;
-    let deadline = Instant::now() + state.verification_timeout;
-    let result = tokio::time::timeout_at(deadline, async move {
-        let (permit, request, gpu) = read_request::<VerifySessionBundleRequest>(
-            request,
-            permit,
-            MAX_SESSION_BUNDLE_REQUEST_BYTES,
-            "/v1/verify-session-bundle",
-            deadline,
-            |request| (request.require_gpu, request.nvidia_collateral.take()),
-        )
-        .await?;
-        let expected_challenge = decode_expected_challenge(&request.expected_challenge)?;
-        let base_image = request
-            .base_image
-            .parse::<AppRef>()
-            .map_err(|error| ApiError::bad_request(format!("invalid base_image: {error}")))?;
-        let workload = request
-            .workload
-            .parse::<AppRef>()
-            .map_err(|error| ApiError::bad_request(format!("invalid workload: {error}")))?;
-        state
-            .runner
-            .verify_session_bundle(
-                VerifySessionBundleInput {
-                    session_evidence: request.session_evidence,
-                    expected_challenge,
-                    expected_gcp_instance: request.expected_gcp_instance,
-                    gpu,
-                    base_image,
-                    workload,
-                },
-                permit,
-            )
-            .await
-    })
-    .await
-    .map_err(|_| ApiError::timeout("session bundle verification exceeded its total time limit"))?;
+    .map_err(|_| ApiError::timeout("verification exceeded its total time limit"))?;
     result.map(Json)
 }
 
 async fn read_request<T: serde::de::DeserializeOwned + Send + 'static>(
     request: Request<Body>,
     permit: OwnedSemaphorePermit,
-    limit: usize,
-    route: &'static str,
     deadline: Instant,
-    gpu_options: impl FnOnce(&mut T) -> (bool, Option<NvidiaCollateral>) + Send + 'static,
-) -> Result<(OwnedSemaphorePermit, T, GpuRequest), ApiError> {
-    require_json_content_type(&request, route)?;
+) -> Result<(OwnedSemaphorePermit, RequestInput, GpuRequest), ApiError>
+where
+    RequestInput: TryFrom<T, Error = ApiError>,
+{
+    let limit = MAX_REQUEST_BYTES;
+    let route = request.uri().path().to_owned();
+    require_json_content_type(&request, &route)?;
     let body = tokio::time::timeout_at(
         deadline.min(Instant::now() + BODY_READ_TIMEOUT),
         to_bytes(request.into_body(), limit),
@@ -626,10 +517,35 @@ async fn read_request<T: serde::de::DeserializeOwned + Send + 'static>(
         }
     })?;
     tokio::task::spawn_blocking(move || {
-        let mut request = serde_json::from_slice(&body)
-            .map_err(|e| ApiError::bad_request(format!("invalid POST {route} JSON body: {e}")))?;
-        let (required, supplied) = gpu_options(&mut request);
-        let gpu = GpuRequest::new(required, supplied, deadline)?;
+        let mut decoder = serde_json::Deserializer::from_slice(&body);
+        let request::Object(raw): request::Object<T> =
+            serde_path_to_error::deserialize(&mut decoder).map_err(|e| {
+                // Never echo submitted values, especially the RPC URL.
+                ApiError::bad_request(format!(
+                    "invalid POST {route} JSON field {} at line {} column {}",
+                    e.path(),
+                    e.inner().line(),
+                    e.inner().column()
+                ))
+            })?;
+        decoder
+            .end()
+            .map_err(|_| ApiError::bad_request("unexpected trailing JSON"))?;
+        let mut request = RequestInput::try_from(raw)?;
+        request.trust.validate()?;
+        if matches!(request.trust, trust::Trust::Packs { offline: true, .. })
+            && request.require_gpu
+            && request.nvidia_collateral.is_none()
+        {
+            return Err(ApiError::verification_message(
+                "offline GPU verification requires nvidia_collateral",
+            ));
+        }
+        let gpu = GpuRequest::new(
+            request.require_gpu,
+            request.nvidia_collateral.take(),
+            deadline,
+        )?;
         Ok((permit, request, gpu))
     })
     .await
@@ -640,13 +556,12 @@ fn require_json_content_type(request: &Request<Body>, route: &str) -> Result<(),
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .map(str::trim);
+        .and_then(|value| value.parse::<mime::Mime>().ok());
     if content_type.is_some_and(|value| {
-        value.eq_ignore_ascii_case("application/json")
-            || value
-                .strip_prefix("application/")
-                .is_some_and(|subtype| subtype.to_ascii_lowercase().ends_with("+json"))
+        value.type_() == mime::APPLICATION
+            && !value.subtype().as_str().is_empty()
+            && (value.suffix() == Some(mime::JSON)
+                || (value.suffix().is_none() && value.subtype() == mime::JSON))
     }) {
         Ok(())
     } else {
@@ -684,9 +599,11 @@ fn success_response(
     base_image_id: [u8; 32],
     workload_id: [u8; 32],
     gpu: GpuResult,
+    trust_packs: Option<Packs<PackSummary>>,
 ) -> VerifyResponse {
     VerifyResponse {
         verified: true,
+        trust_packs,
         gpu,
         session_id: hex0x(&session.session_id),
         session_key_fingerprint: hex0x(&session.session_key_fingerprint),
@@ -705,38 +622,8 @@ fn success_response(
     }
 }
 
-fn config_response(config: &VerifierdConfig) -> ConfigResponse {
-    let (packs, supported_platforms) = match &config.mode {
-        TrustModeConfig::Chain { .. } => (
-            Vec::new(),
-            SUPPORTED_PLATFORMS
-                .iter()
-                .map(|platform| (*platform).to_string())
-                .collect(),
-        ),
-        TrustModeConfig::TrustPack { source, packs } => {
-            (packs.clone(), source.supported_platforms())
-        }
-        TrustModeConfig::Explicit { source, .. } => (Vec::new(), source.supported_platforms()),
-    };
-    ConfigResponse {
-        trust_mode: config.mode.name().to_string(),
-        portal_allowed_ports: config
-            .portal_destination_policy
-            .allowed_ports()
-            .iter()
-            .copied()
-            .collect(),
-        portal_allowed_cidrs: config
-            .portal_destination_policy
-            .allowed_cidrs()
-            .map(|networks| networks.iter().map(ToString::to_string).collect()),
-        packs,
-        supported_platforms,
-    }
-}
-
-struct ApiError {
+#[derive(Debug)]
+pub(crate) struct ApiError {
     status: StatusCode,
     failure: SessionVerificationFailure,
 }
@@ -754,6 +641,21 @@ impl ApiError {
                 errors: vec![message.into()],
             },
         }
+    }
+
+    fn peer_error(
+        error: PortalVerificationError,
+        packs: Option<&Packs<PackSummary>>,
+        fallback: fn(PortalVerificationError) -> Self,
+    ) -> Self {
+        // The shared library rechecks pack windows during trust resolution.
+        // Recover the affected request field before redacting config errors.
+        if matches!(error, PortalVerificationError::Config { .. }) {
+            if let Some(timing) = packs.and_then(|p| p.ensure_current().err()) {
+                return timing;
+            }
+        }
+        fallback(error)
     }
 
     fn verification(error: PortalVerificationError) -> Self {
@@ -896,7 +798,7 @@ mod tests {
             &self,
             _portal: &ResolvedPortalEndpoint,
             _expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
-            _gpu: GpuRequest,
+            _options: VerificationOptions,
             _base_image: AppRef,
             _workload: AppRef,
             _permit: OwnedSemaphorePermit,
@@ -921,7 +823,7 @@ mod tests {
             &self,
             _portal: &ResolvedPortalEndpoint,
             _expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
-            _gpu: GpuRequest,
+            _options: VerificationOptions,
             _base_image: AppRef,
             _workload: AppRef,
             _permit: OwnedSemaphorePermit,
@@ -944,7 +846,7 @@ mod tests {
             &self,
             _portal: &ResolvedPortalEndpoint,
             _expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
-            _gpu: GpuRequest,
+            _options: VerificationOptions,
             _base_image: AppRef,
             _workload: AppRef,
             permit: OwnedSemaphorePermit,
@@ -981,7 +883,7 @@ mod tests {
             &self,
             _portal: &ResolvedPortalEndpoint,
             _expected_gcp_instance: Option<atakit_attestation::GcpInstanceIdentity>,
-            _gpu: GpuRequest,
+            _options: VerificationOptions,
             _base_image: AppRef,
             _workload: AppRef,
             _permit: OwnedSemaphorePermit,
@@ -1017,21 +919,9 @@ mod tests {
             portal_destination_policy: PortalDestinationPolicy::portal_port_only(),
             verification_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFICATIONS)),
             verification_timeout: VERIFICATION_TIMEOUT,
-            config: ConfigResponse {
-                trust_mode: "explicit".to_string(),
-                portal_allowed_ports: vec![2024],
-                portal_allowed_cidrs: None,
-                packs: Vec::new(),
-                supported_platforms: Vec::new(),
-            },
             runner,
         });
-        Router::new()
-            .route("/v1/health", get(health))
-            .route("/v1/config", get(get_config))
-            .route("/v1/verify", post(verify))
-            .route("/v1/verify-session-bundle", post(verify_session_bundle))
-            .with_state(state)
+        routes(state)
     }
 
     fn session_bundle_request_value(padding: String) -> serde_json::Value {
@@ -1131,10 +1021,342 @@ mod tests {
                 },
                 "request_binding": {"challenge": challenge, "signature": "0x"}
             },
+            "chain":{"rpc_url":"https://rpc.example","chain_id":560048,"session_registry":"0x3333333333333333333333333333333333333333"},
             "expected_challenge": challenge,
             "base_image": format!("{publisher}/base:v1"),
             "workload": format!("{publisher}/workload:v1")
         })
+    }
+
+    #[test]
+    fn json_media_types_are_case_insensitive_and_require_a_subtype() {
+        for (value, expected) in [
+            ("application/json", true),
+            ("Application/JSON; charset=UTF-8", true),
+            ("Application/vnd.atakit+JSON", true),
+            ("application/+json", false),
+            ("application/json+xml", false),
+            ("text/json", false),
+        ] {
+            let request = Request::post("/")
+                .header(CONTENT_TYPE, value)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                require_json_content_type(&request, "/").is_ok(),
+                expected,
+                "{value}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn four_routes_enforce_their_own_schema_and_size_limit() {
+        let runner = Arc::new(CountingRunner {
+            calls: AtomicUsize::new(0),
+        });
+        let router = test_router(runner.clone());
+        let pack =
+            serde_json::json!({"publisher_pubkey":format!("0x04{}","11".repeat(64)),"data":"-_8"});
+        for (index, path) in [
+            "/v1/verify/portal/chain",
+            "/v1/verify/session-bundle/chain",
+            "/v1/verify/portal/trust-packs",
+            "/v1/verify/session-bundle/trust-packs",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut value = session_bundle_request_value(String::new());
+            if path.contains("/portal/") {
+                value.as_object_mut().unwrap().remove("session_evidence");
+                value.as_object_mut().unwrap().remove("expected_challenge");
+                value["target_portal"] = serde_json::json!({"host":"203.0.113.10","port":2024});
+            }
+            let mut mixed = value.clone();
+            mixed["trust_packs"] = serde_json::json!({"workload":pack,"collateral":[pack]});
+            if path.ends_with("/trust-packs") {
+                value = mixed.clone();
+                value.as_object_mut().unwrap().remove("chain");
+                let mut empty = value.clone();
+                empty["trust_packs"]["collateral"] = serde_json::json!([]);
+                assert_eq!(
+                    post_json(router.clone(), path, &empty).await.0,
+                    StatusCode::BAD_REQUEST
+                );
+                for data in ["", "-_8=", "+/8", "-_9", " _8"] {
+                    let mut bad = value.clone();
+                    bad["trust_packs"]["workload"]["data"] = data.into();
+                    assert_eq!(
+                        post_json(router.clone(), path, &bad).await.0,
+                        StatusCode::BAD_REQUEST
+                    );
+                }
+                let mut extra = value.clone();
+                extra["trust_packs"]["collateral"][0]["expected_digest"] = "0x00".into();
+                assert_eq!(
+                    post_json(router.clone(), path, &extra).await.0,
+                    StatusCode::BAD_REQUEST
+                );
+            } else {
+                let mut missing = value.clone();
+                missing["chain"].as_object_mut().unwrap().remove("chain_id");
+                assert_eq!(
+                    post_json(router.clone(), path, &missing).await.0,
+                    StatusCode::BAD_REQUEST
+                );
+            }
+            for field in ["base_image", "workload"] {
+                for suffix in [
+                    "-image:v1",
+                    "bad_name:v1",
+                    "order:1",
+                    "order:v",
+                    "order:v0/1",
+                ] {
+                    let mut invalid = value.clone();
+                    invalid[field] = format!("0x{}/{suffix}", "11".repeat(32)).into();
+                    let (status, error) = post_json(router.clone(), path, &invalid).await;
+                    assert_eq!(status, StatusCode::BAD_REQUEST);
+                    assert!(
+                        error["errors"][0].as_str().unwrap().contains(field),
+                        "{error}"
+                    );
+                }
+            }
+            use serde_json::json;
+            let mut invalid = Vec::new();
+            let mut replace = |pointer: &str, replacement: serde_json::Value| {
+                let mut bad = value.clone();
+                *bad.pointer_mut(pointer).unwrap() = replacement;
+                invalid.push(bad);
+            };
+            let trust = if path.ends_with("/chain") {
+                let c = &value["chain"];
+                replace(
+                    "/chain",
+                    json!([c["rpc_url"], c["chain_id"], c["session_registry"]]),
+                );
+                for addr in [
+                    format!("0x{}", "00".repeat(20)),
+                    "0x1234".into(),
+                    format!("0x{}", "aB".repeat(20)),
+                ] {
+                    replace("/chain/session_registry", json!(addr));
+                }
+                for url in ["file:///foo", "https://rpc.example/#fragment"] {
+                    replace("/chain/rpc_url", json!(url));
+                }
+                let mut unknown = c.clone();
+                unknown["unknown"] = true.into();
+                replace("/chain", unknown);
+                c
+            } else {
+                let packs = &value["trust_packs"];
+                replace("/trust_packs", json!([pack, [pack]]));
+                for path in ["/trust_packs/workload", "/trust_packs/collateral/0"] {
+                    replace(path, json!([pack["publisher_pubkey"], pack["data"]]));
+                    replace(
+                        &format!("{path}/publisher_pubkey"),
+                        json!(format!("0x04{}", "AB".repeat(64))),
+                    );
+                }
+                packs
+            };
+            let base = &value["base_image"];
+            let app = &value["workload"];
+            if path.contains("/portal/") {
+                replace("/target_portal", json!(["203.0.113.10", 2024]));
+                replace("", json!([trust, value["target_portal"], base, app, false]));
+            } else {
+                let e = &value["session_evidence"];
+                let binding = &e["request_binding"];
+                replace(
+                    "/session_evidence/request_binding",
+                    json!([binding["challenge"], binding["signature"]]),
+                );
+                let b = &e["evidence_bundle"]["binding"];
+                replace(
+                    "/session_evidence/evidence_bundle/binding",
+                    json!([
+                        b["mode"],
+                        b["chain_id"],
+                        b["registry"],
+                        b["owner_nonce"],
+                        b["qualifying_data"]
+                    ]),
+                );
+                replace(
+                    "/session_evidence/evidence_bundle/pcr_values",
+                    json!([[0, null, null]]),
+                );
+                let positional = [
+                    "format",
+                    "binding",
+                    "platform",
+                    "tee_evidence",
+                    "ak_evidence",
+                    "tpm_quote",
+                    "tpm_certify",
+                    "pcr_values",
+                    "event_log_hashes",
+                    "session_key",
+                    "session_key_delegation",
+                    "session_id",
+                    "policy",
+                    "owner",
+                    "gpu_attestation",
+                    "provider_binding",
+                ]
+                .map(|key| &e["evidence_bundle"][key]);
+                replace("/session_evidence/evidence_bundle", json!(positional));
+                replace(
+                    "/session_evidence",
+                    json!([e["evidence_bundle"], e["request_binding"]]),
+                );
+                replace(
+                    "",
+                    json!([trust, e, value["expected_challenge"], base, app, false]),
+                );
+            }
+            for bad in invalid {
+                let (status, error) = post_json(router.clone(), path, &bad).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+                assert!(!error.to_string().contains("rpc.example"));
+            }
+            assert_eq!(
+                post_json(router.clone(), path, &mixed).await.0,
+                StatusCode::BAD_REQUEST
+            );
+            for key in ["expected_gcp_instance", "nvidia_collateral", "require_gpu"] {
+                let mut null = value.clone();
+                null[key] = serde_json::Value::Null;
+                assert_eq!(
+                    post_json(router.clone(), path, &null).await.0,
+                    StatusCode::BAD_REQUEST
+                );
+            }
+            let supports_offline = path == "/v1/verify/session-bundle/trust-packs";
+            let mut invalid_offline = vec![json!(null), json!(0), json!("false")];
+            if !supports_offline {
+                invalid_offline.extend([json!(true), json!(false)]);
+            }
+            for setting in invalid_offline {
+                let mut bad = value.clone();
+                bad["offline"] = setting;
+                assert_eq!(
+                    post_json(router.clone(), path, &bad).await.0,
+                    StatusCode::BAD_REQUEST,
+                    "{path}"
+                );
+            }
+            if supports_offline {
+                value["offline"] = true.into();
+            }
+            // Construct raw JSON because a Value cannot hold duplicate keys.
+            let mut duplicates = if path.ends_with("/chain") {
+                vec![("chain", &value["chain"])]
+            } else {
+                vec![
+                    ("trust_packs", &value["trust_packs"]),
+                    ("publisher_pubkey", &pack["publisher_pubkey"]),
+                ]
+            };
+            if supports_offline {
+                duplicates.push(("offline", &value["offline"]));
+            }
+            if path.contains("/portal/") {
+                duplicates.push(("host", &value["target_portal"]["host"]));
+            } else {
+                duplicates.push((
+                    "challenge",
+                    &value["session_evidence"]["request_binding"]["challenge"],
+                ));
+                duplicates.push((
+                    "format",
+                    &value["session_evidence"]["evidence_bundle"]["format"],
+                ));
+            }
+            for (key, entry) in duplicates {
+                let field = format!(r#""{key}":{entry}"#);
+                let raw = value.to_string();
+                let duplicate = raw.replacen(&field, &format!("{field},{field}"), 1);
+                assert_ne!(raw, duplicate);
+                let response = router
+                    .clone()
+                    .oneshot(
+                        Request::post(path)
+                            .header("content-type", "application/json")
+                            .body(Body::from(duplicate))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "duplicate {key}"
+                );
+            }
+            assert_eq!(runner.calls.load(Ordering::SeqCst), index);
+            let mut body = serde_json::to_vec(&value).unwrap();
+            body.resize(MAX_REQUEST_BYTES, b' ');
+            for size in [MAX_REQUEST_BYTES, MAX_REQUEST_BYTES + 1] {
+                body.resize(size, b' ');
+                let response = router
+                    .clone()
+                    .oneshot(
+                        Request::post(path)
+                            .header("content-type", "application/json")
+                            .body(Body::from(body.clone()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                if size > MAX_REQUEST_BYTES {
+                    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                assert_eq!(runner.calls.load(Ordering::SeqCst), index + 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_archive_is_rejected_without_contacting_portal() {
+        let portal = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = portal.local_addr().unwrap().port();
+        let mut config = crate::config::load(&Default::default(), None).unwrap();
+        config.portal_destination_policy = PortalDestinationPolicy::new(
+            [port].into(),
+            Some(vec!["127.0.0.1/32".parse().unwrap()]),
+        )
+        .unwrap();
+        let router = Verifierd::from_config(config).router();
+        let pack =
+            serde_json::json!({"publisher_pubkey":format!("0x04{}","11".repeat(64)),"data":"-_8"});
+        let mut req = session_bundle_request_value(String::new());
+        req.as_object_mut().unwrap().remove("chain");
+        req["trust_packs"] = serde_json::json!({"workload":pack,"collateral":[pack]});
+        let (status, body) = post_json(
+            router.clone(),
+            "/v1/verify/session-bundle/trust-packs",
+            &req,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(body.get("session_public_key").is_none());
+        assert!(body["errors"][0].as_str().unwrap().contains("trust pack"));
+
+        req.as_object_mut().unwrap().remove("session_evidence");
+        req.as_object_mut().unwrap().remove("expected_challenge");
+        req["target_portal"] = serde_json::json!({"host":"127.0.0.1","port":port});
+        tokio::select! {
+            response = post_json(router,"/v1/verify/portal/trust-packs",&req) => {
+                assert_eq!(response.0, StatusCode::UNPROCESSABLE_ENTITY);
+                assert!(response.1["errors"][0].as_str().unwrap().contains("trust pack"));
+            },
+            _ = portal.accept() => panic!("invalid archive reached Portal"),
+        }
     }
 
     #[tokio::test]
@@ -1144,11 +1366,11 @@ mod tests {
         });
         for (route, mut body) in [
             (
-                "/v1/verify",
-                serde_json::json!({"portal":{"host":"203.0.113.10","port":2024},"base_image":"x","workload":"x"}),
+                "/v1/verify/portal/chain",
+                serde_json::json!({"chain":{"rpc_url":"https://rpc.example","chain_id":560048,"session_registry":"0x3333333333333333333333333333333333333333"},"target_portal":{"host":"203.0.113.10","port":2024},"base_image":"x","workload":"x"}),
             ),
             (
-                "/v1/verify-session-bundle",
+                "/v1/verify/session-bundle/chain",
                 session_bundle_request_value(String::new()),
             ),
         ] {
@@ -1195,11 +1417,11 @@ mod tests {
         });
         for (route, mut body) in [
             (
-                "/v1/verify",
-                serde_json::json!({"portal":{"host":"unresolvable.invalid","port":2024},"base_image":"x","workload":"x"}),
+                "/v1/verify/portal/chain",
+                serde_json::json!({"chain":{"rpc_url":"https://rpc.example","chain_id":560048,"session_registry":"0x3333333333333333333333333333333333333333"},"target_portal":{"host":"unresolvable.invalid","port":2024},"base_image":"x","workload":"x"}),
             ),
             (
-                "/v1/verify-session-bundle",
+                "/v1/verify/session-bundle/chain",
                 session_bundle_request_value(String::new()),
             ),
         ] {
@@ -1227,69 +1449,6 @@ mod tests {
         assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
-    async fn explicit_mode_rejects_the_signed_g4_session_with_or_without_pin() {
-        use atakit_attestation_client::trust::files::TlsVerificationTrust;
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../atakit-attestation-client/testdata/synthetic-g4-sessions.json"
-        ))
-        .unwrap();
-        let root = fixture["root"]
-            .as_str()
-            .unwrap()
-            .lines()
-            .filter(|line| !line.starts_with("---"))
-            .collect::<String>();
-        let root = base64::engine::general_purpose::STANDARD
-            .decode(root)
-            .unwrap();
-        let source = ExplicitTrustSource::new(
-            TlsVerificationTrust {
-                trust_anchors: atakit_attestation::TrustAnchors {
-                    gcp_roots: vec![root],
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            Default::default(),
-        )
-        .unwrap();
-        let runner = Arc::new(RuntimeRunner {
-            mode: RuntimeMode::Explicit {
-                source: Box::new(source),
-                measurement_policy: Box::new(atakit_attestation::MeasurementPolicy {
-                    source: "test".into(),
-                    pack: serde_json::from_value(fixture["measurements"].clone()).unwrap(),
-                }),
-                base_image: fixture["base"].as_str().unwrap().parse().unwrap(),
-                workload_pcr23_sha256: [0x55; 32],
-                workload_pcr23_sha384: [0x66; 48],
-            },
-        });
-        let sample = &fixture["samples"][0];
-        for pin in [
-            serde_json::Value::Null,
-            serde_json::json!({"project":"p","zone":"z","instance_id":1}),
-        ] {
-            let body = serde_json::json!({"base_image":fixture["base"],"workload":fixture["workload"],"session_evidence":{"evidence_bundle":sample["session"],"request_binding":sample["request_binding"]},"expected_challenge":sample["request_binding"]["challenge"],"expected_gcp_instance":pin});
-            let (status, result) = post_json(
-                test_router(runner.clone()),
-                "/v1/verify-session-bundle",
-                &body,
-            )
-            .await;
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
-            let failed: Vec<_> = result["checks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|c| c["valid"] == false)
-                .map(|c| c["name"].as_str().unwrap())
-                .collect();
-            assert_eq!(failed, ["workload-platform-profile"]);
-        }
-    }
-
     // Supply an already verified session at the runner boundary so the replay tests
     // exercise the real GPU verifier and HTTP response without a running Portal.
     struct GpuSessionRunner(VerifiedSession);
@@ -1299,26 +1458,12 @@ mod tests {
             &self,
             _: &ResolvedPortalEndpoint,
             _: Option<atakit_attestation::GcpInstanceIdentity>,
-            gpu: GpuRequest,
+            options: VerificationOptions,
             _: AppRef,
             _: AppRef,
             _: OwnedSemaphorePermit,
         ) -> Result<VerifyResponse, ApiError> {
-            gpu.finish(
-                std::time::UNIX_EPOCH + Duration::from_secs(1796220000),
-                self.0.clone(),
-                TrustProvenance::default(),
-                [0; 32],
-                [0; 32],
-            )
-            .await
-        }
-        async fn verify_session_bundle(
-            &self,
-            input: VerifySessionBundleInput,
-            _: OwnedSemaphorePermit,
-        ) -> Result<VerifyResponse, ApiError> {
-            input
+            options
                 .gpu
                 .finish(
                     std::time::UNIX_EPOCH + Duration::from_secs(1796220000),
@@ -1326,6 +1471,25 @@ mod tests {
                     TrustProvenance::default(),
                     [0; 32],
                     [0; 32],
+                    None,
+                )
+                .await
+        }
+        async fn verify_session_bundle(
+            &self,
+            input: VerifySessionBundleInput,
+            _: OwnedSemaphorePermit,
+        ) -> Result<VerifyResponse, ApiError> {
+            input
+                .options
+                .gpu
+                .finish(
+                    std::time::UNIX_EPOCH + Duration::from_secs(1796220000),
+                    self.0.clone(),
+                    TrustProvenance::default(),
+                    [0; 32],
+                    [0; 32],
+                    None,
                 )
                 .await
         }
@@ -1337,7 +1501,7 @@ mod tests {
         body["require_gpu"] = true.into();
         let (status, result) = post_json(
             test_router(Arc::new(GpuSessionRunner(verified_session()))),
-            "/v1/verify-session-bundle",
+            "/v1/verify/session-bundle/chain",
             &body,
         )
         .await;
@@ -1354,22 +1518,22 @@ mod tests {
         assert_eq!(VERIFIERD_REQUIRED_BINDING, None);
 
         let verify = serde_json::json!({
-            "portal": {"host": "203.0.113.10", "port": 2024},
+            "chain":{"rpc_url":"https://rpc.example","chain_id":560048,"session_registry":"0x3333333333333333333333333333333333333333"},"target_portal": {"host": "203.0.113.10", "port": 2024},
             "base_image": "base:v1",
             "workload": "workload:v1",
         });
-        serde_json::from_value::<VerifyRequest>(verify.clone())
+        serde_json::from_value::<PortalChain>(verify.clone())
             .expect("the normal portal request schema remains valid");
         let mut verify = verify;
         verify["required_binding"] = serde_json::json!("chain");
-        assert!(serde_json::from_value::<VerifyRequest>(verify).is_err());
+        assert!(serde_json::from_value::<PortalChain>(verify).is_err());
 
         let supplied = session_bundle_request_value(String::new());
-        serde_json::from_value::<VerifySessionBundleRequest>(supplied.clone())
+        serde_json::from_value::<BundleChain>(supplied.clone())
             .expect("the normal supplied-bundle request schema remains valid");
         let mut supplied = supplied;
         supplied["required_binding"] = serde_json::json!("local");
-        assert!(serde_json::from_value::<VerifySessionBundleRequest>(supplied).is_err());
+        assert!(serde_json::from_value::<BundleChain>(supplied).is_err());
     }
 
     fn session_bundle_body_with_exact_length(length: usize) -> Vec<u8> {
@@ -1392,10 +1556,10 @@ mod tests {
         });
         let response = test_router(runner.clone())
             .oneshot(
-                Request::post("/v1/verify")
+                Request::post("/v1/verify/portal/chain")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"portal":{"host":"https://peer.example","port":2024},"base_image":"bad","workload":"bad"}"#,
+                        r#"{"chain":{"rpc_url":"https://rpc.example","chain_id":560048,"session_registry":"0x3333333333333333333333333333333333333333"},"target_portal":{"host":"https://peer.example","port":2024},"base_image":"bad","workload":"bad"}"#,
                     ))
                     .unwrap(),
             )
@@ -1405,7 +1569,7 @@ mod tests {
         assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
         let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
         let failure: SessionVerificationFailure = serde_json::from_slice(&body).unwrap();
-        assert!(failure.errors[0].contains("portal.host"));
+        assert!(failure.errors[0].contains("target_portal.host"));
     }
 
     #[tokio::test]
@@ -1415,11 +1579,11 @@ mod tests {
         });
         let publisher = format!("0x{}", "11".repeat(32));
         let body = format!(
-            r#"{{"portal":{{"host":"203.0.113.10","port":2024}},"base_image":"{publisher}/base:v1","workload":"{publisher}/workload:v1"}}"#
+            r#"{{"chain":{{"rpc_url":"https://rpc.example","chain_id":560048,"session_registry":"0x3333333333333333333333333333333333333333"}},"target_portal":{{"host":"203.0.113.10","port":2024}},"base_image":"{publisher}/base:v1","workload":"{publisher}/workload:v1"}}"#
         );
         let response = test_router(runner.clone())
             .oneshot(
-                Request::post("/v1/verify")
+                Request::post("/v1/verify/portal/chain")
                     .header("content-type", "application/json")
                     .body(Body::from(body))
                     .unwrap(),
@@ -1435,10 +1599,10 @@ mod tests {
         let runner = Arc::new(CountingRunner {
             calls: AtomicUsize::new(0),
         });
-        let body = session_bundle_request_value("a".repeat(MAX_VERIFY_REQUEST_BYTES));
+        let body = session_bundle_request_value("a".repeat(1024 * 1024));
         let response = test_router(runner.clone())
             .oneshot(
-                Request::post("/v1/verify-session-bundle")
+                Request::post("/v1/verify/session-bundle/chain")
                     .header("content-type", "application/json")
                     .body(Body::from(serde_json::to_vec(&body).unwrap()))
                     .unwrap(),
@@ -1456,10 +1620,10 @@ mod tests {
         });
         let response = test_router(at_limit_runner.clone())
             .oneshot(
-                Request::post("/v1/verify-session-bundle")
+                Request::post("/v1/verify/session-bundle/chain")
                     .header("content-type", "application/json")
                     .body(Body::from(session_bundle_body_with_exact_length(
-                        MAX_SESSION_BUNDLE_REQUEST_BYTES,
+                        MAX_REQUEST_BYTES,
                     )))
                     .unwrap(),
             )
@@ -1473,10 +1637,10 @@ mod tests {
         });
         let response = test_router(over_limit_runner.clone())
             .oneshot(
-                Request::post("/v1/verify-session-bundle")
+                Request::post("/v1/verify/session-bundle/chain")
                     .header("content-type", "application/json")
                     .body(Body::from(session_bundle_body_with_exact_length(
-                        MAX_SESSION_BUNDLE_REQUEST_BYTES + 1,
+                        MAX_REQUEST_BYTES + 1,
                     )))
                     .unwrap(),
             )
@@ -1498,20 +1662,16 @@ mod tests {
             portal_destination_policy: PortalDestinationPolicy::portal_port_only(),
             verification_slots: Arc::new(Semaphore::new(0)),
             verification_timeout: VERIFICATION_TIMEOUT,
-            config: ConfigResponse {
-                trust_mode: "explicit".to_string(),
-                portal_allowed_ports: vec![2024],
-                portal_allowed_cidrs: None,
-                packs: Vec::new(),
-                supported_platforms: Vec::new(),
-            },
             runner: runner.clone(),
         });
         let response = Router::new()
-            .route("/v1/verify-session-bundle", post(verify_session_bundle))
+            .route(
+                "/v1/verify/session-bundle/chain",
+                post(verify::<BundleChain>),
+            )
             .with_state(state)
             .oneshot(
-                Request::post("/v1/verify-session-bundle")
+                Request::post("/v1/verify/session-bundle/chain")
                     .header("content-type", "application/json")
                     .body(Body::from("not JSON"))
                     .unwrap(),
@@ -1535,13 +1695,14 @@ mod tests {
                     "evidence_bundle": {},
                     "request_binding": {"challenge": challenge, "signature": "0x"}
                 },
-                "expected_challenge": challenge,
+                "chain":{"rpc_url":"https://rpc.example","chain_id":560048,"session_registry":"0x3333333333333333333333333333333333333333"},
+            "expected_challenge": challenge,
                 "base_image": format!("{publisher}/base:v1"),
                 "workload": format!("{publisher}/workload:v1")
             });
             let response = test_router(runner.clone())
                 .oneshot(
-                    Request::post("/v1/verify-session-bundle")
+                    Request::post("/v1/verify/session-bundle/chain")
                         .header("content-type", "application/json")
                         .body(Body::from(serde_json::to_vec(&body).unwrap()))
                         .unwrap(),
@@ -1562,7 +1723,7 @@ mod tests {
         body["session_evidence"]["request_binding"]["unexpected"] = serde_json::Value::Bool(true);
         let response = test_router(runner.clone())
             .oneshot(
-                Request::post("/v1/verify-session-bundle")
+                Request::post("/v1/verify/session-bundle/chain")
                     .header("content-type", "application/json")
                     .body(Body::from(serde_json::to_vec(&body).unwrap()))
                     .unwrap(),
@@ -1579,7 +1740,10 @@ mod tests {
         let runner = Arc::new(CountingRunner {
             calls: AtomicUsize::new(0),
         });
-        for (path, field) in [("/v1/health", "status"), ("/v1/config", "trust_mode")] {
+        for (path, field) in [
+            ("/v1/health", "status"),
+            ("/v1/config", "portal_allowed_ports"),
+        ] {
             let response = test_router(runner.clone())
                 .oneshot(Request::get(path).body(Body::empty()).unwrap())
                 .await
@@ -1603,12 +1767,12 @@ mod tests {
         });
         for body in [
             "not JSON",
-            r#"{"portal":{"host":"203.0.113.10","port":2024,"path":"/status"},"base_image":"x","workload":"y"}"#,
-            r#"{"portal":{"host":"203.0.113.10","port":2024},"base_image":"x","workload":"y","peer":"beta"}"#,
+            r#"{"chain":{"rpc_url":"https://rpc.example","chain_id":560048,"session_registry":"0x3333333333333333333333333333333333333333"},"target_portal":{"host":"203.0.113.10","port":2024,"path":"/status"},"base_image":"x","workload":"y"}"#,
+            r#"{"chain":{"rpc_url":"https://rpc.example","chain_id":560048,"session_registry":"0x3333333333333333333333333333333333333333"},"target_portal":{"host":"203.0.113.10","port":2024},"base_image":"x","workload":"y","peer":"beta"}"#,
         ] {
             let response = test_router(runner.clone())
                 .oneshot(
-                    Request::post("/v1/verify")
+                    Request::post("/v1/verify/portal/chain")
                         .header("content-type", "application/json")
                         .body(Body::from(body))
                         .unwrap(),
@@ -1634,7 +1798,7 @@ mod tests {
         )]));
         let response = test_router(runner.clone())
             .oneshot(
-                Request::post("/v1/verify")
+                Request::post("/v1/verify/portal/chain")
                     .header("content-type", "application/json")
                     .body(body)
                     .unwrap(),
@@ -1646,7 +1810,7 @@ mod tests {
         let failure: SessionVerificationFailure = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             failure.errors,
-            ["read POST /v1/verify JSON body: connection reset"]
+            ["read POST /v1/verify/portal/chain JSON body: connection reset"]
         );
         assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
     }
@@ -1657,12 +1821,12 @@ mod tests {
             calls: AtomicUsize::new(0),
         });
         let body = format!(
-            r#"{{"portal":{{"host":"203.0.113.10","port":2024}},"base_image":"{}","workload":"x"}}"#,
-            "a".repeat(MAX_VERIFY_REQUEST_BYTES)
+            r#"{{"chain":{{"rpc_url":"https://rpc.example","chain_id":560048,"session_registry":"0x3333333333333333333333333333333333333333"}},"target_portal":{{"host":"203.0.113.10","port":2024}},"base_image":"{}","workload":"x"}}"#,
+            "a".repeat(MAX_REQUEST_BYTES)
         );
         let response = test_router(runner.clone())
             .oneshot(
-                Request::post("/v1/verify")
+                Request::post("/v1/verify/portal/chain")
                     .header("content-type", "application/json")
                     .body(Body::from(body))
                     .unwrap(),
@@ -1729,23 +1893,16 @@ mod tests {
             portal_destination_policy: PortalDestinationPolicy::portal_port_only(),
             verification_slots: Arc::new(Semaphore::new(0)),
             verification_timeout: VERIFICATION_TIMEOUT,
-            config: ConfigResponse {
-                trust_mode: "explicit".to_string(),
-                portal_allowed_ports: vec![2024],
-                portal_allowed_cidrs: None,
-                packs: Vec::new(),
-                supported_platforms: Vec::new(),
-            },
             runner: runner.clone(),
         });
         let response = Router::new()
-            .route("/v1/verify", post(verify))
+            .route("/v1/verify/portal/chain", post(verify::<PortalChain>))
             .with_state(state)
             .oneshot(
-                Request::post("/v1/verify")
+                Request::post("/v1/verify/portal/chain")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"portal":{"host":"203.0.113.10","port":2024},"base_image":"bad","workload":"bad"}"#,
+                        r#"{"chain":{"rpc_url":"https://rpc.example","chain_id":560048,"session_registry":"0x3333333333333333333333333333333333333333"},"target_portal":{"host":"203.0.113.10","port":2024},"base_image":"bad","workload":"bad"}"#,
                     ))
                     .unwrap(),
             )
@@ -1760,7 +1917,7 @@ mod tests {
         let runner = Arc::new(CountingRunner {
             calls: AtomicUsize::new(0),
         });
-        for route in ["/v1/verify", "/v1/verify-session-bundle"] {
+        for route in ["/v1/verify/portal/chain", "/v1/verify/session-bundle/chain"] {
             let stream =
                 futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
             let request = Request::post(route)
@@ -1783,28 +1940,21 @@ mod tests {
             verification_slots: slots.clone(),
             verification_timeout: Duration::from_millis(20),
             runner: Arc::new(PendingRunner),
-            config: ConfigResponse {
-                trust_mode: "explicit".into(),
-                portal_allowed_ports: vec![2024],
-                portal_allowed_cidrs: None,
-                packs: vec![],
-                supported_platforms: vec![],
-            },
         });
         let router = Router::new()
-            .route("/v1/verify", post(verify))
+            .route("/v1/verify/portal/chain", post(verify::<PortalChain>))
             .with_state(state);
         let stalled = Body::from_stream(futures_util::stream::pending::<
             Result<axum::body::Bytes, std::io::Error>,
         >());
-        let request = Request::post("/v1/verify")
+        let request = Request::post("/v1/verify/portal/chain")
             .header("content-type", "application/json")
             .body(stalled)
             .unwrap();
         let response = router.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(slots.available_permits(), 1);
-        let request = Request::post("/v1/verify")
+        let request = Request::post("/v1/verify/portal/chain")
             .header("content-type", "application/json")
             .body(Body::from("{}"))
             .unwrap();
@@ -1820,24 +1970,17 @@ mod tests {
             portal_destination_policy: PortalDestinationPolicy::portal_port_only(),
             verification_slots: Arc::new(Semaphore::new(1)),
             verification_timeout: Duration::from_millis(1),
-            config: ConfigResponse {
-                trust_mode: "explicit".to_string(),
-                portal_allowed_ports: vec![2024],
-                portal_allowed_cidrs: None,
-                packs: Vec::new(),
-                supported_platforms: Vec::new(),
-            },
             runner: Arc::new(PendingRunner),
         });
         let publisher = format!("0x{}", "11".repeat(32));
         let body = format!(
-            r#"{{"portal":{{"host":"203.0.113.10","port":2024}},"base_image":"{publisher}/base:v1","workload":"{publisher}/workload:v1"}}"#
+            r#"{{"chain":{{"rpc_url":"https://rpc.example","chain_id":560048,"session_registry":"0x3333333333333333333333333333333333333333"}},"target_portal":{{"host":"203.0.113.10","port":2024}},"base_image":"{publisher}/base:v1","workload":"{publisher}/workload:v1"}}"#
         );
         let response = Router::new()
-            .route("/v1/verify", post(verify))
+            .route("/v1/verify/portal/chain", post(verify::<PortalChain>))
             .with_state(state)
             .oneshot(
-                Request::post("/v1/verify")
+                Request::post("/v1/verify/portal/chain")
                     .header("content-type", "application/json")
                     .body(Body::from(body))
                     .unwrap(),
@@ -1856,13 +1999,6 @@ mod tests {
             portal_destination_policy: PortalDestinationPolicy::portal_port_only(),
             verification_slots: slots.clone(),
             verification_timeout: Duration::from_millis(20),
-            config: ConfigResponse {
-                trust_mode: "explicit".to_string(),
-                portal_allowed_ports: vec![2024],
-                portal_allowed_cidrs: None,
-                packs: Vec::new(),
-                supported_platforms: Vec::new(),
-            },
             runner: Arc::new(BlockingPortalRunner {
                 started: started_tx,
                 release: std::sync::Mutex::new(Some(release_rx)),
@@ -1870,17 +2006,17 @@ mod tests {
         });
         let router = Router::new()
             .route("/v1/health", get(health))
-            .route("/v1/verify", post(verify))
+            .route("/v1/verify/portal/chain", post(verify::<PortalChain>))
             .with_state(state);
         let publisher = format!("0x{}", "11".repeat(32));
         let body = format!(
-            r#"{{"portal":{{"host":"203.0.113.10","port":2024}},"base_image":"{publisher}/base:v1","workload":"{publisher}/workload:v1"}}"#
+            r#"{{"chain":{{"rpc_url":"https://rpc.example","chain_id":560048,"session_registry":"0x3333333333333333333333333333333333333333"}},"target_portal":{{"host":"203.0.113.10","port":2024}},"base_image":"{publisher}/base:v1","workload":"{publisher}/workload:v1"}}"#
         );
 
         let response = router
             .clone()
             .oneshot(
-                Request::post("/v1/verify")
+                Request::post("/v1/verify/portal/chain")
                     .header("content-type", "application/json")
                     .body(Body::from(body.clone()))
                     .unwrap(),
@@ -1901,7 +2037,7 @@ mod tests {
 
         let response = router
             .oneshot(
-                Request::post("/v1/verify")
+                Request::post("/v1/verify/portal/chain")
                     .header("content-type", "application/json")
                     .body(Body::from(body))
                     .unwrap(),
@@ -1929,27 +2065,23 @@ mod tests {
             portal_destination_policy: PortalDestinationPolicy::portal_port_only(),
             verification_slots: slots.clone(),
             verification_timeout: Duration::from_millis(20),
-            config: ConfigResponse {
-                trust_mode: "explicit".to_string(),
-                portal_allowed_ports: vec![2024],
-                portal_allowed_cidrs: None,
-                packs: Vec::new(),
-                supported_platforms: Vec::new(),
-            },
             runner: Arc::new(BlockingSessionBundleRunner {
                 started: started_tx,
                 release: std::sync::Mutex::new(Some(release_rx)),
             }),
         });
         let router = Router::new()
-            .route("/v1/verify-session-bundle", post(verify_session_bundle))
+            .route(
+                "/v1/verify/session-bundle/chain",
+                post(verify::<BundleChain>),
+            )
             .with_state(state);
         let body = serde_json::to_vec(&session_bundle_request_value(String::new())).unwrap();
 
         let response = router
             .clone()
             .oneshot(
-                Request::post("/v1/verify-session-bundle")
+                Request::post("/v1/verify/session-bundle/chain")
                     .header("content-type", "application/json")
                     .body(Body::from(body.clone()))
                     .unwrap(),
@@ -1963,7 +2095,7 @@ mod tests {
 
         let response = router
             .oneshot(
-                Request::post("/v1/verify-session-bundle")
+                Request::post("/v1/verify/session-bundle/chain")
                     .header("content-type", "application/json")
                     .body(Body::from(body))
                     .unwrap(),
@@ -2044,7 +2176,7 @@ mod tests {
         assert_ne!(caller_thread, worker_thread);
     }
 
-    fn verified_session() -> VerifiedSession {
+    pub(super) fn verified_session() -> VerifiedSession {
         VerifiedSession {
             gpu_evidence: None,
             session_id: [0x11; 32],
@@ -2078,6 +2210,7 @@ mod tests {
                 driver_reference_tag_id: None,
                 vbios_reference_tag_id: None,
             },
+            None,
         );
 
         assert!(response.verified);

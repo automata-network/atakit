@@ -447,6 +447,9 @@ fn build_result_json(manifest_raw: String) -> Result<InspectResult, WorkloadErro
     reject_legacy_service_disks(&mut value)?;
     let manifest: Manifest =
         serde_json::from_value(value).map_err(|e| WorkloadError::Json(e.to_string()))?;
+    manifest
+        .validate_container_settings()
+        .map_err(WorkloadError::Validation)?;
     atakit_core::cpu_config::validate_rules(
         manifest.meta.format,
         manifest.config.cpu_idle.as_ref(),
@@ -495,6 +498,7 @@ fn validate_json_manifest_format(value: &serde_json::Value) -> Result<(), Worklo
         || format == u64::from(crate::ACCESS_STORAGE_FORMAT_VERSION)
         || format == u64::from(crate::BABY_LOG_POLICY_FORMAT_VERSION)
         || format == u64::from(atakit_core::cpu::CPU_POLICY_FORMAT)
+        || format == u64::from(atakit_core::memory::FORMAT)
         || format == u64::from(atakit_core::workload_manifest::GPU_FORMAT)
     {
         let config = &value["config"];
@@ -514,13 +518,14 @@ fn validate_json_manifest_format(value: &serde_json::Value) -> Result<(), Worklo
                 .flat_map(|s| s.values()),
         ) {
             match (
-                format == u64::from(atakit_core::workload_manifest::GPU_FORMAT),
+                format >= u64::from(atakit_core::workload_manifest::GPU_FORMAT),
                 service.get("gpu"),
             ) {
                 (true, Some(serde_json::Value::Bool(_))) | (false, None) => {}
                 (true, _) => {
                     return Err(WorkloadError::Validation(
-                        "format 17 requires a boolean gpu on every service and baby slot".into(),
+                        "format 17 and later require a boolean gpu on every service and baby slot"
+                            .into(),
                     ))
                 }
                 (false, _) => {
@@ -1075,7 +1080,12 @@ mod tests {
         ] {
             let mut value: serde_json::Value =
                 serde_json::from_str(&minimal_manifest_json()).unwrap();
-            let entry = serde_json::json!({"app":{"disk":"data","base_path":"/","mount_path":"/app","read_only":false,"executable":true,"retention":"disk","scope":"instance","permissions":{"baby":"rw","parent":"none"}}});
+            let mut entry = serde_json::json!({"app":{"disk":"data","base_path":"/","mount_path":"/app","read_only":false,"executable":true}});
+            if pointer.contains("baby-container") {
+                entry["app"]["retention"] = serde_json::json!("disk");
+                entry["app"]["scope"] = serde_json::json!("instance");
+                entry["app"]["permissions"] = serde_json::json!({"baby":"rw","parent":"none"});
+            }
             match pointer {
                 "/config/storage" => value["config"]["storage"] = entry,
                 "/config/dependencies/helper/storage" => {
@@ -1100,14 +1110,14 @@ mod tests {
     #[test]
     fn newer_json_format_reports_atakit_upgrade() {
         let mut value: serde_json::Value = serde_json::from_str(&minimal_manifest_json()).unwrap();
-        value["meta"]["format"] = serde_json::json!(18);
+        value["meta"]["format"] = serde_json::json!(19);
 
         let err = match build_result_json(value.to_string()) {
-            Ok(_) => panic!("expected manifest format 18 to fail"),
+            Ok(_) => panic!("expected manifest format 19 to fail"),
             Err(err) => err,
         };
         let message = err.to_string();
-        assert!(message.contains("workload manifest format 18 is newer"));
+        assert!(message.contains("workload manifest format 19 is newer"));
         assert!(message.contains("upgrade atakit"));
     }
 

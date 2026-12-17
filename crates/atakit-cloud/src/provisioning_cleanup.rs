@@ -47,7 +47,7 @@ pub async fn delete_aws_image(
         .aws
         .as_ref()
         .ok_or_else(|| error("missing AWS state"))?;
-    let mut images = crate::cloud_images::CloudImages::load(data_dir)?;
+    let images = crate::cloud_images::CloudImages::load(data_dir)?;
     let tracked = images.get(&state.image_ref, &state.provider_name).cloned();
     let mut record = tracked.clone().unwrap_or(crate::cloud_images::CloudImage {
         platform: PlatformKind::Aws,
@@ -78,8 +78,10 @@ pub async fn delete_aws_image(
     state.save(data_dir)?;
     if tracked.is_some() {
         record.removal = Some(plan.clone());
-        images.record(&state.image_ref, &state.provider_name, record);
-        images.save(data_dir)?;
+        crate::cloud_images::CloudImages::update(data_dir, |images| {
+            images.record(&state.image_ref, &state.provider_name, record);
+            Ok(())
+        })?;
     }
     plan.execute(runner).await
 }
@@ -994,6 +996,23 @@ fn recover_record_results(state: &mut DeployState) -> Result<(), CloudError> {
     Ok(())
 }
 
+pub(crate) fn azure_error_code(stderr: &str) -> &str {
+    stderr
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("ERROR: (")?
+                .split_once(')')
+                .map(|(code, _)| code)
+        })
+        .or_else(|| {
+            stderr
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("Code: ").map(str::trim))
+        })
+        .unwrap_or_else(|| stderr.trim())
+}
+
 pub fn missing(e: &CloudError, platform: PlatformKind) -> bool {
     let CloudError::CommandFailed { stderr, .. } = e else {
         return false;
@@ -1008,20 +1027,7 @@ pub fn missing(e: &CloudError, platform: PlatformKind) -> bool {
             // Azure disk reads can return NotFound after a successful delete
             // while resource-list still includes the disk. Match the error
             // code, not words in an authorization or transport error message.
-            let code = stderr
-                .lines()
-                .find_map(|line| {
-                    line.trim()
-                        .strip_prefix("ERROR: (")?
-                        .split_once(')')
-                        .map(|(code, _)| code)
-                })
-                .or_else(|| {
-                    stderr
-                        .lines()
-                        .find_map(|line| line.trim().strip_prefix("Code: ").map(str::trim))
-                })
-                .unwrap_or_else(|| stderr.trim());
+            let code = azure_error_code(stderr);
             matches!(
                 code,
                 "NotFound" | "ResourceNotFound" | "ResourceGroupNotFound"
@@ -1522,6 +1528,18 @@ pub async fn delete_azure_resource(
     resource: &AzureResource,
     runner: &dyn CommandRunner,
 ) -> Result<(), CloudError> {
+    // Only network resources belong to this cleanup path. Never act on
+    // shared storage even if an incorrect resource ID was saved.
+    if !resource
+        .id
+        .to_ascii_lowercase()
+        .contains("/providers/microsoft.network/")
+    {
+        return Err(error(format!(
+            "refusing to delete non-network resource {}",
+            resource.id
+        )));
+    }
     match verify_azure_resource(resource, runner).await {
         Err(e) if missing(&e, PlatformKind::Azure) => return Ok(()),
         other => other?,

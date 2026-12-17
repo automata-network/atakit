@@ -189,6 +189,20 @@ fn default_policy() -> BabyWorkloadPolicy {
     single_slot.gpu = true;
     single_slot.ip_env = true;
     single_slot.nofile = Some(65536);
+    single_slot.shm_size = 1 << 30;
+    single_slot.storage.insert(
+        "sockets".into(),
+        BabySlotStorage {
+            shared_dir: Some(("rpc".into(), 1 << 20)),
+            disk: String::new(),
+            base_path: String::new(),
+            mount_path: "/run/rpc".into(),
+            scope: String::new(),
+            read_only: true,
+            executable: false,
+            baby_permission: "ro".into(),
+        },
+    );
     single_slot.lifecycle = BabySlotLifecycle {
         image_retention: "session".into(),
         instance_retention: "ephemeral".into(),
@@ -198,6 +212,7 @@ fn default_policy() -> BabyWorkloadPolicy {
     single_slot.storage.insert(
         "work".into(),
         BabySlotStorage {
+            shared_dir: None,
             disk: "data".into(),
             base_path: "/jobs".into(),
             mount_path: "/work".into(),
@@ -244,8 +259,104 @@ fn default_policy() -> BabyWorkloadPolicy {
 }
 
 #[tokio::test]
+async fn workload_mode_reserves_a_stable_instance_alias_across_replacements() {
+    use atakit_core::workload_manifest::BabyNetwork;
+    let mut policy = default_policy();
+    policy.slots.get_mut("analysis-job").unwrap().network = Some(BabyNetwork::Workload);
+    let h = TestHarness::new(policy, |config| config.workload_name = "example".into()).await;
+    let send = |id: &str| {
+        h.api_client
+            .post("http://localhost/baby-container/create")
+            .json(&json!({"slot":"analysis-job","instance_id":id}))
+            .send()
+    };
+    for bad in ["Alice", "with_underscore", "tail-", &"a".repeat(64)] {
+        assert_eq!(send(bad).await.unwrap().status(), 400);
+    }
+    let (a, _) = make_simple_archive("a");
+    assert_eq!(
+        h.api_client
+            .post("http://localhost/baby-container/image/upload?slot=analysis-job")
+            .body(a)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(send("alice").await.unwrap().status(), 200);
+    let (b, _) = make_simple_archive("b");
+    assert_eq!(
+        h.api_client
+            .post("http://localhost/baby-container/replace?slot=analysis-job&instance_id=alice")
+            .body(b)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let specs = h.engine.launch_specs();
+    assert_eq!(specs.len(), 2);
+    for spec in specs {
+        assert_eq!(spec.network, BabyNetwork::Workload);
+        assert_eq!(spec.workload_name, "example");
+        assert_eq!(spec.parent_container_name, "atakit-emu-example-api");
+        let workload = hex::encode(Sha256::digest("example"));
+        let bridge = format!("atakit-deadbeef1234-net-{}", &workload[..32]);
+        let args = baby::build_cli_run_args(&spec);
+        assert!(args
+            .windows(2)
+            .any(|p| p[0] == "--network" && p[1] == bridge));
+        assert_eq!(
+            BabyNetwork::alias(&spec.instance_id, &spec.slot_name),
+            "alice.analysis-job.baby"
+        );
+    }
+}
+
+#[tokio::test]
+async fn parent_network_uses_the_launch_name_of_the_main_service() {
+    let mut policy = default_policy();
+    policy.workload_name = "api".into();
+    let h = TestHarness::new(policy, |config| config.workload_name = "example".into()).await;
+    let (archive, _) = make_simple_archive("main");
+    h.api_client
+        .post("http://localhost/baby-container/image/upload?slot=analysis-job")
+        .body(archive)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    h.api_client
+        .post("http://localhost/baby-container/create")
+        .json(&json!({"slot":"analysis-job","instance_id":"worker"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let args = atakit_emulator::baby::build_cli_run_args(&h.engine.launch_specs()[0]);
+    assert!(args
+        .windows(2)
+        .any(|p| p == ["--network", "container:atakit-emu-example"]));
+}
+
+#[tokio::test]
 async fn all_11_endpoints_happy_path_and_portal_status_codes() {
-    let h = TestHarness::new(default_policy(), |_| {}).await;
+    use atakit_core::workload_manifest::BabyNetwork;
+    let mut policy = default_policy();
+    policy.slots.get_mut("analysis-job").unwrap().network = Some(BabyNetwork::None);
+    let h = TestHarness::new(policy, |_| {}).await;
+    let res = h
+        .api_client
+        .post("http://localhost/baby-container/create")
+        .json(&json!({"slot":"analysis-job","network":"parent"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
     h.engine.set_default_logs(b"hello from baby\nline two\n");
 
     // Existing Portal routes remain mounted alongside baby routes.
@@ -350,8 +461,14 @@ async fn all_11_endpoints_happy_path_and_portal_status_codes() {
     assert!(specs[0].gpu);
     assert!(specs[0].ip_env);
     assert_eq!(specs[0].nofile, Some(65536));
-    assert_eq!(specs[0].storage_mounts.len(), 1);
-    assert_eq!(specs[0].storage_mounts[0].container_path, "/work");
+    assert_eq!(specs[0].shm_size, 1 << 30);
+    assert_eq!(specs[0].storage_mounts.len(), 2);
+    let rpc = &specs[0].storage_mounts[0];
+    assert_eq!(rpc.container_path, "/run/rpc");
+    assert_eq!(rpc.shared_size, Some(1 << 20));
+    assert!(rpc.read_only);
+    assert!(rpc.host_path.to_str().unwrap().contains("-shared-"));
+    assert_eq!(specs[0].storage_mounts[1].container_path, "/work");
     assert_eq!(
         specs[0].labels.get("io.atakit.managed").map(String::as_str),
         Some("true")
@@ -447,6 +564,10 @@ async fn all_11_endpoints_happy_path_and_portal_status_codes() {
     assert_eq!(replaced_all["image_id"], expected_id_c);
     assert_eq!(replaced_all["instances"].as_array().unwrap().len(), 1);
     assert_eq!(replaced_all["instances"][0]["image_id"], expected_id_c);
+
+    let launched = h.engine.launch_specs();
+    assert_eq!(launched.len(), 4); // create, start, replace, replace-all
+    assert!(launched.iter().all(|s| s.network == BabyNetwork::None));
 
     // 10. POST /baby-container/remove -> 204 No Content
     let res = h
@@ -1379,6 +1500,7 @@ async fn per_service_list_auth_disk_containment_container_scoping_and_compose_cl
             .insert(
                 "evil".into(),
                 BabySlotStorage {
+                    shared_dir: None,
                     disk: bad_disk.into(),
                     base_path: "/sub".into(),
                     mount_path: "/data".into(),

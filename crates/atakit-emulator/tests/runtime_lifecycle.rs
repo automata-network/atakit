@@ -35,6 +35,7 @@ async fn setup(root: &Path) -> Result<(AnvilFork, PreparedLaunch, LaunchSecrets)
     let fixture: Value =
         serde_json::from_slice(&std::fs::read(std::env::var("EMULATOR_FIXTURE_JSON")?)?)?;
     let a = AnvilFork::spawn(ForkOptions {
+        hardfork: "osaka".into(),
         upstream_url: std::env::var("EMULATOR_FIXTURE_RPC")?,
         block_number: None,
         port: port(),
@@ -78,6 +79,7 @@ async fn setup(root: &Path) -> Result<(AnvilFork, PreparedLaunch, LaunchSecrets)
                 fork_url: upstream_url,
                 fork_block: None,
                 anvil_port: port(),
+                hardfork: "osaka".into(),
                 runtime_dir: root.join("runtime"),
                 foreground: true,
                 owner_key: None,
@@ -239,5 +241,136 @@ async fn upstream_reset_cannot_be_bypassed_by_session_rotation() -> Result<()> {
         before["workloads"]["first"]["session_id"]
     );
     assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+#[tokio::test]
+async fn compose_uses_the_running_daemons_shared_directory_snapshot() -> Result<()> {
+    use atakit_emulator::{cli::PortalTransport, compose, endpoints::EndpointInfo};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let dir = root.join("runtime");
+    let source = root.join("source.toml");
+    let text = r#"
+format = 18
+[workload]
+name = "app"
+version = "v1"
+base-image-mode = "blacklist"
+image = "app:latest"
+atakit-portal = true
+[shared-dirs.bus]
+size = "1MB"
+[workload.storage.client]
+shared-dir = "bus"
+mount-path = "/bus"
+access = ["read"]
+[baby-container]
+enabled = true
+max-instances = 1
+[baby-container.slots.job]
+parent-service = "app"
+network = "workload"
+[baby-container.slots.job.storage.bus]
+shared-dir = "bus"
+mount-path = "/bus"
+access = ["read","write"]
+parent-access = ["read"]
+"#;
+    std::fs::write(&source, text)?;
+    let launch = LaunchConfig {
+        registration: Some(RegistrationMode::Off),
+        target: None,
+        chain: None,
+        fork_url: String::new(),
+        fork_block: None,
+        anvil_port: 0,
+        hardfork: "osaka".into(),
+        runtime_dir: dir.clone(),
+        foreground: false,
+        owner_key: None,
+        workloads: vec![ResolvedWorkload {
+            name: "example".into(),
+            config_file: source.clone(),
+            archive_path: None,
+            workload_dir: root.clone(),
+            output_socket: root.join("portal.sock"),
+            owner_key: None,
+            platform_profile: None,
+            measurement_variant: None,
+        }],
+    };
+    let prepared = PreparedLaunch {
+        launch,
+        registration: RegistrationMode::Off,
+        session_registry: None,
+        workload_registry: None,
+        base_image_registry: None,
+        publisher_fingerprint: None,
+        owner_fingerprints: BTreeMap::new(),
+        workload_specs: BTreeMap::new(),
+        cloud: "gcp".into(),
+    };
+    let task = tokio::spawn(runtime::run_foreground(prepared, LaunchSecrets::default()));
+    let endpoints: EndpointInfo = serde_json::from_value(ready(&dir).await?)?;
+    let render = || {
+        compose::project_with_transport(
+            &endpoints,
+            &["example".into()],
+            &Default::default(),
+            &dir,
+            PortalTransport::Native,
+        )
+    };
+    let before = render()?;
+    std::fs::write(
+        &source,
+        text.replace("1MB", "2MB")
+            .replace("\"workload\"", "\"parent\""),
+    )?;
+    let after = render()?;
+    runtime::control(&dir, "stop", None).await?;
+    task.await??;
+    let endpoint = &endpoints.workloads["example"];
+    assert_eq!(endpoint.workload_dir, root);
+    let config = atakit_workload::config::WorkloadConfig::from_file(&endpoint.config_file)?;
+    let policy = atakit_emulator::baby::BabyWorkloadPolicy::from_workload_config(
+        &config,
+        vec![],
+        Default::default(),
+    );
+    assert_eq!(
+        policy.slots["job"].network,
+        Some(atakit_core::workload_manifest::BabyNetwork::Workload)
+    );
+    let (name, size) = policy.slots["job"].storage["bus"]
+        .shared_dir
+        .as_ref()
+        .unwrap();
+    assert_eq!(name, "bus");
+    assert_eq!(*size, 1 << 20);
+    assert_eq!(before["networks"], after["networks"]);
+    assert_eq!(
+        after["services"]["example"]["container_name"],
+        "atakit-emu-example"
+    );
+    use sha2::{Digest, Sha256};
+    let runtime = hex::encode(Sha256::digest(dir.as_os_str().as_encoded_bytes()));
+    let workload = hex::encode(Sha256::digest("example"));
+    assert_eq!(
+        after["networks"]["example-net"]["name"],
+        format!("atakit-{}-net-{}", &runtime[..12], &workload[..32])
+    );
+    assert_eq!(before["volumes"], after["volumes"]);
+    let volume = after["volumes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(
+        volume["driver_opts"]["o"],
+        "size=1048576,mode=1777,noexec,nosuid,nodev"
+    );
     Ok(())
 }

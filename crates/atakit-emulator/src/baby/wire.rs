@@ -99,6 +99,7 @@ pub struct BabyImageRemoveRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateBabyRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpuset: Option<String>,
@@ -112,6 +113,7 @@ pub struct CreateBabyRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BabyInstanceRequest {
     pub instance_id: String,
 }

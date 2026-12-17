@@ -1,5 +1,6 @@
 use crate::error::CloudError;
 use crate::exec::CommandRunner;
+use crate::provisioning_cleanup::azure_error_code;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 /// Ensure the resource group exists.
@@ -30,61 +31,139 @@ pub async fn ensure_resource_group(
     Ok(())
 }
 
-/// Ensure the storage account exists.
+/// Both the gallery and the staging account are shared by concurrent first
+/// uploads. A conflict is never proof of ownership. Use only a scoped read.
+async fn ensure_regional_resource(
+    name: &str,
+    show: &[&str],
+    create: &[&str],
+    runner: &dyn CommandRunner,
+) -> Result<String, CloudError> {
+    use tokio::time::{sleep, Duration};
+    let mut creates = 0;
+    let mut missing = 0;
+    let mut conflict = None;
+    for attempt in 0..60 {
+        match runner.run_capture("az", show).await {
+            Ok(output) => {
+                missing = 0;
+                conflict = None;
+                let (state, id): (String, String) = serde_json::from_str(&output.stdout)?;
+                match state.as_str() {
+                    "Succeeded" if !id.is_empty() => return Ok(id),
+                    "Creating" | "Updating" | "ResolvingDNS" => {}
+                    _ => {
+                        return Err(CloudError::ImageUploadFailed {
+                            message: format!(
+                                "Azure resource '{name}' has provisioning state '{state}'"
+                            ),
+                        })
+                    }
+                }
+            }
+            Err(e) if crate::provisioning_cleanup::missing(&e, crate::PlatformKind::Azure) => {
+                missing += 1;
+                // Allow two short visibility delays. A permanent name conflict
+                // cannot be repaired by creating the same account again.
+                if attempt == 0 || missing >= 3 {
+                    if let Some(e) = conflict.take() {
+                        if matches!(&e, CloudError::CommandFailed { stderr, .. }
+                            if matches!(azure_error_code(stderr), "StorageAccountAlreadyTaken" | "StorageAccountAlreadyExists"))
+                            || creates >= 2
+                        {
+                            return Err(e);
+                        }
+                    }
+                    if creates >= 2 {
+                        return Err(CloudError::ImageUploadFailed {
+                            message: format!("Azure resource '{name}' is still absent after two creation attempts"),
+                        });
+                    }
+                    missing = 0;
+                    creates += 1;
+                    if let Err(error) = runner.run_capture("az", create).await {
+                        if !creation_conflict(&error) {
+                            return Err(error);
+                        }
+                        conflict = Some(error);
+                    }
+                    continue;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        sleep(Duration::from_secs(5)).await;
+    }
+    Err(conflict.unwrap_or_else(|| CloudError::ImageUploadFailed {
+        message: format!("timed out waiting for Azure resource '{name}' to become ready"),
+    }))
+}
+
+fn creation_conflict(error: &CloudError) -> bool {
+    let CloudError::CommandFailed { stderr, .. } = error else {
+        return false;
+    };
+    matches!(
+        azure_error_code(stderr),
+        "StorageAccountAlreadyTaken"
+            | "StorageAccountAlreadyExists"
+            | "StorageAccountOperationInProgress"
+            | "AnotherOperationInProgress"
+            | "Conflict"
+            | "OperationNotAllowedInCurrentState"
+    )
+}
+
+fn missing_gallery_resource(e: &CloudError) -> bool {
+    crate::provisioning_cleanup::missing(e, crate::PlatformKind::Azure)
+        || matches!(e, CloudError::CommandFailed { stderr, .. }
+            if azure_error_code(stderr) == "ParentResourceNotFound")
+}
+
 pub async fn ensure_storage_account(
     subscription: &str,
     rg: &str,
     name: &str,
     region: &str,
     runner: &dyn CommandRunner,
-) -> Result<(), CloudError> {
-    // Check if it exists first.
-    match runner
-        .run_capture(
-            "az",
-            &[
-                "storage",
-                "account",
-                "show",
-                "--subscription",
-                subscription,
-                "--name",
-                name,
-                "--resource-group",
-                rg,
-            ],
-        )
-        .await
-    {
-        Ok(_) => return Ok(()),
-        Err(CloudError::CommandFailed { .. }) => {} // doesn't exist
-        Err(e) => return Err(e),
-    }
-
-    runner
-        .run_capture(
-            "az",
-            &[
-                "storage",
-                "account",
-                "create",
-                "--subscription",
-                subscription,
-                "--name",
-                name,
-                "--resource-group",
-                rg,
-                "--location",
-                region,
-                "--sku",
-                "Standard_LRS",
-            ],
-        )
-        .await
-        .map_err(|e| CloudError::ImageUploadFailed {
-            message: format!("failed to create storage account: {e}"),
-        })?;
-    Ok(())
+) -> Result<String, CloudError> {
+    ensure_regional_resource(
+        name,
+        &[
+            "storage",
+            "account",
+            "show",
+            "--subscription",
+            subscription,
+            "--name",
+            name,
+            "--resource-group",
+            rg,
+            "--query",
+            "[provisioningState,id]",
+            "-o",
+            "json",
+        ],
+        &[
+            "storage",
+            "account",
+            "create",
+            "--subscription",
+            subscription,
+            "--name",
+            name,
+            "--resource-group",
+            rg,
+            "--location",
+            region,
+            "--sku",
+            "Standard_LRS",
+            "-o",
+            "none",
+        ],
+        runner,
+    )
+    .await
 }
 
 /// Ensure the storage container exists.
@@ -128,7 +207,7 @@ pub async fn upload_vhd(
     subscription: &str,
     account: &str,
     container: &str,
-    filename: &str,
+    blob: &str,
     source_path: &str,
     runner: &dyn CommandRunner,
     verbose: bool,
@@ -147,7 +226,7 @@ pub async fn upload_vhd(
                 "--container-name",
                 container,
                 "--name",
-                filename,
+                blob,
                 "--file",
                 source_path,
                 "--type",
@@ -172,45 +251,35 @@ pub async fn ensure_gallery(
     gallery: &str,
     runner: &dyn CommandRunner,
 ) -> Result<(), CloudError> {
-    match runner
-        .run_capture(
-            "az",
-            &[
-                "sig",
-                "show",
-                "--subscription",
-                subscription,
-                "--resource-group",
-                rg,
-                "--gallery-name",
-                gallery,
-            ],
-        )
-        .await
-    {
-        Ok(_) => return Ok(()),
-        Err(CloudError::CommandFailed { .. }) => {}
-        Err(e) => return Err(e),
-    }
-
-    runner
-        .run_capture(
-            "az",
-            &[
-                "sig",
-                "create",
-                "--subscription",
-                subscription,
-                "--resource-group",
-                rg,
-                "--gallery-name",
-                gallery,
-            ],
-        )
-        .await
-        .map_err(|e| CloudError::ImageUploadFailed {
-            message: format!("failed to create gallery: {e}"),
-        })?;
+    ensure_regional_resource(
+        gallery,
+        &[
+            "sig",
+            "show",
+            "--subscription",
+            subscription,
+            "--resource-group",
+            rg,
+            "--gallery-name",
+            gallery,
+            "--query",
+            "[provisioningState,id]",
+            "-o",
+            "json",
+        ],
+        &[
+            "sig",
+            "create",
+            "--subscription",
+            subscription,
+            "--resource-group",
+            rg,
+            "--gallery-name",
+            gallery,
+        ],
+        runner,
+    )
+    .await?;
     Ok(())
 }
 
@@ -242,7 +311,7 @@ pub async fn ensure_image_definition(
         .await
     {
         Ok(_) => return Ok(()),
-        Err(CloudError::CommandFailed { .. }) => {}
+        Err(e) if missing_gallery_resource(&e) => {}
         Err(e) => return Err(e),
     }
 
@@ -531,81 +600,116 @@ pub async fn wait_for_image_version_succeeded(
     })
 }
 
-/// Get the resource ID of an existing image version.
-pub async fn get_image_version_id(
+/// Gallery definitions normalize and truncate references. A matching name
+/// alone cannot authorize reuse or deletion. Check the exact source URI.
+fn matches_source(subscription: &str, region: &str, image_ref: &str, uri: &str) -> bool {
+    let account = crate::naming::azure_storage_account(subscription, region);
+    let blob = crate::naming::azure_vhd_blob(image_ref);
+    if uri
+        == format!(
+            "https://{account}.blob.core.windows.net/{}/{blob}",
+            super::VHD_CONTAINER
+        )
+    {
+        return true;
+    }
+    // Before shared storage, the account encoded the first six digest
+    // characters and up to twelve region characters. Read only that layout.
+    let suffix: String = region
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(12)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let old = format!("atakit{}{suffix}", &blob[..6]);
+    uri == format!("https://{old}.blob.core.windows.net/vhds/azure_disk.vhd")
+}
+
+/// Return None only for a confirmed missing version. A failed version may
+/// still be removed or replaced if its source matches.
+pub(crate) async fn checked_version(
     subscription: &str,
-    rg: &str,
-    gallery: &str,
-    definition: &str,
-    version: &str,
+    region: &str,
+    image_ref: &str,
+    require_ready: bool,
     runner: &dyn CommandRunner,
-) -> Result<String, CloudError> {
-    let output = runner
-        .run_capture(
-            "az",
-            &[
-                "sig",
-                "image-version",
-                "show",
-                "--subscription",
-                subscription,
-                "--resource-group",
-                rg,
-                "--gallery-name",
-                gallery,
-                "--gallery-image-definition",
-                definition,
-                "--gallery-image-version",
-                version,
-                "--query",
-                "id",
-                "-o",
-                "tsv",
-            ],
+) -> Result<Option<crate::ResourceUpdates>, CloudError> {
+    super::validate_image_scope(subscription, region)?;
+    let names = crate::AzureResourceNames::for_azure("", image_ref, region);
+    let mut waited = false;
+    loop {
+        let result = runner
+            .run_capture(
+                "az",
+                &[
+                    "sig",
+                    "image-version",
+                    "show",
+                    "--subscription",
+                    subscription,
+                    "--resource-group",
+                    &names.gallery_rg,
+                    "--gallery-name",
+                    &names.gallery,
+                    "--gallery-image-definition",
+                    &names.image_definition,
+                    "--gallery-image-version",
+                    &names.image_version,
+                    "-o",
+                    "json",
+                ],
+            )
+            .await;
+        let output = match result {
+            Ok(output) => output,
+            Err(e) if !waited && missing_gallery_resource(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let version: serde_json::Value = serde_json::from_str(&output.stdout)?;
+        let source = version
+            .pointer("/storageProfile/osDiskImage/source/uri")
+            .and_then(|v| v.as_str());
+        if !source.is_some_and(|uri| matches_source(subscription, region, image_ref, uri)) {
+            return Err(CloudError::ImageUploadFailed {
+                message: format!("gallery version '{}:{}' has no matching VHD source for '{image_ref}'. Choose a distinct image reference", names.image_definition, names.image_version),
+            });
+        }
+        let id = version["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CloudError::ImageUploadFailed {
+                message: "gallery image version has no resource ID".into(),
+            })?;
+        if !require_ready || version["provisioningState"] == "Succeeded" {
+            return Ok(Some(crate::ResourceUpdates {
+                image: Some(id.to_owned()),
+                gallery_rg: Some(names.gallery_rg),
+                gallery: Some(names.gallery),
+                image_definition: Some(names.image_definition),
+                image_version: Some(names.image_version),
+                ..Default::default()
+            }));
+        }
+        if waited || version["provisioningState"].as_str().is_none() {
+            return Err(CloudError::ImageUploadFailed {
+                message: format!("gallery version for '{image_ref}' is not ready"),
+            });
+        }
+        wait_for_image_version_succeeded(
+            subscription,
+            &names.gallery_rg,
+            &names.gallery,
+            &names.image_definition,
+            &names.image_version,
+            runner,
         )
         .await?;
-
-    Ok(output.stdout.trim().to_string())
-}
-
-/// Check if an image version exists.
-pub async fn check_image_version_exists(
-    subscription: &str,
-    rg: &str,
-    gallery: &str,
-    definition: &str,
-    version: &str,
-    runner: &dyn CommandRunner,
-) -> Result<bool, CloudError> {
-    match runner
-        .run_capture(
-            "az",
-            &[
-                "sig",
-                "image-version",
-                "show",
-                "--subscription",
-                subscription,
-                "--resource-group",
-                rg,
-                "--gallery-name",
-                gallery,
-                "--gallery-image-definition",
-                definition,
-                "--gallery-image-version",
-                version,
-            ],
-        )
-        .await
-    {
-        Ok(_) => Ok(true),
-        Err(CloudError::CommandFailed { .. }) => Ok(false),
-        Err(e) => Err(e),
+        // Read identity and readiness together again after waiting.
+        waited = true;
     }
 }
-
 /// Delete an image version.
-pub async fn delete_image_version(
+pub(crate) async fn delete_image_version(
     subscription: &str,
     rg: &str,
     gallery: &str,
@@ -638,9 +742,7 @@ pub async fn delete_image_version(
             wait_for_image_version_deleted(subscription, rg, gallery, definition, version, runner)
                 .await
         }
-        Err(CloudError::CommandFailed { stderr, .. })
-            if stderr.contains("not found") || stderr.contains("NotFound") =>
-        {
+        Err(e) if missing_gallery_resource(&e) => {
             tracing::debug!("image version already deleted");
             Ok(())
         }
@@ -685,9 +787,7 @@ async fn wait_for_image_version_deleted(
             .await
         {
             Ok(_) => sleep(Duration::from_secs(10)).await,
-            Err(CloudError::CommandFailed { stderr, .. })
-                if stderr.contains("not found") || stderr.contains("NotFound") =>
-            {
+            Err(e) if missing_gallery_resource(&e) => {
                 return Ok(());
             }
             Err(e) => {
@@ -703,167 +803,4 @@ async fn wait_for_image_version_deleted(
         resource: format!("image-version/{definition}:{version}"),
         message: "timed out waiting for image version deletion".to_string(),
     })
-}
-
-pub async fn delete_image_definition(
-    subscription: &str,
-    rg: &str,
-    gallery: &str,
-    definition: &str,
-    runner: &dyn CommandRunner,
-) -> Result<(), CloudError> {
-    match runner
-        .run_capture(
-            "az",
-            &[
-                "sig",
-                "image-definition",
-                "delete",
-                "--subscription",
-                subscription,
-                "--resource-group",
-                rg,
-                "--gallery-name",
-                gallery,
-                "--gallery-image-definition",
-                definition,
-            ],
-        )
-        .await
-    {
-        Ok(_) => {
-            wait_for_image_definition_deleted(subscription, rg, gallery, definition, runner).await
-        }
-        Err(CloudError::CommandFailed { stderr, .. })
-            if stderr.contains("not found") || stderr.contains("NotFound") =>
-        {
-            tracing::debug!("image definition already deleted");
-            Ok(())
-        }
-        Err(e) => Err(CloudError::DestroyFailed {
-            resource: format!("image-definition/{definition}"),
-            message: e.to_string(),
-        }),
-    }
-}
-
-async fn wait_for_image_definition_deleted(
-    subscription: &str,
-    rg: &str,
-    gallery: &str,
-    definition: &str,
-    runner: &dyn CommandRunner,
-) -> Result<(), CloudError> {
-    use tokio::time::{sleep, Duration};
-
-    let max_attempts = 90; // 90 × 10s = 15 minutes
-    for _ in 0..max_attempts {
-        match runner
-            .run_capture(
-                "az",
-                &[
-                    "sig",
-                    "image-definition",
-                    "show",
-                    "--subscription",
-                    subscription,
-                    "--resource-group",
-                    rg,
-                    "--gallery-name",
-                    gallery,
-                    "--gallery-image-definition",
-                    definition,
-                ],
-            )
-            .await
-        {
-            Ok(_) => sleep(Duration::from_secs(10)).await,
-            Err(CloudError::CommandFailed { stderr, .. })
-                if stderr.contains("not found") || stderr.contains("NotFound") =>
-            {
-                return Ok(());
-            }
-            Err(e) => {
-                return Err(CloudError::DestroyFailed {
-                    resource: format!("image-definition/{definition}"),
-                    message: e.to_string(),
-                });
-            }
-        }
-    }
-
-    Err(CloudError::DestroyFailed {
-        resource: format!("image-definition/{definition}"),
-        message: "timed out waiting for image definition deletion".to_string(),
-    })
-}
-
-/// Get the resource ID of a storage account.
-pub async fn get_storage_account_id(
-    subscription: &str,
-    account: &str,
-    rg: &str,
-    runner: &dyn CommandRunner,
-) -> Result<String, CloudError> {
-    let output = runner
-        .run_capture(
-            "az",
-            &[
-                "storage",
-                "account",
-                "show",
-                "--subscription",
-                subscription,
-                "--name",
-                account,
-                "--resource-group",
-                rg,
-                "--query",
-                "id",
-                "-o",
-                "tsv",
-            ],
-        )
-        .await?;
-
-    Ok(output.stdout.trim().to_string())
-}
-
-/// Delete a storage account.
-pub async fn delete_storage_account(
-    subscription: &str,
-    rg: &str,
-    name: &str,
-    runner: &dyn CommandRunner,
-) -> Result<(), CloudError> {
-    match runner
-        .run_capture(
-            "az",
-            &[
-                "storage",
-                "account",
-                "delete",
-                "--subscription",
-                subscription,
-                "--name",
-                name,
-                "--resource-group",
-                rg,
-                "--yes",
-            ],
-        )
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(CloudError::CommandFailed { stderr, .. })
-            if stderr.contains("not found") || stderr.contains("NotFound") =>
-        {
-            tracing::debug!("storage account '{name}' already deleted");
-            Ok(())
-        }
-        Err(e) => Err(CloudError::DestroyFailed {
-            resource: format!("storage-account/{name}"),
-            message: e.to_string(),
-        }),
-    }
 }

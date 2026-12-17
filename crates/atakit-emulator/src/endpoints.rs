@@ -25,6 +25,9 @@ pub struct EndpointInfo {
     pub environment_id: String,
     #[serde(default)]
     pub registration: RegistrationMode,
+    /// Actual Anvil hardfork. Local and older runtimes omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardfork: Option<String>,
     #[serde(default)]
     pub upstream_rpc_url: String,
     #[serde(default)]
@@ -123,7 +126,7 @@ impl EndpointInfo {
         } else {
             redact_origin(&self.rpc_url)
         };
-        json!({
+        let mut status = json!({
             "environment_id": self.environment_id,
             "registration": self.registration,
             "upstream_rpc_url": upstream,
@@ -136,7 +139,11 @@ impl EndpointInfo {
             "base_image_registry": self.base_image_registry,
             "state": self.state,
             "workloads": workloads,
-        })
+        });
+        if let Some(name) = &self.hardfork {
+            status["hardfork"] = json!(name);
+        }
+        status
     }
 }
 
@@ -209,6 +216,7 @@ mod tests {
         let info = EndpointInfo {
             environment_id: "e1".into(),
             registration: RegistrationMode::Off,
+            hardfork: None,
             upstream_rpc_url: "https://rpc.example.com/v2/secret-key".into(),
             anchor_number: 0,
             anchor_hash: String::new(),
@@ -240,6 +248,11 @@ mod tests {
             )]),
         };
         let public = info.public_status_value();
+        assert!(public.get("hardfork").is_none());
+        let mut chain = info.clone();
+        chain.registration = RegistrationMode::Required;
+        chain.hardfork = Some("bpo2".into());
+        assert_eq!(chain.public_status_value()["hardfork"], "bpo2");
         let text = public.to_string();
         assert!(!text.contains("super-secret"));
         assert!(!text.contains("secret-key"));

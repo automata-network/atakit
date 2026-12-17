@@ -13,10 +13,11 @@ use atakit_attestation::{IntelTdxQuoteCollateralIdentity, TrustAnchors, TrustedS
 use crate::chain::{AttestationClient, AttestationClientConfig};
 use crate::collateral::intel_tdx::IntelTdxDcapCollateralConfig;
 use crate::error::PortalVerificationError;
-use crate::pack::collateral::{collateral_trust_inputs_from_all, CollateralTrustInputs};
+use crate::pack::collateral::{merge_collateral_pack, CollateralTrustInputs};
 use crate::pack::read::TrustPack;
 use crate::pack::{now_unix, TrustPackError, TrustPackKind};
 use crate::trust::files::TlsVerificationTrust;
+use crate::trust::request::CollateralRequest;
 use crate::trust::requirements::RequiredTrustInput;
 
 /// The single authority for one verification.
@@ -53,9 +54,24 @@ impl TrustSource {
         match self {
             Self::Chain(_) => Vec::new(),
             Self::Explicit(source) => source.amd_snp_crls().to_vec(),
+            // An empty list tells the AMD resolver to fetch the current CRL.
+            Self::Packs(source) if source.collateral_policy == PackCollateralPolicy::Online => {
+                Vec::new()
+            }
             Self::Packs(source) => source.amd_snp_crls().to_vec(),
         }
     }
+}
+
+/// How to obtain AMD revocation lists and Intel TDX collateral for this verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackCollateralPolicy {
+    /// Use packed data when available, as in the CLI.
+    PreferPacked,
+    /// Require a vendor lookup, even when the packs contain a snapshot.
+    Online,
+    /// Verify a supplied session bundle using only its evidence and packs.
+    Offline,
 }
 
 /// Trust-pack mode: the configured packs' publishers are the authority.
@@ -71,11 +87,13 @@ impl TrustSource {
 pub struct PackTrustSource {
     inner: std::sync::Arc<PackTrustSourceInner>,
     tdx_dcap_collateral: IntelTdxDcapCollateralConfig,
+    pub(crate) collateral_policy: PackCollateralPolicy,
 }
 
 #[derive(Debug)]
 struct PackTrustSourceInner {
     collateral: CollateralTrustInputs,
+    contributions: Vec<PackContributions>,
     collateral_packs: Vec<TrustPack>,
     workload_packs: Vec<TrustPack>,
     /// Packed Intel TDX DCAP collateral, indexed by the identity its own
@@ -89,6 +107,67 @@ struct PackTrustSourceInner {
     /// construction failure, and leaves the verification-time question as a
     /// map lookup with only two answers.
     tdx_dcap_by_identity: std::collections::HashMap<IntelTdxQuoteCollateralIdentity, PackedEntry>,
+}
+
+// Each merge only appends anchors. Keep their ranges in submission order
+// without copying certificates or parsing a signed archive a second time.
+#[derive(Debug, Clone)]
+struct PackContributions {
+    gcp: std::ops::Range<usize>,
+    aws: std::ops::Range<usize>,
+    amd: std::ops::Range<usize>,
+    policies: std::ops::Range<usize>,
+    azure: bool,
+    aws_limits: bool,
+}
+
+impl PackContributions {
+    fn merge(inputs: &mut CollateralTrustInputs, pack: &TrustPack) -> Result<Self, TrustPackError> {
+        let a = &inputs.trust_anchors;
+        let (gcp, aws, amd) = (
+            a.gcp_roots.len(),
+            a.aws_nitro_roots.len(),
+            a.amd_ark_roots.len(),
+        );
+        let policies = a.amd_snp_security_policies.len();
+        let azure = a.azure_maa_keys.len();
+        let limits = a.aws_document_maximum_age_seconds;
+        merge_collateral_pack(inputs, pack)?;
+        let a = &inputs.trust_anchors;
+        Ok(Self {
+            gcp: gcp..a.gcp_roots.len(),
+            aws: aws..a.aws_nitro_roots.len(),
+            amd: amd..a.amd_ark_roots.len(),
+            policies: policies..a.amd_snp_security_policies.len(),
+            azure: azure != a.azure_maa_keys.len(),
+            aws_limits: limits != a.aws_document_maximum_age_seconds,
+        })
+    }
+
+    fn supplies(&self, input: RequiredTrustInput, r: &CollateralRequest, a: &TrustAnchors) -> bool {
+        let matches_root = |roots: &[Vec<u8>], root: &Option<Vec<u8>>| {
+            root.as_ref()
+                .map_or(!roots.is_empty(), |der| roots.contains(der))
+        };
+        match input {
+            RequiredTrustInput::GcpAkRoot => {
+                matches_root(&a.gcp_roots[self.gcp.clone()], &r.gcp_ak_root)
+            }
+            RequiredTrustInput::AwsNitroRoot => {
+                matches_root(&a.aws_nitro_roots[self.aws.clone()], &r.aws_nitro_root)
+            }
+            RequiredTrustInput::AmdArkRoot => {
+                matches_root(&a.amd_ark_roots[self.amd.clone()], &r.amd_ark)
+            }
+            RequiredTrustInput::AmdSnpSecurityPolicy => a.amd_snp_security_policies
+                [self.policies.clone()]
+            .iter()
+            .any(|p| r.amd_snp_cpuid.is_none_or(|id| p.cpuid == id)),
+            // The token signature selects among these candidates later.
+            RequiredTrustInput::AzureMaaSigningCertificate => self.azure,
+            RequiredTrustInput::AwsDocumentLimits => self.aws_limits,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -118,7 +197,11 @@ impl PackTrustSource {
                 .into());
             }
         }
-        let collateral = collateral_trust_inputs_from_all(&collateral_packs)?;
+        let mut collateral = CollateralTrustInputs::default();
+        let contributions = collateral_packs
+            .iter()
+            .map(|pack| PackContributions::merge(&mut collateral, pack))
+            .collect::<Result<_, _>>()?;
 
         // Index and validate every packed Intel TDX selector now. A malformed
         // selector or two entries claiming one identity are configuration
@@ -152,12 +235,19 @@ impl PackTrustSource {
         Ok(Self {
             inner: std::sync::Arc::new(PackTrustSourceInner {
                 collateral,
+                contributions,
                 collateral_packs,
                 workload_packs,
                 tdx_dcap_by_identity,
             }),
             tdx_dcap_collateral,
+            collateral_policy: PackCollateralPolicy::PreferPacked,
         })
+    }
+
+    pub fn with_collateral_policy(mut self, policy: PackCollateralPolicy) -> Self {
+        self.collateral_policy = policy;
+        self
     }
 
     pub(crate) fn anchors(&self) -> &TrustAnchors {
@@ -198,13 +288,9 @@ impl PackTrustSource {
 
     /// Select the packed Intel TDX DCAP collateral covering this quote.
     ///
-    /// Three outcomes, and the difference between the last two is the
-    /// no-fallback rule. `Ok(Some)` is a covered quote. `Err` is an entry that
-    /// claims this quote's identity but cannot be used — fatal, and explicitly
-    /// not a reason to fetch, because fetching past a broken pinned entry would
-    /// make pinning advisory. `Ok(None)` is a genuine miss, where the pack
-    /// simply does not cover that hardware, and only then may the caller reach
-    /// a configured HTTP or Automata on-chain PCCS collateral source.
+    /// A malformed matching entry is always an error. Otherwise, the CLI
+    /// fetches on a miss, online verification fetches on both a hit and a
+    /// miss, and offline verification requires a hit.
     pub(crate) fn select_tdx_dcap_collateral(
         &self,
         quote: &[u8],
@@ -286,29 +372,21 @@ impl PackTrustSource {
         platforms
     }
 
-    /// Which packs supplied the collateral inputs.
-    ///
-    /// Uniform within a run by construction, which is the point of an
-    /// exclusive mode. It stays worth reporting because `Vendor` can appear
-    /// beside it when self-authenticating collateral was fetched rather than
-    /// packed.
-    pub(crate) fn provenance(&self) -> TrustInputSource {
-        TrustInputSource::Pack {
-            issuers: self
-                .inner
-                .collateral
-                .issuers
-                .iter()
-                .map(|provenance| provenance.issuer.clone())
-                .collect(),
-            digests: self
-                .inner
-                .collateral
-                .issuers
-                .iter()
-                .map(|provenance| provenance.digest.clone())
-                .collect(),
-        }
+    pub(crate) fn provenance_for(
+        &self,
+        input: RequiredTrustInput,
+        request: &CollateralRequest,
+    ) -> Option<TrustInputSource> {
+        let (issuers, digests): (Vec<_>, Vec<_>) = self
+            .inner
+            .collateral
+            .issuers
+            .iter()
+            .zip(&self.inner.contributions)
+            .filter(|(_, claims)| claims.supplies(input, request, self.anchors()))
+            .map(|(p, _)| (p.issuer.clone(), p.digest.clone()))
+            .unzip();
+        (!digests.is_empty()).then_some(TrustInputSource::Pack { issuers, digests })
     }
 }
 

@@ -1,5 +1,9 @@
 //! Process ownership and snapshot boundary for the emulator's secondary Anvil.
-use crate::rpc::{quantity, string, LocalRpc, ReadRpc};
+use crate::{
+    config::LaunchConfig,
+    hardfork,
+    rpc::{quantity, string, LocalRpc, ReadRpc},
+};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -60,13 +64,30 @@ pub struct ForkOptions {
     pub upstream_url: String,
     pub block_number: Option<u64>,
     pub port: u16,
+    pub hardfork: String,
     pub log_path: PathBuf,
     /// Opaque anvil_dumpState output from a matching emulator checkpoint.
     pub load_state: Option<String>,
 }
+
+impl ForkOptions {
+    pub fn from_launch(launch: &LaunchConfig, log_path: PathBuf) -> Self {
+        Self {
+            upstream_url: launch.fork_url.clone(),
+            block_number: launch.fork_block,
+            port: launch.anvil_port,
+            hardfork: launch.hardfork.clone(),
+            log_path,
+            load_state: None,
+        }
+    }
+}
+
 pub struct AnvilFork {
     pub rpc: LocalRpc,
     pub snapshot: ForkSnapshot,
+    /// Concrete fork reported by the owned Anvil, never the auto request.
+    pub hardfork: String,
     child: Child,
     /// Private 0700 directory hosting the child Anvil's IPC socket for S7 identity binding.
     _ipc_dir: PrivateTempDir,
@@ -94,7 +115,10 @@ async fn read_ipc_instance_id(ipc_path: &Path) -> Option<String> {
 
 impl AnvilFork {
     pub async fn spawn(options: ForkOptions) -> Result<Self> {
-        let port_guard = TcpListener::bind(("127.0.0.1", options.port))
+        hardfork::validate_request(&options.hardfork)?;
+        let mut requested = (!options.hardfork.eq_ignore_ascii_case(hardfork::AUTO))
+            .then_some(options.hardfork.as_str());
+        let mut port_guard = TcpListener::bind(("127.0.0.1", options.port))
             .context("internal Anvil port unavailable")?;
         let upstream = ReadRpc::new(&options.upstream_url)?;
         let version = string(upstream.request("web3_clientVersion", json!([])).await.with_context(|| format!(
@@ -124,6 +148,47 @@ impl AnvilFork {
             )
             .context("Anvil instance identity unavailable; update Anvil")?,
         };
+        // Pin the anchor across the single permitted retry. Never fall back on
+        // RPC failures, ownership errors, or an explicitly selected fork.
+        loop {
+            let mut fork =
+                Self::start_child(&options, snapshot.clone(), port_guard, requested).await?;
+            if let Some(expected) = requested {
+                if !fork.hardfork.eq_ignore_ascii_case(expected) {
+                    fork.stop().await?;
+                    bail!(
+                        "Anvil selected '{}' instead of requested hardfork '{expected}'",
+                        fork.hardfork
+                    );
+                }
+            }
+            if hardfork::compatible(&fork.rpc, &fork.hardfork).await? {
+                if let Some(state) = &options.load_state {
+                    fork.restore(state).await?;
+                }
+                fork.check_upstream().await?;
+                return Ok(fork);
+            }
+            fork.stop().await?;
+            if requested.is_some() {
+                bail!("Anvil hardfork '{}' does not satisfy the Osaka minimum with P-256 support. Update Anvil or choose a compatible fork.", fork.hardfork);
+            }
+            eprintln!(
+                "Anvil default '{}' lacks Osaka P-256 support, retrying with Osaka",
+                fork.hardfork
+            );
+            requested = Some(hardfork::MINIMUM);
+            port_guard = TcpListener::bind(("127.0.0.1", options.port))
+                .context("internal Anvil port unavailable on Osaka retry")?;
+        }
+    }
+
+    async fn start_child(
+        options: &ForkOptions,
+        snapshot: ForkSnapshot,
+        port_guard: TcpListener,
+        hardfork: Option<&str>,
+    ) -> Result<Self> {
         if let Some(parent) = options.log_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -152,19 +217,18 @@ impl AnvilFork {
             "--fork-block-number",
             &snapshot.block_number.to_string(),
             "--chain-id",
-            &chain_id.to_string(),
-            // Hoodi registries use the real EIP-7951 P-256 precompile at 0x100.
-            // Anvil's implicit fork default can remain Prague even on a newer upstream.
-            "--hardfork",
-            "osaka",
+            &snapshot.chain_id.to_string(),
             "--preserve-historical-states",
             "--no-rate-limit",
             "--quiet",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log.try_clone()?))
-        .stderr(Stdio::from(log))
-        .kill_on_drop(true);
+        ]);
+        if let Some(name) = hardfork {
+            cmd.args(["--hardfork", name]);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log))
+            .kill_on_drop(true);
         drop(port_guard);
         let mut child = cmd
             .spawn()
@@ -175,7 +239,8 @@ impl AnvilFork {
             loop {
                 if let Some(status) = child.try_wait()? {
                     bail!(
-                        "internal Anvil exited {status}; see {}",
+                        "internal Anvil exited {status} with hardfork '{}'. Check Anvil support (minimum Osaka) and see {}",
+                        hardfork.unwrap_or(hardfork::AUTO),
                         options.log_path.display()
                     );
                 }
@@ -188,7 +253,7 @@ impl AnvilFork {
                     }
                 }
                 if let Some(expected_id) = child_instance_id.as_deref() {
-                    if rpc.reads().chain_id().await.ok() == Some(chain_id) {
+                    if rpc.reads().chain_id().await.ok() == Some(snapshot.chain_id) {
                         if let Some(status) = child.try_wait()? {
                             bail!(
                                 "internal Anvil exited {status} while another node answered on port {}; see {}",
@@ -210,19 +275,14 @@ impl AnvilFork {
         .await
         .context("internal Anvil startup timed out")?;
         ready?;
-        if let Some(state) = options.load_state {
-            if rpc.request("anvil_loadState", json!([state])).await? != true {
-                bail!("internal Anvil rejected checkpoint state");
-            }
-        }
-        let fork = Self {
+        let hardfork = hardfork::active(&rpc).await?;
+        Ok(Self {
             rpc,
             snapshot,
+            hardfork,
             child,
             _ipc_dir: ipc_dir,
-        };
-        fork.check_upstream().await?;
-        Ok(fork)
+        })
     }
     pub fn is_running(&mut self) -> Result<bool> {
         Ok(self.child.try_wait()?.is_none())
@@ -232,6 +292,26 @@ impl AnvilFork {
     }
     pub async fn dump(&self) -> Result<String> {
         string(self.rpc.request("anvil_dumpState", json!([])).await?)
+    }
+    pub(crate) async fn restore(&self, state: &str) -> Result<()> {
+        // State dumps are opaque and may be incompatible across Anvil releases.
+        // Never discard a checkpoint or retry it on a different fork.
+        let message = || {
+            format!(
+                "Cannot restore Anvil state on hardfork '{}'. Retry with the Anvil version \
+                 that wrote the checkpoint or use a fresh --runtime-dir.",
+                self.hardfork
+            )
+        };
+        let restored = self
+            .rpc
+            .request("anvil_loadState", json!([state]))
+            .await
+            .with_context(message)?;
+        if restored != true {
+            bail!("{}", message());
+        }
+        Ok(())
     }
     pub async fn stop(&mut self) -> Result<()> {
         if self.child.try_wait()?.is_none() {

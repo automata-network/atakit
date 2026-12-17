@@ -4,6 +4,11 @@ use crate::{
     CloudError, CloudProviderConfig, CloudTarget, CommandRunner,
 };
 use serde_json::Value;
+use std::time::Duration;
+
+// Azure CLI enumerates the regional catalog even with --size. A successful
+// East US lookup took 400 seconds. Keep this longer wait specific to list-skus.
+pub(crate) const SKU_QUERY_TIMEOUT: Duration = Duration::from_secs(600);
 
 fn error(message: impl Into<String>) -> CloudError {
     CloudError::Config {
@@ -80,7 +85,7 @@ pub(crate) async fn catalog(
         .as_deref()
         .ok_or_else(|| error("Azure subscription is required"))?;
     let output = tokio::time::timeout(
-        std::time::Duration::from_secs(120),
+        SKU_QUERY_TIMEOUT,
         runner.run_capture(
             "az",
             &[

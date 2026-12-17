@@ -611,7 +611,9 @@ For deployment-management verification with `registration = "off"`, atakit
 hashes and inspects the saved `.atawl`, requires its archive hash, name, and
 version to match deployment state, and supplies its calculated SHA-256 and
 SHA-384 PCR23 values and manifest attribute requirements. This applies even
-when the base image is verified through a chain or trust pack. It MUST NOT
+when the base image is verified through a chain or trust pack. When using
+trust packs, atakit MUST also check the saved workload against the signed
+workload policy for the TLS-selected base image. It MUST NOT
 read `WorkloadRegistry` for this workload, and MUST require a local-bound
 session. Missing or modified archives fail verification; manual workload PCR
 overrides are rejected in this mode. Base-image verification and platform

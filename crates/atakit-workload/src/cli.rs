@@ -69,8 +69,6 @@ pub struct WorkloadDiskUnlockArgs {
     pub passphrase_fd: Option<u32>,
     #[command(flatten)]
     pub verification: atakit_cloud::cli::SessionVerificationArgs,
-    #[command(flatten)]
-    pub trust_pack: atakit_cloud::cli::TrustPackArgs,
 }
 
 /// Arguments for `workload create`.
@@ -376,7 +374,7 @@ pub struct InitArgs {
     #[arg(long, value_name = "PATH")]
     pub pcr_policy: Option<PathBuf>,
 
-    /// Owner key name override (references [keys.<name>])
+    /// Provisioned es256k owner key for initialization, even with registration off (references [keys.<name>])
     #[arg(long)]
     pub owner_key: Option<String>,
 
@@ -426,7 +424,7 @@ pub struct InitArgs {
     pub disk_passphrase_fd: Vec<String>,
 
     /// Optional expected base-image assertion for portal TLS attestation.
-    #[arg(long, value_name = "NAME:VERSION")]
+    #[arg(long, value_name = "PUBLISHER/NAME:VERSION")]
     pub base_image: Option<String>,
 
     /// Explicit signed measurement pack for offline portal TLS verification.

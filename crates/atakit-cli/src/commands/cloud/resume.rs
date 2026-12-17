@@ -197,7 +197,7 @@ async fn resume_locked(target: &str, instance: &str, env: &Env, config: &Config)
     let init_port = state.portal_ports.init;
     eprintln!("Verify portal TLS for {target}/{instance}...");
     init::wait_for_portal(&host, status_port, init::PORTAL_READINESS_TIMEOUT_SECONDS).await?;
-    let workload_attributes = resume_workload_attributes(
+    let workload = resume_workload(
         record.phase,
         Path::new(&inputs.archive_path),
         inputs.archive_sha256,
@@ -212,10 +212,15 @@ async fn resume_locked(target: &str, instance: &str, env: &Env, config: &Config)
         super::session_access::PortalTlsOptions {
             report: Some(&report_path),
             gcp_sev: super::session_access::saved_gcp_sev_instance(&state)?,
-            attributes: workload_attributes,
+            attributes: workload
+                .as_ref()
+                .map(|w| w.manifest.config.attributes.clone()),
         },
     )
     .await?;
+    if let Some(archive) = workload.as_ref() {
+        super::trust_pack::check_workload_policy(&verified, archive)?;
+    }
     if record.phase == InitializationPhase::Prepared && record.tls_sha256.is_none() {
         resume::record_prepared_certificate(
             &mut state,
@@ -286,11 +291,11 @@ async fn resume_locked(target: &str, instance: &str, env: &Env, config: &Config)
 
 /// Only Prepared can upload /init. Observation of a previously sent request
 /// can continue after the operator has removed the local archive.
-fn resume_workload_attributes(
+fn resume_workload(
     phase: InitializationPhase,
     archive: &Path,
     expected: [u8; 32],
-) -> Result<Option<atakit_core::tee_attributes::AttributeRequirements>> {
+) -> Result<Option<atakit_workload::InspectResult>> {
     if phase != InitializationPhase::Prepared {
         return Ok(None);
     }
@@ -299,7 +304,7 @@ fn resume_workload_attributes(
         digest == expected,
         "workload archive differs from saved initialization"
     );
-    Ok(Some(inspected.manifest.config.attributes))
+    Ok(Some(inspected))
 }
 
 async fn submit(

@@ -398,9 +398,26 @@ pub fn render_workload_plans(
 
     for plan in plans {
         let workload = &plan.workload_name;
+        let runtime = crate::plan::runtime_hash(runtime_dir);
+        for (name, dir) in &plan.shared_dirs {
+            let id = crate::plan::shared_volume(&runtime, workload, name, dir.size);
+            volumes.insert(
+                id.clone(),
+                json!({"name":id,"driver":"local","driver_opts":{
+                    "type":"tmpfs","device":"tmpfs","o":crate::plan::shared_volume_options(dir.size)
+                }}),
+            );
+        }
+        if plan.baby_bridge && use_host_network {
+            bail!("baby network 'workload' requires a Compose bridge, unavailable with host networking");
+        }
         let network_name = (!use_host_network).then(|| {
             let net = format!("{workload}-net");
-            networks.insert(net.clone(), json!({"driver": "bridge"}));
+            let mut network = json!({"driver": "bridge"});
+            if plan.baby_bridge {
+                network["name"] = json!(crate::plan::workload_bridge(&runtime, workload));
+            }
+            networks.insert(net.clone(), network);
             net
         });
         let main_original_name = plan
@@ -429,6 +446,8 @@ pub fn render_workload_plans(
 
             // Portal runtime parity controls.
             service.insert("read_only".into(), json!(true));
+            service.insert("shm_size".into(), json!(svc.shm_size));
+            service.insert("ipc".into(), json!("private"));
             service.insert("pids_limit".into(), json!(DEFAULT_PIDS_LIMIT));
             service.insert(
                 "ulimits".into(),
@@ -509,6 +528,16 @@ pub fn render_workload_plans(
                 crate::runtime::private_dir(&storage_root)?;
                 let canonical_storage_root = std::fs::canonicalize(&storage_root)?;
                 for mount in &svc.storage_mounts {
+                    if let Some(name) = &mount.shared_dir {
+                        let dir = plan
+                            .shared_dirs
+                            .get(name)
+                            .context("undeclared shared-dir")?;
+                        let id = crate::plan::shared_volume(&runtime, workload, name, dir.size);
+                        mounts.push(json!({"type":"volume","source":id,"target":mount.target,
+                            "read_only":mount.access.read_only(),"volume":{"nocopy":true}}));
+                        continue;
+                    }
                     let rel = mount.source.strip_prefix(&storage_root).with_context(|| {
                         format!(
                             "storage mount `{}` escapes workload storage root",

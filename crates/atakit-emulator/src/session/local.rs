@@ -334,7 +334,7 @@ mod tests {
         let toml_path = dir.path().join("atakit-workload.toml");
         std::fs::write(
             &toml_path,
-            "format = 17\n[workload]\nname = \"app\"\nversion = \"v1\"\nbase-image-mode = \"any\"\ngpu = false\nimage = { build = \".\" }\n",
+            "format = 18\n[workload]\nname = \"app\"\nversion = \"v1\"\nbase-image-mode = \"any\"\ngpu = false\nimage = { build = \".\" }\n",
         )
         .unwrap();
         let wl = ResolvedWorkload {
@@ -376,8 +376,8 @@ mod tests {
         let archive_dir = dir.path().join("archive");
         std::fs::create_dir_all(&archive_dir).unwrap();
         let publisher = "0x1111111111111111111111111111111111111111111111111111111111111111";
-        let cfg: atakit_workload::config::WorkloadConfig = toml::from_str(
-            "format = 17\n[workload]\nname = \"frozen-app\"\nversion = \"1.0.0\"\nbase-image-mode = \"any\"\ngpu = false\natakit-portal = true\nimage = { build = \".\" }\n",
+        let cfg: atakit_workload::config::WorkloadConfig = atakit_workload::config::WorkloadConfig::load_from_str(
+            "format = 18\n[workload]\nname = \"frozen-app\"\nversion = \"1.0.0\"\nbase-image-mode = \"any\"\ngpu = false\natakit-portal = true\nimage = { build = \".\" }\n",
         )
         .unwrap();
         let manifest = atakit_workload::manifest::build_manifest(

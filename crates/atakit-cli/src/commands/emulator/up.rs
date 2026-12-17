@@ -13,6 +13,7 @@ use atakit_emulator::{
     cli::UpArgs,
     config::{default_runtime_dir, resolve_up_with_default_runtime, LaunchConfig},
     endpoints::RegistrationMode,
+    hardfork,
     lock::try_lock_exclusive,
     runtime::{self, LaunchSecrets, PreparedLaunch},
 };
@@ -234,11 +235,9 @@ async fn infer_cloud_target(launch: &LaunchConfig, config: &Config) -> Result<La
         .local_addr()?
         .port();
     let mut fork = AnvilFork::spawn(ForkOptions {
-        upstream_url: launch.fork_url.clone(),
-        block_number: launch.fork_block,
         port,
-        log_path: temporary.path().join("anvil.log"),
-        load_state: None,
+        hardfork: atakit_emulator::checkpoint::probe_hardfork(launch)?,
+        ..ForkOptions::from_launch(launch, temporary.path().join("anvil.log"))
     })
     .await
     .context("cannot inspect target compatibility on a temporary local fork")?;
@@ -299,7 +298,9 @@ async fn infer_cloud_target(launch: &LaunchConfig, config: &Config) -> Result<La
     }
     .await;
     fork.stop().await?;
-    result
+    let mut selected = result?;
+    selected.hardfork = fork.hardfork;
+    Ok(selected)
 }
 
 pub(crate) fn session_owner_name<'a>(
@@ -323,6 +324,9 @@ pub async fn run_up(args: UpArgs, env: &Env, config: &Config) -> Result<()> {
     let mut launch = resolve_up_with_default_runtime(&args, &cwd, Some(&default_dir))?;
     let registration = resolve_registration_mode(&launch, &config.cloud);
     launch.registration = Some(registration);
+    if registration == RegistrationMode::Required {
+        hardfork::validate_request(&launch.hardfork)?;
+    }
 
     // Only infer a cloud target via Anvil in chain-bound mode.
     if registration == RegistrationMode::Required
@@ -463,6 +467,19 @@ pub async fn run_up(args: UpArgs, env: &Env, config: &Config) -> Result<()> {
         let mut next = prepared.clone();
         old.launch.foreground = false;
         next.launch.foreground = false;
+        if registration == RegistrationMode::Off && old.registration == registration {
+            // Local sessions have no Anvil. Ignore its options only for this comparison.
+            next.launch.hardfork.clone_from(&old.launch.hardfork);
+            next.launch.fork_url.clone_from(&old.launch.fork_url);
+            next.launch.fork_block = old.launch.fork_block;
+            next.launch.anvil_port = old.launch.anvil_port;
+        } else if registration == RegistrationMode::Required && old.registration == registration {
+            if let Some(active) = &existing.hardfork {
+                old.launch.hardfork.clone_from(active);
+            }
+            next.launch.hardfork = hardfork::pinned(&next.launch.hardfork, &old.launch.hardfork)?;
+            old.launch.hardfork.make_ascii_lowercase();
+        }
         if serde_json::to_value(old)? != serde_json::to_value(next)? {
             bail!("running environment has a different launch description; stop it first");
         }
@@ -578,7 +595,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("atakit-workload.toml"),
-            "format = 17\n[workload]\nname = \"signer\"\nversion = \"1\"\nbase-image-mode = \"locked\"\ngpu = false\nimage = { build = \".\" }\n",
+            "format = 18\n[workload]\nname = \"signer\"\nversion = \"1\"\nbase-image-mode = \"locked\"\ngpu = false\nimage = { build = \".\" }\n",
         )
         .unwrap();
         let cli = atakit_emulator::cli::EmulatorCli::try_parse_from(

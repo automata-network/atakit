@@ -24,6 +24,9 @@ async fn raw(url: &str, method: &str, params: Value) -> Result<Value> {
     Ok(v["result"].clone())
 }
 async fn upstream() -> Result<(Child, String)> {
+    upstream_with_args(&[]).await
+}
+async fn upstream_with_args(extra: &[&str]) -> Result<(Child, String)> {
     let port = port();
     let child = Command::new("anvil")
         .args([
@@ -36,6 +39,7 @@ async fn upstream() -> Result<(Child, String)> {
             "--preserve-historical-states",
             "--quiet",
         ])
+        .args(extra)
         .kill_on_drop(true)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -80,6 +84,7 @@ async fn nested_fork_executes_inherited_code_and_keeps_upstream_unchanged() -> R
     raw(&url, "evm_mine", json!([])).await?;
     let temp = tempfile::tempdir()?;
     let mut b = AnvilFork::spawn(ForkOptions {
+        hardfork: "osaka".into(),
         upstream_url: url.clone(),
         block_number: None,
         port: port(),
@@ -93,6 +98,25 @@ async fn nested_fork_executes_inherited_code_and_keeps_upstream_unchanged() -> R
         .request("anvil_setStorageAt", json!([ACCOUNT, SLOT, word(9)]))
         .await?;
     assert_eq!(b.rpc.call(ACCOUNT, "0x").await?, word(9));
+    // The inherited code costs about 23k gas. Anvil should also handle a 24k block.
+    b.rpc
+        .request("evm_setBlockGasLimit", json!(["0x5dc0"]))
+        .await?;
+    b.rpc.request("evm_mine", json!([])).await?;
+    let accounts = b.rpc.request("eth_accounts", json!([])).await?;
+    let from = accounts[0].as_str().context("funded Anvil account")?;
+    let receipt = b.rpc.send(from, Some(ACCOUNT), "0x").await?;
+    let tx = b
+        .rpc
+        .request(
+            "eth_getTransactionByHash",
+            json!([receipt["transactionHash"]]),
+        )
+        .await?;
+    let used = rpc::quantity(&receipt["gasUsed"])?;
+    let limit = rpc::quantity(&tx["gas"])?;
+    assert!((21_001..=24_000).contains(&used));
+    assert!((used..=24_000).contains(&limit));
     assert_eq!(
         raw(
             &url,
@@ -105,6 +129,54 @@ async fn nested_fork_executes_inherited_code_and_keeps_upstream_unchanged() -> R
     b.check_upstream().await?;
     b.stop().await?;
     assert_eq!(raw(&url, "eth_chainId", json!([])).await?, "0x7a69");
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_calls_use_anvil_gas_and_failed_estimates_preserve_the_nonce() -> Result<()> {
+    let (_a, url) = upstream().await?;
+    let temp = tempfile::tempdir()?;
+    let mut fork = AnvilFork::spawn(ForkOptions {
+        hardfork: "osaka".into(),
+        upstream_url: url,
+        block_number: None,
+        port: port(),
+        log_path: temp.path().join("gas.log"),
+        load_state: None,
+    })
+    .await?;
+    let rpc = &fork.rpc;
+    rpc.request(
+        "evm_setBlockGasLimit",
+        json!([format!("0x{:x}", 30_000_000)]),
+    )
+    .await?;
+    rpc.request("evm_mine", json!([])).await?;
+    let accounts = rpc.request("eth_accounts", json!([])).await?;
+    let from = accounts[0].as_str().context("funded Anvil account")?;
+
+    // mstore(0x300000, 0); return(0, 32). Memory expansion costs about 19M gas.
+    rpc.request(
+        "anvil_setCode",
+        json!([ACCOUNT, "0x6000623000005260206000f3"]),
+    )
+    .await?;
+    assert_eq!(rpc.call(ACCOUNT, "0x").await?, word(0));
+    let receipt = rpc.send(from, Some(ACCOUNT), "0x").await?;
+    assert!(rpc::quantity(&receipt["gasUsed"])? > 1 << 24);
+
+    // Anvil may mine a reverting transaction when sent without an explicit
+    // estimate first. The failed preflight must leave the sender's nonce intact.
+    rpc.request("anvil_setCode", json!([ACCOUNT, "0x60006000fd"]))
+        .await?;
+    let nonce = json!([from, "pending"]);
+    let before = rpc
+        .request("eth_getTransactionCount", nonce.clone())
+        .await?;
+    let error = rpc.send(from, Some(ACCOUNT), "0x").await.unwrap_err();
+    assert!(error.to_string().contains("estimate local transaction gas"));
+    assert_eq!(rpc.request("eth_getTransactionCount", nonce).await?, before);
+    fork.stop().await?;
     Ok(())
 }
 
@@ -125,6 +197,7 @@ async fn fork_keeps_its_anchor_after_upstream_transactions_and_restores_local_st
     raw(&url, "evm_mine", json!([])).await?;
     let temp = tempfile::tempdir()?;
     let mut b = AnvilFork::spawn(ForkOptions {
+        hardfork: "osaka".into(),
         upstream_url: url.clone(),
         block_number: None,
         port: port(),
@@ -165,6 +238,7 @@ async fn fork_keeps_its_anchor_after_upstream_transactions_and_restores_local_st
     let anchor = b.snapshot.block_number;
     b.stop().await?;
     let mut restored = AnvilFork::spawn(ForkOptions {
+        hardfork: "osaka".into(),
         upstream_url: url.clone(),
         block_number: Some(anchor),
         port: port(),
@@ -192,6 +266,7 @@ async fn occupied_port_is_not_adopted_or_modified() -> Result<()> {
     let occupied = TcpListener::bind("127.0.0.1:0")?;
     let temp = tempfile::tempdir()?;
     let result = AnvilFork::spawn(ForkOptions {
+        hardfork: "osaka".into(),
         upstream_url: url,
         block_number: None,
         port: occupied.local_addr()?.port(),
@@ -213,6 +288,7 @@ async fn upstream_reset_invalidates_the_recorded_snapshot() -> Result<()> {
     raw(&url, "evm_mine", json!([])).await?;
     let temp = tempfile::tempdir()?;
     let mut b = AnvilFork::spawn(ForkOptions {
+        hardfork: "osaka".into(),
         upstream_url: url.clone(),
         block_number: None,
         port: port(),
@@ -242,6 +318,7 @@ async fn reset_at_the_same_block_hash_is_detected_by_instance_id() -> Result<()>
     .await?;
     let temp = tempfile::tempdir()?;
     let mut b = AnvilFork::spawn(ForkOptions {
+        hardfork: "osaka".into(),
         upstream_url: url.clone(),
         block_number: None,
         port: port(),
@@ -263,16 +340,42 @@ async fn reset_at_the_same_block_hash_is_detected_by_instance_id() -> Result<()>
 #[tokio::test]
 async fn owned_fork_supports_real_p256_precompile_without_patching_signature_verifiers(
 ) -> Result<()> {
-    let (_a, url) = upstream().await?;
+    use atakit_emulator::cli::{EmulatorCli, EmulatorCommand};
+    use clap::Parser;
+
+    // A child Anvil can select an earlier hardfork even if its parent runs Osaka.
+    let (_a, url) = upstream_with_args(&["--hardfork", "osaka"]).await?;
     let temp = tempfile::tempdir()?;
+    std::fs::write(
+        temp.path().join("atakit-workload.toml"),
+        "format = 18\n[workload]\nname = 'app'\nversion = 'v1'\nbase-image-mode = 'blacklist'\nimage = 'app:latest'\n",
+    )?;
+    let cli = EmulatorCli::try_parse_from([
+        "atakit-emulator",
+        "up",
+        "--registration",
+        "required",
+        "--fork-url",
+        &url,
+        "--workload",
+        ".",
+    ])?;
+    let EmulatorCommand::Up(args) = cli.command else {
+        unreachable!()
+    };
+    let launch = atakit_emulator::config::resolve_up(&args, temp.path())?;
     let mut b = AnvilFork::spawn(ForkOptions {
-        upstream_url: url,
-        block_number: None,
         port: port(),
-        log_path: temp.path().join("p256.log"),
-        load_state: None,
+        ..ForkOptions::from_launch(&launch, temp.path().join("p256.log"))
     })
     .await?;
+    let info = b.rpc.request("anvil_nodeInfo", json!([])).await?;
+    assert_eq!(
+        b.hardfork,
+        info["hardFork"].as_str().unwrap().to_ascii_lowercase()
+    );
+    assert_ne!(b.hardfork, "auto");
+    assert_ne!(b.hardfork, "prague");
     // Public vector from the contract repository's script/utils/P256Config.sol.
     use sha2::{Digest, Sha256};
     let message = hex::decode("a9b4ac5fb82203536c408b1db1d0338c61fd0064ea2471794d435fc0e03c217f")?;
@@ -283,13 +386,92 @@ async fn owned_fork_supports_real_p256_precompile_without_patching_signature_ver
         hex::encode(Sha256::digest(&message))
     );
     let address = "0x0000000000000000000000000000000000000100";
+    // A bare child is the reference for this Anvil version. Preserve its
+    // compatible default (e.g. Bpo2) instead of unconditionally forcing Osaka.
+    let anchor = b.snapshot.block_number.to_string();
+    let (_reference, reference) =
+        upstream_with_args(&["--fork-url", &url, "--fork-block-number", &anchor]).await?;
+    let native = raw(&reference, "anvil_nodeInfo", json!([])).await?;
+    let native_result = raw(
+        &reference,
+        "eth_call",
+        json!([{"to":address, "data":data}, "latest"]),
+    )
+    .await?;
+    let expected = if native_result == word(1) {
+        native["hardFork"].as_str().unwrap().to_ascii_lowercase()
+    } else {
+        "osaka".to_owned()
+    };
+    assert_eq!(b.hardfork, expected);
     let valid = b.rpc.call(address, &data).await?;
     let invalid = b
         .rpc
         .call(address, &format!("0x{}{signature}{key}", "00".repeat(32)))
         .await?;
     b.stop().await?;
+
     assert_eq!(valid, word(1));
-    assert_ne!(invalid, word(1));
+    assert_eq!(invalid, "0x");
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_prague_is_rejected_without_downgrading_or_occupying_the_port() -> Result<()> {
+    let (_a, url) = upstream().await?;
+    let temp = tempfile::tempdir()?;
+    let port = port();
+    let rejection = AnvilFork::spawn(ForkOptions {
+        hardfork: "Prague".into(),
+        upstream_url: url,
+        block_number: None,
+        port,
+        log_path: temp.path().join("prague.log"),
+        load_state: None,
+    })
+    .await
+    .err()
+    .context("accepted Prague")?;
+    assert!(rejection.to_string().contains("Osaka"), "{rejection:#}");
+    let _free = TcpListener::bind(("127.0.0.1", port))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn incompatible_anvil_dump_reports_recovery_instead_of_starting_fresh() -> Result<()> {
+    let (_a, url) = upstream().await?;
+    let temp = tempfile::tempdir()?;
+    let error = AnvilFork::spawn(ForkOptions {
+        hardfork: "osaka".into(),
+        upstream_url: url,
+        block_number: None,
+        port: port(),
+        log_path: temp.path().join("invalid-dump.log"),
+        load_state: Some("0xdeadbeef".into()),
+    })
+    .await
+    .err()
+    .context("started with an incompatible dump")?;
+    assert!(error.to_string().contains("hardfork 'osaka'"), "{error:#}");
+    assert!(error.to_string().contains("Anvil version"), "{error:#}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_explicit_fork_is_not_silently_replaced() -> Result<()> {
+    let (_a, url) = upstream().await?;
+    let temp = tempfile::tempdir()?;
+    let selected = "unimplemented-test-fork";
+    let result = AnvilFork::spawn(ForkOptions {
+        hardfork: selected.into(),
+        upstream_url: url,
+        block_number: None,
+        port: port(),
+        log_path: temp.path().join("unsupported.log"),
+        load_state: None,
+    })
+    .await;
+    let error = result.err().context("silently accepted an unknown fork")?;
+    assert!(error.to_string().contains(selected), "{error:#}");
     Ok(())
 }

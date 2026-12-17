@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+use atakit_workload::ContainerEngine;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -825,6 +826,7 @@ pub fn validate_baby_archive(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BabyStorageMount {
     pub host_path: PathBuf,
+    pub shared_size: Option<u64>,
     pub container_path: String,
     pub read_only: bool,
 }
@@ -839,6 +841,7 @@ pub struct BabyContainerLaunchSpec {
     pub parent_service: String,
     pub parent_container_name: String,
     pub parent_host_network: bool,
+    pub network: atakit_core::workload_manifest::BabyNetwork,
     pub slot_name: String,
     pub instance_id: String,
     pub uid_slot: u64,
@@ -846,6 +849,7 @@ pub struct BabyContainerLaunchSpec {
     pub cap_add: Vec<String>,
     pub gpu: bool,
     pub nofile: Option<u64>,
+    pub shm_size: u64,
     pub ip_env: bool,
     pub public_ip: String,
     pub internal_ip: String,
@@ -940,8 +944,12 @@ pub trait BabyEngine: Send + Sync {
 
 // ── Real CLI Engine (docker / podman) ────────────────────────────────────────
 
-/// Build `<engine> run` arguments for a baby container spec.
+/// Build Docker-compatible `run` arguments.
 pub fn build_cli_run_args(spec: &BabyContainerLaunchSpec) -> Vec<String> {
+    run_args_for_engine(spec, ContainerEngine::Docker)
+}
+
+fn run_args_for_engine(spec: &BabyContainerLaunchSpec, engine: ContainerEngine) -> Vec<String> {
     let mut args = vec!["run".to_string(), "-d".to_string()];
 
     if spec.read_only_rootfs {
@@ -950,15 +958,25 @@ pub fn build_cli_run_args(spec: &BabyContainerLaunchSpec) -> Vec<String> {
 
     args.push("--cap-drop=ALL".to_string());
     args.push("--pids-limit=4096".to_string());
+    args.push("--ipc=private".into());
+    args.push(format!("--shm-size={}", spec.shm_size));
     args.push("--name".to_string());
     args.push(spec.container_name.clone());
 
-    if spec.parent_host_network {
-        args.push("--network".to_string());
-        args.push("host".to_string());
-    } else {
-        args.push("--network".to_string());
-        args.push(format!("container:{}", spec.parent_container_name));
+    use atakit_core::workload_manifest::BabyNetwork;
+    args.push("--network".to_string());
+    args.push(match spec.network {
+        BabyNetwork::Workload => {
+            crate::plan::workload_bridge(&spec.runtime_hash, &spec.workload_name)
+        }
+        BabyNetwork::None => "none".into(),
+        BabyNetwork::Parent if spec.parent_host_network => "host".into(),
+        BabyNetwork::Parent => format!("container:{}", spec.parent_container_name),
+    });
+
+    if spec.network == BabyNetwork::Workload {
+        args.push("--network-alias".into());
+        args.push(BabyNetwork::alias(&spec.instance_id, &spec.slot_name));
     }
 
     let restart = if spec.restart == "on-workload-start" {
@@ -998,6 +1016,16 @@ pub fn build_cli_run_args(spec: &BabyContainerLaunchSpec) -> Vec<String> {
 
     for mount in &spec.storage_mounts {
         let mode = if mount.read_only { "ro" } else { "rw" };
+        let mode = if mount.shared_size.is_some() {
+            // Podman can drop noexec when binding a named tmpfs into a
+            // container. Docker only accepts these options on the driver.
+            match engine {
+                ContainerEngine::Podman => format!("{mode},nocopy,noexec,nosuid,nodev"),
+                ContainerEngine::Docker => format!("{mode},nocopy"),
+            }
+        } else {
+            mode.into()
+        };
         args.push("-v".to_string());
         args.push(format!(
             "{}:{}:{mode}",
@@ -1047,6 +1075,72 @@ impl CliBabyEngine {
             }
         }
         Err("neither docker nor podman was found on PATH".into())
+    }
+
+    fn client_engine(version: &str) -> Result<ContainerEngine, String> {
+        // Podman --version echoes argv[0] when installed as "docker".
+        // The client section of "version" identifies the actual CLI.
+        let client = version
+            .lines()
+            .find_map(|line| line.strip_prefix("Client:"))
+            .map(str::trim);
+        match client {
+            Some(name) if name.starts_with("Podman") => Ok(ContainerEngine::Podman),
+            Some(name) if name.is_empty() || name.starts_with("Docker") => {
+                Ok(ContainerEngine::Docker)
+            }
+            _ => Err("unknown engine for shared directory mounts".into()),
+        }
+    }
+
+    fn run_args(binary: &Path, spec: &BabyContainerLaunchSpec) -> Result<Vec<String>, String> {
+        if !spec.storage_mounts.iter().any(|m| m.shared_size.is_some()) {
+            return Ok(build_cli_run_args(spec));
+        }
+        let engine = Self::client_engine(&Self::exec_sync(binary, &["version"])?)?;
+        Ok(run_args_for_engine(spec, engine))
+    }
+
+    // A slot may be the first user. Do not let run -v silently create
+    // a disk volume, or accept a named volume with a different capacity.
+    fn ensure_shared_volume(binary: &Path, volume: &Path, size: u64) -> Result<(), String> {
+        atakit_core::memory::validate_size(size)?;
+        let name = volume.to_str().ok_or("invalid shared volume name")?;
+        let options = crate::plan::shared_volume_options(size);
+        let inspect = ["volume", "inspect", name];
+        let raw = match Self::exec_sync(binary, &inspect) {
+            Ok(raw) => raw,
+            Err(_) => {
+                Self::exec_sync(
+                    binary,
+                    &[
+                        "volume",
+                        "create",
+                        "--driver",
+                        "local",
+                        "--opt",
+                        "type=tmpfs",
+                        "--opt",
+                        "device=tmpfs",
+                        "--opt",
+                        &format!("o={options}"),
+                        name,
+                    ],
+                )?;
+                Self::exec_sync(binary, &inspect)?
+            }
+        };
+        let volumes: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let volume = &volumes[0];
+        let opts = &volume["Options"];
+        if volume["Driver"] != "local"
+            || opts["type"] != "tmpfs"
+            || opts["device"] != "tmpfs"
+            || opts["o"] != options
+        {
+            return Err(format!("invalid shared volume {name}"));
+        }
+        Ok(())
     }
 
     fn exec_sync(binary: &Path, args: &[&str]) -> Result<String, String> {
@@ -1177,6 +1271,13 @@ impl BabyEngine for CliBabyEngine {
         let binary = self.binary.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
+                atakit_core::memory::validate_size(spec.shm_size)?;
+                let args = Self::run_args(&binary, &spec)?;
+                for mount in &spec.storage_mounts {
+                    if let Some(size) = mount.shared_size {
+                        Self::ensure_shared_volume(&binary, &mount.host_path, size)?;
+                    }
+                }
                 if let Some(root_dir) = &spec.writable_root_dir {
                     std::fs::create_dir_all(root_dir)
                         .map_err(|e| format!("create writable root dir: {e}"))?;
@@ -1229,7 +1330,6 @@ impl BabyEngine for CliBabyEngine {
                         ));
                     }
                 }
-                let args = build_cli_run_args(&spec);
                 let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 let out = Self::exec_sync(&binary, &arg_refs)?;
                 let id = out.trim().to_string();
@@ -1901,12 +2001,11 @@ mod tests {
         assert_eq!(tail, "δε");
     }
 
-    #[test]
-    fn build_cli_run_args_includes_all_required_flags() {
+    fn launch_spec() -> BabyContainerLaunchSpec {
         let mut labels = BTreeMap::new();
         labels.insert("io.atakit.managed".into(), "true".into());
         labels.insert("io.atakit.baby-slot".into(), "runner".into());
-        let spec = BabyContainerLaunchSpec {
+        BabyContainerLaunchSpec {
             container_name: "baby-api-runner-1".into(),
             image_ref: "localhost/atakit-emu-baby/abcd/api/runner:0123456789ab".into(),
             image_id: format!("sha256:{}", "0".repeat(64)),
@@ -1915,6 +2014,7 @@ mod tests {
             parent_service: "api".into(),
             parent_container_name: "atakit-emu-app-api".into(),
             parent_host_network: false,
+            network: atakit_core::workload_manifest::BabyNetwork::Parent,
             slot_name: "runner".into(),
             instance_id: "runner-1".into(),
             uid_slot: 0,
@@ -1922,6 +2022,7 @@ mod tests {
             cap_add: vec!["CHOWN".into(), "SETUID".into()],
             gpu: true,
             nofile: Some(65536),
+            shm_size: 1 << 30,
             ip_env: true,
             public_ip: "127.0.0.1".into(),
             internal_ip: "127.0.0.1".into(),
@@ -1933,12 +2034,64 @@ mod tests {
             instance_retention: "ephemeral".into(),
             storage_mounts: vec![BabyStorageMount {
                 host_path: PathBuf::from("/tmp/data/runner"),
+                shared_size: None,
                 container_path: "/work".into(),
                 read_only: false,
             }],
             labels,
-        };
+        }
+    }
+
+    #[test]
+    fn workload_network_uses_runtime_bridge_and_per_instance_alias() {
+        let mut spec = launch_spec();
+        spec.network = atakit_core::workload_manifest::BabyNetwork::Workload;
+        spec.instance_id = "alice".into();
+        spec.slot_name = "strategy".into();
+        let bridge = crate::plan::workload_bridge(&spec.runtime_hash, &spec.workload_name);
         let args = build_cli_run_args(&spec);
+        assert!(args
+            .windows(2)
+            .any(|p| p[0] == "--network" && p[1] == bridge));
+        assert!(args
+            .windows(2)
+            .any(|p| p == ["--network-alias", "alice.strategy.baby"]));
+        assert!(!args
+            .iter()
+            .any(|arg| arg == "-p" || arg == "host" || arg.starts_with("container:")));
+    }
+
+    #[test]
+    fn isolated_slot_never_joins_parent_even_in_host_mode() {
+        use atakit_core::workload_manifest::BabyNetwork;
+        let mut spec = launch_spec();
+        for host in [false, true] {
+            spec.parent_host_network = host;
+            for mode in [BabyNetwork::Parent, BabyNetwork::None] {
+                spec.network = mode;
+                let args = build_cli_run_args(&spec);
+                let networks: Vec<_> = args
+                    .windows(2)
+                    .filter(|w| w[0] == "--network")
+                    .map(|w| w[1].as_str())
+                    .collect();
+                let expected = match (mode, host) {
+                    (BabyNetwork::None, _) => "none",
+                    (_, true) => "host",
+                    (_, false) => "container:atakit-emu-app-api",
+                };
+                assert_eq!(networks, [expected]);
+                assert!(args.contains(&"--ipc=private".into()));
+            }
+        }
+    }
+
+    #[test]
+    fn build_cli_run_args_includes_all_required_flags() {
+        let spec = launch_spec();
+        let args = build_cli_run_args(&spec);
+        assert!(args.contains(&"--ipc=private".into()));
+        assert!(args.contains(&"--shm-size=1073741824".into()));
         assert!(args.contains(&"--read-only".to_string()));
         assert!(args.contains(&"--cap-drop=ALL".to_string()));
         assert!(args.contains(&"--pids-limit=4096".to_string()));
@@ -1952,6 +2105,98 @@ mod tests {
         assert!(args.contains(&"ATAKIT_INTERNAL_IP=127.0.0.1".to_string()));
         assert!(args.contains(&"/tmp/data/runner:/work:rw".to_string()));
         assert!(args.contains(&"io.atakit.managed=true".to_string()));
+    }
+
+    #[test]
+    fn shared_mounts_use_the_client_identity() {
+        for (version, expected) in [
+            (
+                "Client:        Podman Engine\nVersion: 5.7.0",
+                ContainerEngine::Podman,
+            ),
+            (
+                "Client: Docker Engine - Community\n Version: 28",
+                ContainerEngine::Docker,
+            ),
+            ("Client:\n Version: 26", ContainerEngine::Docker),
+        ] {
+            assert_eq!(CliBabyEngine::client_engine(version).unwrap(), expected);
+        }
+        assert!(CliBabyEngine::client_engine("docker version 5.7.0").is_err());
+    }
+
+    #[test]
+    fn shared_mount_flags_are_engine_specific_and_leave_disks_unchanged() {
+        let mut spec = launch_spec();
+        for (read_only, mode) in [(true, "ro"), (false, "rw")] {
+            spec.storage_mounts.push(BabyStorageMount {
+                host_path: "bus".into(),
+                shared_size: Some(1 << 20),
+                container_path: "/bus".into(),
+                read_only,
+            });
+            for (engine, flags) in [
+                (ContainerEngine::Docker, "nocopy"),
+                (ContainerEngine::Podman, "nocopy,noexec,nosuid,nodev"),
+            ] {
+                let args = run_args_for_engine(&spec, engine);
+                assert!(args.contains(&format!("bus:/bus:{mode},{flags}")));
+                assert!(args.contains(&"/tmp/data/runner:/work:rw".into()));
+            }
+            spec.storage_mounts.pop();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires rootless Podman and cached docker.io/library/alpine:3.22"]
+    fn podman_applies_generated_shared_mount_flags() {
+        let binary = Path::new("podman");
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!(
+            "atakit-mount-test-{}",
+            crate::plan::runtime_hash(dir.path())
+        );
+        let mut spec = launch_spec();
+        spec.storage_mounts = vec![BabyStorageMount {
+            host_path: name.clone().into(),
+            shared_size: Some(1 << 20),
+            container_path: "/bus".into(),
+            read_only: true,
+        }];
+        let args = CliBabyEngine::run_args(binary, &spec).unwrap();
+        let podman = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|path| path.join("podman"))
+            .find(|path| path.is_file())
+            .unwrap();
+        let alias = dir.path().join("docker");
+        std::os::unix::fs::symlink(podman.canonicalize().unwrap(), &alias).unwrap();
+        assert_eq!(CliBabyEngine::run_args(&alias, &spec).unwrap(), args);
+        let volume = args.windows(2).find(|pair| pair[0] == "-v").unwrap();
+        CliBabyEngine::ensure_shared_volume(binary, Path::new(&name), 1 << 20).unwrap();
+        let result = CliBabyEngine::exec_sync(
+            binary,
+            &[
+                "run",
+                "--rm",
+                "--pull=never",
+                "--network=none",
+                &volume[0],
+                &volume[1],
+                "docker.io/library/alpine:3.22",
+                "cat",
+                "/proc/mounts",
+            ],
+        );
+        CliBabyEngine::exec_sync(binary, &["volume", "rm", &name]).unwrap();
+        let mounts = result.unwrap();
+        let options = mounts
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .find(|fields| fields[1] == "/bus")
+            .unwrap()[3];
+        for flag in ["ro", "noexec", "nosuid", "nodev"] {
+            assert!(options.split(',').any(|o| o == flag), "{options}");
+        }
     }
 
     #[test]

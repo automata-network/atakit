@@ -10,6 +10,7 @@ pub mod endpoints;
 pub mod environment;
 pub mod evidence;
 pub mod fork;
+pub mod hardfork;
 pub mod images;
 pub mod inputs;
 pub mod lifecycle;

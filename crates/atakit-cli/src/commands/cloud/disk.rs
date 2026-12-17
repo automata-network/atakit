@@ -537,10 +537,7 @@ pub async fn run(args: DiskUnlockArgs, env: &Env, config: &Config) -> Result<()>
     validate_disk_name(&args.disk)?;
     let passphrase =
         resolve_single_passphrase(args.passphrase_file.as_deref(), args.passphrase_fd)?;
-    let mut verification = atakit_cloud::cli::SessionVerificationArgs {
-        trust_pack: args.trust_pack,
-        ..args.verification
-    };
+    let mut verification = args.verification;
     hydrate_saved_trust_pack_for_unlock(
         &mut verification,
         &args.instance,
@@ -607,10 +604,7 @@ pub async fn run_host(
     validate_disk_name(&args.disk)?;
     let passphrase =
         resolve_single_passphrase(args.passphrase_file.as_deref(), args.passphrase_fd)?;
-    let verification = atakit_cloud::cli::SessionVerificationArgs {
-        trust_pack: args.trust_pack,
-        ..args.verification
-    };
+    let verification = args.verification;
     let key = resolve_owner_key(&args.owner_key, config)?;
     let workload = super::resolve_workload(&Some(args.workload), &None, env, config, false, None)?;
     let expected = crate::commands::workload::parse_workload_ref(
@@ -726,41 +720,6 @@ pub(super) fn saved_archive(
     Ok(inspected)
 }
 
-fn decode_fixed_hex<const N: usize>(value: &str, label: &str) -> Result<[u8; N]> {
-    let bytes = hex::decode(value.trim().trim_start_matches("0x"))
-        .with_context(|| format!("invalid {label} hex"))?;
-    bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("{label} must be {N} bytes"))
-}
-
-fn check_packed_workload_policy_for_unlock(
-    verified: &atakit_cloud::init::VerifiedPortalTls,
-    inspected: &atakit_workload::InspectResult,
-) -> Result<()> {
-    let publisher =
-        decode_fixed_hex::<32>(&inspected.manifest.meta.publisher, "workload publisher")?;
-    let expected_workload = atakit_cvm_types::AppRef::new(
-        publisher,
-        inspected.manifest.meta.name.clone(),
-        inspected.manifest.meta.version.clone(),
-    );
-    let pcr23_sha256 = decode_fixed_hex::<32>(&inspected.pcr23_sha256, "workload PCR23 SHA-256")?;
-    let pcr23_sha384 = decode_fixed_hex::<48>(&inspected.pcr23_sha384, "workload PCR23 SHA-384")?;
-    let manifest_sha256 = decode_fixed_hex::<32>(&inspected.sha256, "workload manifest SHA-256")?;
-    let manifest_sha384 = decode_fixed_hex::<48>(&inspected.sha384, "workload manifest SHA-384")?;
-    verified
-        .enforce_packed_workload_policy(
-            &expected_workload,
-            pcr23_sha256,
-            pcr23_sha384,
-            manifest_sha256,
-            manifest_sha384,
-            &inspected.manifest.config.attributes,
-        )
-        .map_err(|error| anyhow::anyhow!("{error}"))
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn unlock_verified(
     verified: &atakit_cloud::init::VerifiedPortalTls,
@@ -775,7 +734,7 @@ async fn unlock_verified(
     if verified.manual_override().is_some() {
         bail!("disk unlock requires verified TLS attestation without a manual override");
     }
-    check_packed_workload_policy_for_unlock(verified, inspected)?;
+    super::trust_pack::check_workload_policy(verified, inspected)?;
     let client = verified.transport();
     let host = if host.contains(':') {
         format!("[{host}]")
@@ -1052,7 +1011,7 @@ async fn unlock_waiting(
                     bail!("disk unlock does not allow a TLS manual override");
                 }
                 let inspected = saved_archive(archive, &hex::encode(expected_archive_sha256))?;
-                check_packed_workload_policy_for_unlock(verified, &inspected)?;
+                super::trust_pack::check_workload_policy(verified, &inspected)?;
                 check_gcp_delivery(verified, &inspected.manifest.config.attributes)?;
                 check_inspected_workload_measurement(client, &base, &inspected).await?;
                 let text = config

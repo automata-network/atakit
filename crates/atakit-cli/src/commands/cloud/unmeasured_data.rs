@@ -103,11 +103,12 @@ pub async fn run(command: UnmeasuredDataCommand, env: &Env, config: &Config) -> 
     )?;
     // Check the owner's expected manifest even if startup failed and PCR23 was reset.
     // This runs for --check/status/discard too, before collecting files or signing.
+    let authority = manifest_tls
+        .authority_kind()
+        .context("verified Portal TLS has no verification authority")?;
     check_manifest_measurement_pins(
         &args.verification,
-        manifest_tls
-            .authority_kind()
-            .context("verified Portal TLS has no verification authority")?,
+        authority,
         &inspected.pcr23_sha256,
         &inspected.pcr23_sha384,
     )?;
@@ -143,9 +144,10 @@ pub async fn run(command: UnmeasuredDataCommand, env: &Env, config: &Config) -> 
     if workload_status["state"] != "Failed" {
         super::disk::check_inspected_workload_measurement(client, &base, &inspected).await?;
     }
-    // Explicit PCR23 pins were checked above. Otherwise the saved deployment
-    // authenticates the plain-SEV manifest, including when Failed resets PCR23.
-    if manifest_tls.identity().gcp_instance.is_some()
+    // On plain SEV, require the saved archive unless explicit pins or a
+    // signed workload policy authenticate the manifest, even after failed startup.
+    if authority != SessionAuthorityKind::Packs
+        && manifest_tls.identity().gcp_instance.is_some()
         && super::session_access::trusted_workload_pcr23(&args.verification)?.is_none()
     {
         match_saved_manifest(
@@ -162,6 +164,14 @@ pub async fn run(command: UnmeasuredDataCommand, env: &Env, config: &Config) -> 
         "unmeasured-data requires verified TLS attestation"
     );
     manifest_tls.require_same_identity(&delivery_tls)?;
+    anyhow::ensure!(
+        delivery_tls.authority_kind() == Some(authority),
+        "Portal verification authority changed during unmeasured-data operation"
+    );
+    if authority == SessionAuthorityKind::Packs {
+        // Only the delivery connection has verified the manifest attributes.
+        super::trust_pack::check_workload_policy(&delivery_tls, &inspected)?;
+    }
     let client = delivery_tls.transport();
     let policy = data::Policy::from_manifest(&bytes).map_err(anyhow::Error::msg)?;
     let mut archive = None;

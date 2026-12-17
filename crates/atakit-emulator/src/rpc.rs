@@ -151,12 +151,28 @@ impl LocalRpc {
         bail!("local transaction receipt timeout: {hash}")
     }
     pub async fn send(&self, from: &str, to: Option<&str>, data: &str) -> Result<Value> {
-        let mut tx = json!({"from":from,"data":data,"gas":"0x1c9c380"});
+        let mut tx = json!({"from":from,"data":data});
         if let Some(to) = to {
             tx["to"] = json!(to);
         }
-        let hash = string(self.request("eth_sendTransaction", json!([tx])).await?)?;
-        self.receipt(&hash).await
+        // Anvil can mine a reverting transaction if its implicit estimate fails.
+        // Check first, then let Anvil choose the gas for the same request.
+        let params = json!([tx]);
+        let estimate = quantity(
+            &self
+                .request("eth_estimateGas", params.clone())
+                .await
+                .context("estimate local transaction gas")?,
+        )?;
+        eprintln!(
+            "transaction to={} gas_estimate={estimate}",
+            to.unwrap_or("contract-creation")
+        );
+        let hash = string(self.request("eth_sendTransaction", params).await?)?;
+        let receipt = self.receipt(&hash).await?;
+        let used = quantity(&receipt["gasUsed"]).context("read transaction gas used")?;
+        eprintln!("transaction={hash} gas_estimate={estimate} gas_used={used}");
+        Ok(receipt)
     }
 }
 
@@ -174,4 +190,73 @@ pub fn quantity(value: &Value) -> Result<u64> {
         16,
     )
     .context("invalid RPC quantity")
+}
+
+#[cfg(test)]
+mod gas_tests {
+    use super::*;
+    use axum::{extract::State, routing::post, Json, Router};
+    use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn calls_and_transactions_leave_gas_to_anvil() {
+        async fn reply(
+            State(calls): State<Arc<Mutex<Vec<Value>>>>,
+            Json(request): Json<Value>,
+        ) -> Json<Value> {
+            calls.lock().unwrap().push(request.clone());
+            let result = match request["method"].as_str().unwrap() {
+                "eth_estimateGas" if request["params"][0]["data"] == "0xff" => {
+                    return Json(json!({"jsonrpc":"2.0","id":request["id"],
+                        "error":{"code":-32000,"message":"execution reverted"}}));
+                }
+                "eth_estimateGas" if request["params"][0].get("to").is_none() => {
+                    json!("0x1312d00") // 20 million gas, above the former client ceiling.
+                }
+                "eth_estimateGas" => json!("0x186a0"),
+                "eth_call" => json!("0x"),
+                "eth_sendTransaction" => json!("0x1234"),
+                "eth_getTransactionReceipt" => json!({"status":"0x1","gasUsed":"0x13880"}),
+                _ => panic!("unexpected RPC method"),
+            };
+            Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+        }
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpc = LocalRpc::owned(listener.local_addr().unwrap().port()).unwrap();
+        let app = Router::new()
+            .route("/", post(reply))
+            .with_state(calls.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        rpc.call("0x02", "0x00").await.unwrap();
+        let read = calls.lock().unwrap().pop().unwrap();
+        assert_eq!(read["method"], "eth_call");
+        assert_eq!(
+            read["params"],
+            json!([{"to":"0x02","data":"0x00"}, "latest"])
+        );
+
+        for to in [Some("0x02"), None] {
+            rpc.send("0x01", to, "0x00").await.unwrap();
+            let requests = std::mem::take(&mut *calls.lock().unwrap());
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[0]["method"], "eth_estimateGas");
+            assert_eq!(requests[1]["method"], "eth_sendTransaction");
+            assert_eq!(requests[2]["method"], "eth_getTransactionReceipt");
+            let mut tx = json!({"from":"0x01","data":"0x00"});
+            if let Some(to) = to {
+                tx["to"] = json!(to);
+            }
+            assert_eq!(requests[0]["params"], json!([tx]));
+            assert_eq!(requests[1]["params"], requests[0]["params"]);
+        }
+
+        let error = rpc.send("0x01", None, "0xff").await.unwrap_err();
+        assert!(error.to_string().contains("estimate local transaction gas"));
+        let requests = calls.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["method"], "eth_estimateGas");
+        server.abort();
+    }
 }

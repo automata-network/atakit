@@ -281,6 +281,111 @@ pub(crate) fn packed_workload_policy(
     })
 }
 
+/// Measurements of the exact workload manifest bytes supplied for initialization.
+pub struct WorkloadManifestMeasurements<'a> {
+    pub pcr23_sha256: [u8; 32],
+    pub pcr23_sha384: [u8; 48],
+    pub manifest_sha256: [u8; 32],
+    pub manifest_sha384: [u8; 48],
+    pub attributes: &'a atakit_core::tee_attributes::AttributeRequirements,
+}
+
+impl WorkloadManifestMeasurements<'_> {
+    /// Check the archive before provisioning. The caller must still attest the
+    /// actual base image and enforce the policy again before sending the archive.
+    pub fn validate_pack(
+        &self,
+        source: &crate::PackTrustSource,
+        expected_workload: &AppRef,
+    ) -> Result<(), crate::PortalVerificationError> {
+        validate_workload_pack(source.workload_pack()?, expected_workload, Some(self))?;
+        Ok(())
+    }
+
+    pub(crate) fn check(
+        &self,
+        policy: &TrustedWorkloadSessionPolicy,
+    ) -> Result<(), TrustPackError> {
+        let mut saw_pcr23_256 = false;
+        for spec in &policy.pcr_specs256 {
+            if spec.pcr_index != 23 {
+                return Err(TrustPackError::Authority {
+                    message: format!(
+                        "workload trust pack specifies non-PCR23 SHA-256 register {} which this operation does not evaluate",
+                        spec.pcr_index
+                    ),
+                });
+            }
+            saw_pcr23_256 = true;
+            atakit_attestation::evaluate_session_pcr_policy(
+                spec,
+                self.pcr23_sha256,
+                &[self.manifest_sha256],
+            )
+            .map_err(|message| TrustPackError::Authority {
+                message: format!("workload trust pack PCR23 SHA-256 mismatch: {message}"),
+            })?;
+        }
+        let mut saw_pcr23_384 = false;
+        for spec in &policy.pcr_specs384 {
+            if spec.pcr_index != 23 {
+                return Err(TrustPackError::Authority {
+                    message: format!(
+                        "workload trust pack specifies non-PCR23 SHA-384 register {} which this operation does not evaluate",
+                        spec.pcr_index
+                    ),
+                });
+            }
+            saw_pcr23_384 = true;
+            atakit_attestation::evaluate_session_pcr_policy384(
+                spec,
+                self.pcr23_sha384,
+                &[self.manifest_sha384],
+                0xff,
+            )
+            .map_err(|message| TrustPackError::Authority {
+                message: format!("workload trust pack PCR23 SHA-384 mismatch: {message}"),
+            })?;
+        }
+        if !saw_pcr23_256 || !saw_pcr23_384 {
+            return Err(TrustPackError::Authority {
+                message: "workload trust pack must specify both SHA-256 and SHA-384 PCR23 policies"
+                    .to_string(),
+            });
+        }
+        // All signed requirements must be present in the measured manifest.
+        // TLS attestation separately checks those requirements on the live VM.
+        let mut manifest_reqs = std::collections::HashMap::new();
+        for (name, allowed_values) in self.attributes {
+            let (key, values) =
+                atakit_core::tee_attributes::encode_requirement(name, allowed_values).map_err(
+                    |message| TrustPackError::Authority {
+                        message: format!("encode workload manifest attribute '{name}': {message}"),
+                    },
+                )?;
+            manifest_reqs.insert(key, values);
+        }
+        let mut seen_keys = std::collections::HashSet::new();
+        for req in &policy.attribute_requirements {
+            if !seen_keys.insert(req.key) {
+                return Err(TrustPackError::Authority {
+                    message: "workload trust pack contains duplicate attribute requirement keys"
+                        .to_string(),
+                });
+            }
+            if manifest_reqs.get(&req.key) != Some(&req.allowed_values) {
+                return Err(TrustPackError::Authority {
+                    message: format!(
+                        "workload trust pack attribute requirement 0x{} is not satisfied by the verified workload manifest",
+                        hex::encode(req.key)
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Validate every base-image measurement artifact and its relation to the
 /// workload policy in one completed workload trust pack.
 ///
@@ -290,6 +395,14 @@ pub(crate) fn packed_workload_policy(
 pub fn validate_workload_trust_pack(
     pack: &TrustPack,
     expected_workload: &AppRef,
+) -> Result<Vec<[u8; 32]>, TrustPackError> {
+    validate_workload_pack(pack, expected_workload, None)
+}
+
+fn validate_workload_pack(
+    pack: &TrustPack,
+    expected_workload: &AppRef,
+    manifest: Option<&WorkloadManifestMeasurements<'_>>,
 ) -> Result<Vec<[u8; 32]>, TrustPackError> {
     require_workload_kind(pack)?;
     let spec: PackedWorkloadSpec =
@@ -318,7 +431,10 @@ pub fn validate_workload_trust_pack(
             });
         }
         packed_measurement_policy(pack, base_image_id)?;
-        packed_workload_policy(pack, expected_workload, base_image_id)?;
+        let policy = packed_workload_policy(pack, expected_workload, base_image_id)?;
+        if let Some(manifest) = manifest {
+            manifest.check(&policy)?;
+        }
     }
     if selected.is_empty() {
         return Err(TrustPackError::MissingEntry {
@@ -607,6 +723,42 @@ mod tests {
             validate_workload_trust_pack(&pack, &workload_ref(&workload_publisher)).unwrap(),
             vec![base_image_id]
         );
+    }
+
+    #[test]
+    fn independent_image_publishers_in_one_workload_pack() {
+        let publisher = Publisher::new(0x31);
+        let first = Publisher::new(0x32);
+        let second = Publisher::new(0x33);
+        let (a, id_a) = consistent_measurement_pack(&first, "base", "v1");
+        let (b, id_b) = consistent_measurement_pack(&second, "base", "v1");
+        let mut builder = TrustPackBuilder::new(
+            TrustPackKind::WorkloadTrust,
+            "publisher",
+            1,
+            crate::pack::fixture::NOT_BEFORE,
+            crate::pack::fixture::NOT_AFTER,
+        );
+        let mut ids = [id_a, id_b];
+        ids.sort();
+        builder
+            .insert(
+                "payload/workload-spec.json",
+                workload_spec_json(&publisher, WORKLOAD_NAME, WORKLOAD_VERSION, &ids),
+            )
+            .unwrap();
+        insert_measurement_triple(&mut builder, "first", &a, &first);
+        insert_measurement_triple(&mut builder, "second", &b, &second);
+        let pack = round_trip(&builder, TrustPackKind::WorkloadTrust, &publisher).unwrap();
+        let expected = workload_ref(&publisher);
+        assert_eq!(validate_workload_trust_pack(&pack, &expected).unwrap(), ids);
+        for (id, signer) in [(id_b, &second), (id_a, &first)] {
+            let policy = workload_trust_inputs(&pack, &expected, id)
+                .unwrap()
+                .measurement_policy;
+            assert_eq!(policy.pack.subject.publisher, signer.fingerprint_hex());
+        }
+        assert!(workload_trust_inputs(&pack, &expected, [0x44; 32]).is_err());
     }
 
     #[test]

@@ -419,16 +419,11 @@ async fn run_one_with_prompt(
                         | DestroyStep::DeleteAmi { .. }
                 ) && !state.provider_name.is_empty()
                 {
-                    match CloudImages::load(&env.data_dir) {
-                        Ok(mut cloud_imgs) => {
-                            cloud_imgs.remove(&state.image_ref, &state.provider_name);
-                            if let Err(e) = cloud_imgs.save(&env.data_dir) {
-                                tracing::warn!("failed to save cloud images state: {e}");
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!("failed to load cloud images state: {e}");
-                        }
+                    if let Err(e) = CloudImages::update(&env.data_dir, |images| {
+                        images.remove(&state.image_ref, &state.provider_name);
+                        Ok(())
+                    }) {
+                        tracing::warn!("failed to update cloud images state: {e}");
                     }
                 }
             }
@@ -499,10 +494,18 @@ async fn run_one_with_prompt(
     if destroy_opts.preserve.iter().any(|v| v == "image")
         || state.platform == atakit_cloud::PlatformKind::Azure
     {
-        eprintln!(
-            "  Shared image resources retained: {} (use atakit image rm to remove them).",
-            state.image_ref
-        );
+        if state.platform == atakit_cloud::PlatformKind::Azure {
+            eprintln!(
+                "  Retained Azure gallery image {} and shared upload storage.",
+                state.image_ref
+            );
+            eprintln!("  Use `atakit cloud image rm` to remove the tracked gallery version only.");
+        } else {
+            eprintln!(
+                "  Shared image resources retained: {} (use atakit image rm to remove them).",
+                state.image_ref
+            );
+        }
         if let Some(a) = &state.resources.aws {
             if let Some(bucket) = &a.bucket {
                 eprintln!("  Preserved image bucket: {bucket}");

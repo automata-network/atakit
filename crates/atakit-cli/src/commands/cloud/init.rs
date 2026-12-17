@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use atakit_cloud::cli::InitArgs;
 use atakit_cloud::init::{self, InitConfig, PortalTerminalState};
 use atakit_cloud::state::{DeployState, DeployStatus};
@@ -10,15 +10,15 @@ use owo_colors::OwoColorize;
 
 use super::{
     effective_prover_credential, init_chain_from_config, init_key_from_config, portal_endpoints,
-    registration_is_off, resolve_explicit_tls_measurement_policy, resolve_instance,
-    resolve_remote_atawl_source, resolve_unmeasured_tar, resolve_workload,
-    synthesize_off_init_chain, synthesize_self_generated_key, InitEnvResolver,
+    registration_is_off, resolve_instance, resolve_remote_atawl_source, resolve_unmeasured_tar,
+    resolve_workload, synthesize_off_init_chain, synthesize_self_generated_key, InitEnvResolver,
 };
 use crate::config::Config;
 use crate::progress::IndicatifReporter;
 
 pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
     super::disk::protect_named_passphrase_fds(&args.disk_passphrase_fd);
+    super::validate_base_image_arg(args.base_image.as_deref())?;
     if args.unsafe_skip_tls_attestation {
         bail!("initialization requires verified portal TLS; remove --unsafe-skip-tls-attestation");
     }
@@ -81,7 +81,7 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
     let unmeasured_tar = resolve_unmeasured_tar(
         &env.cache_dir,
         &resolved.unmeasured_data_paths,
-        &resolved.manifest.unmeasured_env_files,
+        &resolved.inspection.manifest.unmeasured_env_files,
         args.unmeasured_data_root.as_ref(),
         args.unmeasured_data_dir.as_ref(),
         resolved.workload_dir.as_ref(),
@@ -185,6 +185,22 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
              on-chain registration needs a chain"
         );
     }
+    let mut verification: atakit_cloud::cli::SessionVerificationArgs =
+        serde_json::from_value(serde_json::to_value(&args)?)?;
+    if let Some(source) = super::trust_pack::load(&verification, chain_name.is_some())? {
+        if !registration_is_off(registration) {
+            bail!("trust-pack initialization requires registration = \"off\"");
+        }
+        super::trust_pack::preflight(&source, &resolved.inspection)?;
+        if verification.base_image.is_none() {
+            verification.base_image = state.base_image_ref.clone();
+        }
+        if let Some(image) = verification.base_image.as_deref() {
+            super::trust_pack::tls_mode(source, Some(image), None)?
+                .measurement_policy()
+                .await?;
+        }
+    }
     super::validate_init_prover(
         config,
         chain_name.as_deref().unwrap_or_default(),
@@ -212,50 +228,8 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
         }
     };
 
-    // Resolve init keys. Active registration requires an owner-key reference.
-    // Owner, gas-wallet, and prover keys can be provisioned or self-generated.
     let registration_off = registration_is_off(registration);
-    let requires_provisioned_owner_key = declared
-        .values()
-        .any(|methods| methods.iter().any(|method| method == "passphrase"));
-    let owner_init = match owner_key_name.as_deref() {
-        Some(name) if config.keys.contains_key(name) => {
-            init_key_from_config(name, &config.keys[name], false)?
-        }
-        Some(_) if registration_off && !requires_provisioned_owner_key => {
-            synthesize_self_generated_key()
-        }
-        Some(name) => bail!("key '{name}' not found in [keys]"),
-        None if registration_off && !requires_provisioned_owner_key => {
-            synthesize_self_generated_key()
-        }
-        None if requires_provisioned_owner_key => bail!(
-            "passphrase disks require a provisioned es256k owner key \
-             (configure owner_key on the target or pass --owner-key)"
-        ),
-        None => bail!("owner_key must be set on target or via --owner-key"),
-    };
-    if requires_provisioned_owner_key {
-        if owner_init.mode != "provisioned" || owner_init.key_type != "es256k" {
-            bail!(
-                "passphrase disks require a provisioned es256k owner key \
-                 (configure owner_key on the target or pass --owner-key)"
-            );
-        }
-        let key_text = owner_init.private_key.as_deref().ok_or_else(|| {
-            anyhow::anyhow!("passphrase disks require provisioned owner key material")
-        })?;
-        let key_bytes = zeroize::Zeroizing::new(
-            hex::decode(key_text.trim().trim_start_matches("0x"))
-                .context("invalid owner key encoding for passphrase disk unlock")?,
-        );
-        anyhow::ensure!(
-            key_bytes.len() == 32,
-            "invalid es256k owner key length for passphrase disk unlock: expected 32 bytes"
-        );
-        k256::ecdsa::SigningKey::from_slice(&key_bytes)
-            .context("invalid es256k owner key for passphrase disk unlock")?;
-    }
+    let owner_init = super::init_owner_key(config, owner_key_name.as_deref().unwrap_or_default())?;
     let gas_init = match gas_wallet_name.as_deref() {
         Some(name) => match config.keys.get(name) {
             Some(spec) => init_key_from_config(name, spec, false)?,
@@ -323,12 +297,12 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
     let runtime_file = super::configure::RuntimeFile::read(&args.runtime)?;
     let mut init_config = InitConfig {
         thp: runtime_file.thp(&config.cloud.defaults.runtime, &target.runtime),
-        runtime_disks: super::configure::resolve_disks(target, &resolved.manifest)?,
+        runtime_disks: super::configure::resolve_disks(target, &resolved.inspection.manifest)?,
         runtime_cpu: super::configure::resolve_for_manifest(
             &args.runtime,
             &config.cloud.defaults.runtime,
             &target.runtime,
-            &resolved.manifest,
+            &resolved.inspection.manifest,
             &runtime_file,
         )?,
         local_ssd: state.disk_configuration.local_ssd()?,
@@ -371,9 +345,15 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
         init_config.owner_operations.op_expiry_seconds,
     );
 
+    let using_packs = verification.trust_pack.collateral_trust_pack.is_some();
+
     // 6. Show plan and confirm.
     eprintln!("{}", "Plan:".dimmed());
-    if reconcile_firewall {
+    if reconcile_firewall && using_packs {
+        eprintln!("  1. Wait for CVM portal and verify the signed workload policy");
+        eprintln!("  2. Open the workload ports on the existing firewall");
+        eprintln!("  3. Initialize workload");
+    } else if reconcile_firewall {
         eprintln!("  1. Open the workload ports on the existing firewall");
         eprintln!("  2. Wait for CVM portal");
         eprintln!("  3. Initialize workload");
@@ -454,9 +434,13 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
         gas_wallet: gas_wallet_name.unwrap_or_default(),
         prover_credential: prover_credential_name,
     };
-    state
-        .save(&env.data_dir)
-        .map_err(|e| anyhow::anyhow!("save deployment state before POST /init: {e}"))?;
+    // Leave cloud init retryable with corrected pack paths if the signed
+    // workload policy fails against the TLS-selected base image.
+    if !using_packs {
+        state
+            .save(&env.data_dir)
+            .map_err(|e| anyhow::anyhow!("save deployment state before POST /init: {e}"))?;
+    }
 
     // 7. Wait for portal.
     let mut step_count = 4;
@@ -464,26 +448,35 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
         step_count += 1;
     }
     let mut step = 1;
-    if reconcile_firewall {
+    let update_firewall = async |state: &DeployState, step| -> Result<()> {
         eprint!("  [{step}/{step_count}] Update firewall... ");
-        atakit_cloud::firewall::update_for_init(&state, &workload_ports, &ProcessRunner::default())
+        atakit_cloud::firewall::update_for_init(state, &workload_ports, &ProcessRunner::default())
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         eprintln!("{}", "done".green());
+        Ok(())
+    };
+    if reconcile_firewall && !using_packs {
+        update_firewall(&state, step).await?;
         step += 1;
     }
-    let verification = super::resume::saved_verification(&args, &state)?;
-    super::resume::prepare_inputs(
-        &mut state,
-        env,
-        &init_config,
-        remote_atawl_source.as_ref(),
-        unmeasured_tar.as_ref(),
-        args.init_upload_timeout,
-        initialization_timeout_secs,
-        args.pcr_policy.as_deref(),
-        verification,
-    )?;
+    let prepare = |state: &mut DeployState| {
+        let saved_verification = super::resume::saved_verification(&args, state)?;
+        super::resume::prepare_inputs(
+            state,
+            env,
+            &init_config,
+            remote_atawl_source.as_ref(),
+            unmeasured_tar.as_ref(),
+            args.init_upload_timeout,
+            initialization_timeout_secs,
+            args.pcr_policy.as_deref(),
+            saved_verification,
+        )
+    };
+    if !using_packs {
+        prepare(&mut state)?;
+    }
 
     eprint!("  [{step}/{step_count}] Wait for CVM portal... ");
     init::wait_for_portal(
@@ -498,59 +491,14 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
 
     eprint!("  [{step}/{step_count}] Verify portal TLS... ");
     let verified = {
-        let untrusted_portal_base_image_id = if args.measurements.is_none() {
-            Some(
-                init::read_untrusted_portal_base_image_id(&portal_host, status_port)
-                    .await
-                    .map_err(|error| anyhow::anyhow!("{error}"))?,
-            )
-        } else {
-            None
-        };
-        let measurement_policy = resolve_explicit_tls_measurement_policy(
-            args.measurements.as_deref(),
-            args.base_image.as_deref(),
-            untrusted_portal_base_image_id,
-            &args.measurement_publisher_key,
-            &env.data_dir,
+        let tls_mode = super::session_access::resolve_tls_mode(
+            &portal_host,
+            status_port,
+            &verification,
+            env,
             &init_config.chain,
         )
         .await?;
-        let tls_verification_trust =
-            init::load_tls_verification_trust(init::TlsVerificationTrustFiles {
-                gcp_ak_root_certs: &args.gcp_ak_root_cert,
-                azure_maa_certs: &args.azure_maa_cert,
-                aws_nitro_root_certs: &args.aws_nitro_root_cert,
-                amd_ark_root_certs: &args.amd_ark_root_cert,
-                amd_snp_crls: &args.amd_snp_crl,
-                amd_snp_security_policy: args.amd_snp_security_policy.as_deref(),
-                aws_document_maximum_age_seconds: args.aws_document_maximum_age_seconds,
-                aws_document_allowed_future_clock_difference_seconds: args
-                    .aws_document_allowed_future_clock_difference_seconds,
-            })
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let automata_read_strategy = init::tdx_dcap_automata_read_strategy(
-            &args.tdx_dcap_automata_read_strategy,
-            args.tdx_dcap_automata_multicall3_address.clone(),
-        )
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let tdx_dcap_collateral = init::tdx_dcap_collateral_config_with_read_strategy(
-            args.tdx_dcap_collateral.clone(),
-            args.tdx_dcap_pccs_url.clone(),
-            args.tdx_dcap_automata_collateral_rpc_url.clone(),
-            args.tdx_dcap_automata_pcs_dao.clone(),
-            automata_read_strategy,
-        )
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let tls_mode = init::portal_tls_mode_for_init_chain(
-            &init_config.chain,
-            tls_verification_trust,
-            tdx_dcap_collateral,
-            measurement_policy,
-            untrusted_portal_base_image_id,
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
         let verified_tls =
             atakit_attestation_client::portal::tls::bootstrap_portal_tls_with_target(
                 &portal_host,
@@ -576,6 +524,14 @@ pub async fn run(args: InitArgs, env: &Env, config: &Config) -> Result<()> {
         verified_tls
     };
     step += 1;
+    super::trust_pack::check_initialization(&verified, &state)?;
+    if using_packs {
+        if reconcile_firewall {
+            update_firewall(&state, step).await?;
+            step += 1;
+        }
+        prepare(&mut state)?;
+    }
     atakit_cloud::resume::record_prepared_certificate(
         &mut state,
         &env.data_dir,

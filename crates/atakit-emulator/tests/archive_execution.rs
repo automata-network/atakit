@@ -83,7 +83,7 @@ async fn build_real_atawl_fixture() -> BuiltFixture {
 
     fs::write(
         src_dir.join("atakit-workload.toml"),
-        r#"format = 17
+        r#"format = 18
 
 [package]
 measured-data = ["/config/app.conf"]
@@ -448,8 +448,8 @@ esac
 
 #[test]
 fn manifest_plan_refuses_unverified_registry_fallback_when_manifest_image_missing() {
-    let cfg: atakit_workload::config::WorkloadConfig = toml::from_str(
-        "format = 17\n[workload]\nname = \"missing-img-app\"\nversion = \"1.0.0\"\nbase-image-mode = \"any\"\ngpu = false\natakit-portal = true\nimage = \"registry.example.com/unverified:latest\"\n",
+    let cfg: atakit_workload::config::WorkloadConfig = atakit_workload::config::WorkloadConfig::load_from_str(
+        "format = 18\n[workload]\nname = \"missing-img-app\"\nversion = \"1.0.0\"\nbase-image-mode = \"any\"\ngpu = false\natakit-portal = true\nimage = \"registry.example.com/unverified:latest\"\n",
     )
     .unwrap();
     let manifest = atakit_workload::manifest::build_manifest(

@@ -188,9 +188,9 @@ fn is_link_local(address: IpAddr) -> bool {
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum DestinationError {
-    #[error("portal.host must be one DNS name or IP address without a scheme, path, port, credentials, or surrounding whitespace")]
+    #[error("target_portal.host must be one DNS name or IP address without a scheme, path, port, credentials, or surrounding whitespace")]
     InvalidHost,
-    #[error("portal.port must be between 1 and 65535")]
+    #[error("target_portal.port must be between 1 and 65535")]
     InvalidPort,
     #[error("the portal destination policy must allow at least one nonzero port")]
     EmptyPortPolicy,
@@ -198,7 +198,7 @@ pub enum DestinationError {
     EmptyCidrPolicy,
     #[error("portal port {0} is not allowed by the portal destination policy")]
     PortNotAllowed(u16),
-    #[error("portal.host could not be resolved")]
+    #[error("target_portal.host could not be resolved")]
     ResolutionFailed,
     #[error("the resolved portal address is always forbidden")]
     AddressForbidden,

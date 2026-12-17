@@ -69,7 +69,7 @@ pub fn validate_collateral_trust_pack(
     collateral_trust_inputs_from_all(std::slice::from_ref(pack))
 }
 
-fn merge_collateral_pack(
+pub(crate) fn merge_collateral_pack(
     inputs: &mut CollateralTrustInputs,
     pack: &TrustPack,
 ) -> Result<(), TrustPackError> {

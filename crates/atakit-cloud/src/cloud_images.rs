@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{CcType, PlatformKind};
 use crate::error::CloudError;
+use crate::resume::DeploymentLock;
+use crate::{CloudProviderConfig, CommandRunner, StepResult};
 
 /// Persisted state of images uploaded to cloud providers.
 ///
@@ -71,6 +73,126 @@ impl CloudImages {
         })
     }
 
+    /// Provider aliases and references which normalize to the same definition
+    /// must coordinate on the actual gallery version.
+    fn azure_key(
+        config: &CloudProviderConfig,
+        image_ref: &str,
+    ) -> Result<(String, String), CloudError> {
+        let subscription = config.subscription.as_deref().unwrap_or_default();
+        crate::azure::validate_image_scope(subscription, &config.region)?;
+        let names = crate::AzureResourceNames::for_azure("", image_ref, &config.region);
+        Ok((
+            format!(
+                "azure-gallery/{}/{}/{}",
+                subscription.to_ascii_lowercase(),
+                names.gallery_rg,
+                names.gallery
+            ),
+            format!("{}/{}", names.image_definition, names.image_version),
+        ))
+    }
+
+    /// A previous removal can outlive its lock. Check the saved Azure
+    /// target even when the caller uses another provider name.
+    fn check_pending_azure(
+        data_dir: &Path,
+        config: &CloudProviderConfig,
+        image_ref: &str,
+        retry_provider: Option<&str>,
+    ) -> Result<(), CloudError> {
+        let names = crate::AzureResourceNames::for_azure("", image_ref, &config.region);
+        for (reference, provider, record) in Self::load(data_dir)?.entries() {
+            if retry_provider == Some(provider) && reference == image_ref {
+                continue;
+            }
+            if let Some(crate::image_removal::ImageRemoval::Azure {
+                subscription,
+                resource_group,
+                gallery,
+                definition,
+                version,
+            }) = &record.removal
+            {
+                if config
+                    .subscription
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(subscription))
+                    && *resource_group == names.gallery_rg
+                    && *gallery == names.gallery
+                    && *definition == names.image_definition
+                    && *version == names.image_version
+                {
+                    return Err(CloudError::State {message: format!(
+                        "Azure image removal is incomplete. Run `atakit cloud image rm {reference} --provider {provider}` first"
+                    )});
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn lock_for_removal(
+        data_dir: &Path,
+        image_ref: &str,
+        provider: &str,
+        config: &CloudProviderConfig,
+    ) -> Result<DeploymentLock, CloudError> {
+        if config.platform != PlatformKind::Azure {
+            return Self::lock(data_dir, image_ref, provider);
+        }
+        let (scope, version) = Self::azure_key(config, image_ref)?;
+        let lock = DeploymentLock::acquire(data_dir, &scope, &version)?;
+        Self::check_pending_azure(data_dir, config, image_ref, Some(provider))?;
+        Ok(lock)
+    }
+
+    /// Reuse runs under shared locks. A miss must drop the read lock before
+    /// acquiring an exclusive one. The executor checks again under that lock.
+    pub async fn lock_for_upload(
+        data_dir: &Path,
+        image_ref: &str,
+        provider: &str,
+        config: &CloudProviderConfig,
+        force: bool,
+        runner: &dyn CommandRunner,
+    ) -> Result<(DeploymentLock, Option<StepResult>), CloudError> {
+        if config.platform != PlatformKind::Azure {
+            return Ok((Self::lock(data_dir, image_ref, provider)?, None));
+        }
+        let (scope, version) = Self::azure_key(config, image_ref)?;
+        let mut shared = !force;
+        // Uploading and publishing have independent durations. Let the OS
+        // release the lock when the writer exits, including after a crash.
+        let mut waiting = false;
+        loop {
+            if let Some(lock) = DeploymentLock::try_acquire(data_dir, &scope, &version, shared)? {
+                Self::check_pending_azure(data_dir, config, image_ref, None)?;
+                if !shared {
+                    return Ok((lock, None));
+                }
+                if let Some(resource_updates) = crate::azure::image::checked_version(
+                    config.subscription.as_deref().unwrap_or_default(),
+                    &config.region,
+                    image_ref,
+                    true,
+                    runner,
+                )
+                .await?
+                {
+                    return Ok((lock, Some(StepResult { resource_updates })));
+                }
+                shared = false;
+                continue;
+            }
+            if !waiting {
+                tracing::info!("waiting for the other operation on Azure image '{image_ref}'");
+                waiting = true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
     pub fn ensure_not_removing(&self, image_ref: &str, provider: &str) -> Result<(), CloudError> {
         if self
             .get(image_ref, provider)
@@ -100,8 +222,37 @@ impl CloudImages {
         })
     }
 
+    /// Merge changes with the latest records. Different image locks allow
+    /// parallel uploads, but all providers write the same images.json. Lock
+    /// its directory because the file itself is replaced on each save.
+    pub fn update(
+        data_dir: &Path,
+        change: impl FnOnce(&mut Self) -> Result<(), CloudError>,
+    ) -> Result<(), CloudError> {
+        let dir = data_dir.join("cloud");
+        std::fs::create_dir_all(&dir)?;
+        let lock = std::fs::File::open(&dir)?;
+        lock.lock()?;
+        let mut images = Self::load(data_dir)?;
+        change(&mut images)?;
+        images.save(data_dir)
+    }
+
+    pub fn record_upload(
+        data_dir: &Path,
+        image_ref: &str,
+        provider: &str,
+        record: CloudImage,
+    ) -> Result<(), CloudError> {
+        Self::update(data_dir, |images| {
+            images.ensure_not_removing(image_ref, provider)?;
+            images.record(image_ref, provider, record);
+            Ok(())
+        })
+    }
+
     /// Save to disk (atomic write).
-    pub fn save(&self, data_dir: &Path) -> Result<(), CloudError> {
+    pub(crate) fn save(&self, data_dir: &Path) -> Result<(), CloudError> {
         let path = Self::path(data_dir);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| CloudError::State {
@@ -179,6 +330,35 @@ mod tests {
             cc_types: vec![CcType::SevSnp, CcType::Tdx],
             uploaded_at: Utc::now(),
             removal: None,
+        }
+    }
+
+    #[test]
+    fn parallel_uploads_retain_each_image_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (start, path) = (&start, dir.path());
+                scope.spawn(move || {
+                    let mut record = sample_record();
+                    record.platform = PlatformKind::Azure;
+                    record.cloud_name = format!("base-v{i}");
+                    start.wait();
+                    CloudImages::record_upload(path, &format!("base:v{i}"), "azure", record)
+                        .unwrap();
+                });
+            }
+        });
+        let saved = CloudImages::load(dir.path()).unwrap();
+        for i in 0..8 {
+            assert_eq!(
+                saved
+                    .get(&format!("base:v{i}"), "azure")
+                    .unwrap()
+                    .cloud_name,
+                format!("base-v{i}")
+            );
         }
     }
 
