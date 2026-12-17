@@ -396,9 +396,9 @@ pub fn render_workload_plans(
     let mut networks = Map::new();
     let mut host_ports: BTreeSet<(u16, String)> = BTreeSet::new();
 
+    let runtime = crate::plan::runtime_hash(runtime_dir)?;
     for plan in plans {
         let workload = &plan.workload_name;
-        let runtime = crate::plan::runtime_hash(runtime_dir);
         for (name, dir) in &plan.shared_dirs {
             let id = crate::plan::shared_volume(&runtime, workload, name, dir.size);
             volumes.insert(
@@ -534,7 +534,7 @@ pub fn render_workload_plans(
                             .get(name)
                             .context("undeclared shared-dir")?;
                         let id = crate::plan::shared_volume(&runtime, workload, name, dir.size);
-                        mounts.push(json!({"type":"volume","source":id,"target":mount.target,
+                        mounts.push(json!({"type":"volume","source":id,"target":escape_compose_dollars(&mount.target),
                             "read_only":mount.access.read_only(),"volume":{"nocopy":true}}));
                         continue;
                     }

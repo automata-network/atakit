@@ -397,8 +397,11 @@ block number, it checks revocation and authenticates `getSignedWorkload` and
 `getSignedVariant` responses against the requested publisher-qualified IDs.
 It checks the signed workload's base-image permission and ordinary attribute
 requirements for the target platform and machine when both policies have valid
-signatures. A missing signature, or a signed-policy getter that reverts or returns
-no data, produces a warning and a `Continue? [y/N]` prompt before VM creation:
+signatures. If the variant signature is missing or the signed lookup reverts
+or returns no data, the CLI calls `getVariant` at the same block. A missing
+or mismatched variant stops deployment, including with `--yes`. For existing
+records, a missing or unavailable signature triggers a warning and a
+`Continue? [y/N]` prompt before VM creation.
 
 > Publisher policy signatures are missing or unavailable. Deployment may fail if
 > the selected image requires signed policies.

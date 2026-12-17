@@ -184,7 +184,7 @@ async fn records(
         vec![atakit_cvm_encoding::variant_id(profile_id.0, machine).into()]
     };
     for variant_id in variants {
-        let Some(result) = signed_response(
+        let result = signed_response(
             images
                 .getSignedVariant(image_id, profile_id, variant_id)
                 .block(block.into())
@@ -192,20 +192,41 @@ async fn records(
                 .await,
             &format!("base-image variant {profile_name}/{machine} ({variant_id})"),
             &mut warnings,
-        )?
-        else {
-            continue;
-        };
-        let image_policy = signed::getSignedVariantCall::abi_decode_returns_validate(
-            &(result,).abi_encode_params(),
-        )
-        .context("malformed signed variant response")?;
-        if image_policy.variantSignature.is_empty() {
+        )?;
+        let image_policy = result
+            .map(|response| {
+                signed::getSignedVariantCall::abi_decode_returns_validate(
+                    &(response,).abi_encode_params(),
+                )
+                .context("malformed signed variant response")
+            })
+            .transpose()?;
+        if image_policy
+            .as_ref()
+            .is_some_and(|p| p.variantSignature.is_empty())
+        {
             warnings.push(format!(
                 "Base-image variant {variant_id} has no publisher policy signature."
             ));
-            continue;
         }
+        let Some(image_policy) = image_policy.filter(|p| !p.variantSignature.is_empty()) else {
+            // getSignedVariant also reverts for a missing variant. Require the
+            // exact hierarchy at the same block before allowing a warning.
+            let record = images
+                .getVariant(image_id, profile_id, variant_id)
+                .block(block.into())
+                .call()
+                .await
+                .with_context(|| format!("cannot confirm published variant for {image} on {profile_name}/{machine} ({variant_id})"))?;
+            ensure!(
+                record.baseImage.name == image.name
+                    && record.baseImage.version == image.version
+                    && record.platformProfile.name == profile_name
+                    && B256::from(atakit_cvm_encoding::variant_id(profile_id.0, &record.variant.name)) == variant_id,
+                "registry returned the wrong variant for {image} on {profile_name}/{machine} ({variant_id})"
+            );
+            continue;
+        };
         signed::verify_variant(image_id, profile_id, variant_id, &image_policy)
             .context("base-image publisher signature or identity is invalid")?;
         if let Some(workload_policy) = &workload_policy {
@@ -377,6 +398,10 @@ mod tests {
             "altered workload",
             "unsigned variant",
             "wrong variant",
+            "missing variant",
+            "wrong unsigned variant",
+            "empty variant getter",
+            "missing unsigned variant",
             "azure no variants",
             "azure unrelated variants",
             "azure variant cap",
@@ -410,11 +435,17 @@ mod tests {
             if scenario == "altered workload" {
                 wp.spec.requirements.clear();
             }
-            if scenario == "unsigned variant" {
+            if matches!(scenario, "unsigned variant" | "missing unsigned variant") {
                 ip.variantSignature = Default::default();
             }
             let signed_workload = (wp,).abi_encode_params();
             let unsigned_variant = (ip.measurementVariant.clone(),).abi_encode_params();
+            let fallback = (
+                ip.baseImage.clone(),
+                ip.platformProfile.clone(),
+                ip.measurementVariant.clone(),
+            )
+                .abi_encode_params();
             let signed_image = (ip,).abi_encode_params();
             let pid: B256 = fixture["variants"][0]["profileId"]
                 .as_str()
@@ -488,6 +519,7 @@ mod tests {
                             let image_call = is("getBaseImage(bytes32)")
                                 || is("isBaseImageRevoked(bytes32)")
                                 || is("getSignedVariant(bytes32,bytes32,bytes32)")
+                                || is("getVariant(bytes32,bytes32,bytes32)")
                                 || is("getMeasurementVariantIds(bytes32)")
                                 || is("getMeasurementVariant(bytes32)");
                             assert_eq!(
@@ -546,13 +578,38 @@ mod tests {
                                 (ids,).abi_encode_params()
                             } else if is("getMeasurementVariant(bytes32)") {
                                 unsigned_variant.clone()
-                            } else if is("getSignedVariant(bytes32,bytes32,bytes32)") {
+                            } else if is("getSignedVariant(bytes32,bytes32,bytes32)")
+                                || is("getVariant(bytes32,bytes32,bytes32)")
+                            {
                                 assert_eq!(&input[74..138], hex::encode(pid));
-                                if scenario != "wrong variant" {
-                                    assert_eq!(&input[138..], hex::encode(vid));
+                                let expected = if matches!(
+                                    scenario,
+                                    "wrong variant" | "missing variant" | "wrong unsigned variant"
+                                ) {
+                                    atakit_cvm_encoding::variant_id(pid.0, "m6a.xlarge").into()
+                                } else {
+                                    vid
+                                };
+                                assert_eq!(&input[138..], hex::encode(expected));
+                                if is("getVariant(bytes32,bytes32,bytes32)") {
+                                    missing = matches!(
+                                        scenario,
+                                        "missing variant" | "missing unsigned variant"
+                                    );
+                                    fallback.clone()
+                                } else {
+                                    missing = matches!(
+                                        scenario,
+                                        "missing variant getter"
+                                            | "missing variant"
+                                            | "wrong unsigned variant"
+                                    );
+                                    if scenario == "empty variant getter" {
+                                        vec![]
+                                    } else {
+                                        signed_image.clone()
+                                    }
                                 }
-                                missing = scenario == "missing variant getter";
-                                signed_image.clone()
                             } else if is("getWorkload(bytes32)") {
                                 missing = scenario == "missing workload";
                                 (WorkloadSpec {
@@ -629,7 +686,10 @@ mod tests {
                         PlatformKind::Aws
                     },
                     CcType::SevSnp,
-                    if scenario == "wrong variant" {
+                    if matches!(
+                        scenario,
+                        "wrong variant" | "missing variant" | "wrong unsigned variant"
+                    ) {
                         "m6a.xlarge"
                     } else {
                         "m6a.large"
@@ -649,6 +709,7 @@ mod tests {
                         | "native image"
                         | "missing signed getter"
                         | "missing variant getter"
+                        | "empty variant getter"
                         | "empty signed getter"
                         | "unsigned workload"
                         | "unsigned variant"
@@ -659,6 +720,7 @@ mod tests {
                 scenario,
                 "missing signed getter"
                     | "missing variant getter"
+                    | "empty variant getter"
                     | "empty signed getter"
                     | "unsigned workload"
                     | "unsigned variant"
@@ -666,6 +728,16 @@ mod tests {
                 assert_eq!(result.as_ref().unwrap().len(), 1, "{scenario}");
             } else if let Ok(warnings) = &result {
                 assert!(warnings.is_empty(), "{scenario}");
+            }
+            if matches!(
+                scenario,
+                "missing variant" | "missing unsigned variant" | "wrong unsigned variant"
+            ) {
+                let message = format!("{:#}", result.as_ref().unwrap_err());
+                assert!(
+                    message.contains("variant") && message.contains("aws-sev-snp/m6a."),
+                    "{scenario}: {message}"
+                );
             }
             if azure {
                 let message = format!("{:#}", result.unwrap_err());

@@ -796,7 +796,7 @@ image = "app:latest"
 atakit-portal = false
 [workload.storage.client]
 shared-dir = "bus"
-mount-path = "/run/client"
+mount-path = "/run/${CLIENT_DIR}"
 access = ["read"]
 [dependencies.side]
 image = "worker:latest"
@@ -832,7 +832,7 @@ access = ["read","write"]
         "size=2097152,mode=1777,noexec,nosuid,nodev"
     );
     for (service, size, target, ro) in [
-        ("app", 67108864, "/run/client", true),
+        ("app", 67108864, "/run/$${CLIENT_DIR}", true),
         ("app-side", 1073741824, "/run/server", false),
     ] {
         let s = &doc["services"][service];

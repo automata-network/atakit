@@ -2154,7 +2154,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let name = format!(
             "atakit-mount-test-{}",
-            crate::plan::runtime_hash(dir.path())
+            crate::plan::runtime_hash(dir.path()).unwrap()
         );
         let mut spec = launch_spec();
         spec.storage_mounts = vec![BabyStorageMount {

@@ -17,9 +17,12 @@ use atakit_workload::{
 };
 use serde::{Deserialize, Serialize};
 
-pub(crate) fn runtime_hash(dir: &Path) -> String {
+// Compose resolves the runtime directory before rendering. The daemon must
+// use the same path even when ATAKIT_DATA_DIR contains a dot component.
+pub(crate) fn runtime_hash(dir: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(dir.as_os_str().as_encoded_bytes()))[..12].to_string()
+    let dir = std::fs::canonicalize(dir).context("resolve emulator runtime directory")?;
+    Ok(hex::encode(Sha256::digest(dir.as_os_str().as_encoded_bytes()))[..12].to_string())
 }
 
 // Compose and separately started baby containers must use the same named
@@ -1149,6 +1152,19 @@ fn sorted_unique(items: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_hash_matches_compose_for_dotted_data_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("./data/emulator/example");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let canonical = runtime.canonicalize().unwrap();
+        assert_eq!(
+            runtime_hash(&runtime).unwrap(),
+            runtime_hash(&canonical).unwrap()
+        );
+        assert!(runtime_hash(&runtime.join("missing")).is_err());
+    }
 
     fn test_cpus(range: std::ops::RangeInclusive<u32>) -> BTreeSet<u32> {
         range.collect()

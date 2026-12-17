@@ -704,7 +704,7 @@ pub async fn run_foreground_with_startup_lock(
         .publisher_fingerprint
         .clone()
         .unwrap_or_else(|| B256::ZERO.to_string());
-    let runtime_hash = crate::plan::runtime_hash(dir);
+    let runtime_hash = crate::plan::runtime_hash(dir)?;
 
     for (w, snapshot) in p.launch.workloads.iter().zip(&frozen) {
         private_dir(&dir.join("data").join(&w.name))?;
