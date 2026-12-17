@@ -72,6 +72,11 @@ impl CloudProvider for QemuProvider {
     }
 
     async fn plan_deploy(&self, opts: &DeployOptions) -> Result<DeployPlan, CloudError> {
+        if !opts.attached_disks.is_empty() {
+            return Err(CloudError::Config {
+                message: "--attach-disk is supported only for AWS, Azure, and GCP targets".into(),
+            });
+        }
         // The base disk must be a local file — qemu can't "verify in cloud".
         let base_disk = opts
             .source_image_path
@@ -98,11 +103,13 @@ impl CloudProvider for QemuProvider {
             .workload_disks
             .iter()
             .map(|(disk_name, index, size_gb)| DiskSpec {
+                performance: None,
                 name: format!("{}-{disk_name}", opts.instance_name),
                 device_name: disk_name.clone(),
                 index: *index,
                 size_gb: *size_gb,
                 disk_type: "qcow2".to_string(),
+                existing: false,
             })
             .collect();
 
@@ -110,6 +117,11 @@ impl CloudProvider for QemuProvider {
             .metadata
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
+            .chain(
+                opts.init_auth
+                    .iter()
+                    .map(|value| ("atakit-init-auth".to_string(), value.clone())),
+            )
             .collect();
 
         let mut steps = vec![
@@ -128,7 +140,9 @@ impl CloudProvider for QemuProvider {
         ];
 
         if !opts.skip_init {
-            steps.push(DeployStep::WaitForPortal { timeout_secs: 300 });
+            steps.push(DeployStep::WaitForPortal {
+                timeout_secs: crate::init::PORTAL_READINESS_TIMEOUT_SECONDS,
+            });
             steps.push(DeployStep::InitializeWorkload {
                 archive_path: opts.archive_path.clone(),
             });

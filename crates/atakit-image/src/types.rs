@@ -36,6 +36,26 @@ impl ImageRef {
             tag: tag.into(),
         }
     }
+
+    /// Returns true if both repository and tag are single safe path components.
+    pub fn has_safe_path_components(&self) -> bool {
+        is_safe_path_component(&self.repository) && is_safe_path_component(&self.tag)
+    }
+}
+
+fn is_safe_path_component(segment: &str) -> bool {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.contains('/')
+        || segment.contains('\\')
+        || segment.contains('\0')
+    {
+        return false;
+    }
+    let mut components = std::path::Path::new(segment).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
 }
 
 impl FromStr for ImageRef {
@@ -46,8 +66,12 @@ impl FromStr for ImageRef {
             .split_once(':')
             .ok_or_else(|| ImageError::InvalidImageRef(s.to_string()))?;
 
-        if repository.contains('/') {
+        if !is_safe_path_component(repository) {
             return Err(ImageError::InvalidRepository(repository.to_string()));
+        }
+
+        if !is_safe_path_component(tag) {
+            return Err(ImageError::InvalidImageRef(s.to_string()));
         }
 
         Ok(ImageRef {
@@ -354,5 +378,29 @@ mod tests {
     fn parse_atabi_no_suffix() {
         // No platform suffix - the stem is just "foo"
         assert_eq!(asset("foo.atabi").kind(), AssetKind::Unknown);
+    }
+
+    #[test]
+    fn image_ref_rejects_path_traversal_and_empty_components() {
+        for bad in [
+            "example:/etc",
+            "example:../other",
+            "example:a/b",
+            "example:a\\b",
+            "example:.",
+            "example:..",
+            "example:",
+            "..:v1",
+            ".:v1",
+            ":v1",
+            "a/b:v1",
+            "a\\b:v1",
+        ] {
+            assert!(bad.parse::<ImageRef>().is_err(), "expected error for {bad}");
+        }
+        let ok: ImageRef = "automata-linux:v0.4.1-debug".parse().unwrap();
+        assert_eq!(ok.repository, "automata-linux");
+        assert_eq!(ok.tag, "v0.4.1-debug");
+        assert!(ok.has_safe_path_components());
     }
 }

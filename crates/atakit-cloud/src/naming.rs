@@ -37,16 +37,10 @@ impl ResourceNames {
 
 /// Azure resource names for cloud deployments.
 ///
-/// Storage account, gallery, image definition, and image version are scoped to
-/// `(region, image_ref)` so concurrent deploys of the same image share the same
-/// uploaded VHD and gallery image. Only `resource_group`, `nsg`, and `instance`
-/// are per-instance.
+/// The gallery is regional. Image definitions are shared across deployments.
 pub struct AzureResourceNames {
     /// Resource group: `{instance}-rg`.
     pub resource_group: String,
-    /// Storage account holding the uploaded VHD. Shared across all deploys of
-    /// the same `(region, image_ref)`. Format: `atakit{18-hex}` (24 chars).
-    pub storage_account: String,
     /// Gallery resource group: `atakit-images-{region}` (shared across deployments).
     pub gallery_rg: String,
     /// Compute Gallery: `atakit_{region}_gallery` — one per region, shared
@@ -65,15 +59,9 @@ pub struct AzureResourceNames {
 impl AzureResourceNames {
     /// Derive Azure resource names from instance name, image reference, and
     /// region.
-    ///
-    /// The storage account is deterministically derived from `(region,
-    /// image_ref)`. Subsequent deploys of the same image discover and reuse
-    /// the same storage account and gallery image version — avoiding redundant
-    /// VHD uploads across instances.
     pub fn for_azure(instance_name: &str, image_ref: &str, region: &str) -> Self {
         Self {
             resource_group: format!("{}-rg", sanitize(instance_name, 87)),
-            storage_account: azure_shared_storage_account(region, image_ref),
             gallery_rg: format!("atakit-images-{}", sanitize(region, 73)),
             gallery: format!("atakit_{}_gallery", sanitize_azure_gallery(region, 55)),
             image_definition: sanitize(image_ref, 80),
@@ -84,26 +72,23 @@ impl AzureResourceNames {
     }
 }
 
-/// Deterministic storage account name shared across deploys of the same
-/// `(region, image_ref)`. Format: `atakit{6-hex-of-image-hash}{region}`.
-/// Lowercase alphanum, 24-char max. The hash is over `image_ref` only — so
-/// every region uses the same prefix for the same image and the trailing
-/// region disambiguates regional resources. Region is truncated if needed to
-/// fit the 24-char Azure limit.
-fn azure_shared_storage_account(region: &str, image_ref: &str) -> String {
+/// Azure storage names are globally unique and limited to 24 lowercase
+/// letters and digits. Hash both full identifiers with an unambiguous separator.
+pub fn azure_storage_account(subscription: &str, region: &str) -> String {
     use sha2::{Digest, Sha256};
-    const PREFIX: &str = "atakit";
-    const MAX: usize = 24;
-    let d = Sha256::digest(image_ref.as_bytes());
-    let hash6: String = d.iter().take(3).map(|b| format!("{b:02x}")).collect();
-    let region_san: String = region
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    let budget = MAX.saturating_sub(PREFIX.len() + hash6.len());
-    let region_trunc: String = region_san.chars().take(budget).collect();
-    format!("{PREFIX}{hash6}{region_trunc}")
+    let digest = Sha256::new()
+        .chain_update(subscription.trim().to_ascii_lowercase())
+        .chain_update([0])
+        .chain_update(region.trim().to_ascii_lowercase())
+        .finalize();
+    format!("atakit{}", hex::encode(&digest[..9]))
+}
+
+/// Keep the complete, case-sensitive image reference independent of the
+/// sanitized gallery name and the local (possibly decompressed) filename.
+pub fn azure_vhd_blob(image_ref: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{}/azure_disk.vhd", hex::encode(Sha256::digest(image_ref)))
 }
 
 /// Sanitize for Azure gallery name: alphanum + underscores.
@@ -223,30 +208,51 @@ mod tests {
     }
 
     #[test]
-    fn azure_storage_account_is_image_scoped() {
-        // Same image + same region → same storage account (shared across
-        // every instance of that image). Different instance names must NOT
-        // change the storage account name.
-        let a = AzureResourceNames::for_azure("inst-a", "dev-baseimage:v0.0.2", "eastus");
-        let b = AzureResourceNames::for_azure("inst-b", "dev-baseimage:v0.0.2", "eastus");
-        assert_eq!(a.storage_account, b.storage_account);
-        // Different image_ref → different storage account.
-        let c = AzureResourceNames::for_azure("inst-a", "dev-baseimage:v0.0.3", "eastus");
-        assert_ne!(a.storage_account, c.storage_account);
-        // Different region → different storage account (regional resource).
-        let d = AzureResourceNames::for_azure("inst-a", "dev-baseimage:v0.0.2", "westus");
-        assert_ne!(a.storage_account, d.storage_account);
-        assert!(a.storage_account.starts_with("atakit"));
-        assert!(a.storage_account.ends_with("eastus"));
-        assert!(a.storage_account.len() <= 24);
+    fn azure_storage_account_is_subscription_and_region_scoped() {
+        let name = azure_storage_account("sub-a", "eastus");
+        assert_eq!(name, "atakit47e06716b599c43c2e");
+        assert_eq!(name, azure_storage_account(" SUB-A ", "EastUS"));
+        assert_ne!(name, azure_storage_account("sub-b", "eastus"));
+        assert_ne!(name, azure_storage_account("sub-a", "westus"));
+        assert_ne!(
+            azure_storage_account("a", "bc"),
+            azure_storage_account("ab", "c")
+        );
+        let long = azure_storage_account("sub-a", "a-very-long-region-name1");
+        assert_ne!(
+            long,
+            azure_storage_account("sub-a", "a-very-long-region-name2")
+        );
+        assert_eq!(long.len(), 24);
+        assert!(long
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
     }
 
     #[test]
-    fn azure_storage_account_length_for_long_region() {
-        // Region truncates to fit 24-char Azure limit; trailing chars dropped.
-        let n = AzureResourceNames::for_azure("inst", "img:v1", "southeastasia");
-        assert!(n.storage_account.len() <= 24);
-        assert!(n.storage_account.starts_with("atakit"));
+    fn azure_blob_uses_exact_reference_even_when_gallery_names_match() {
+        let refs = [
+            "base:v1.2.3",
+            "base:v1.2.4",
+            "base:v1.2.3-debug",
+            "base:v1-2-3",
+            "Base:v1.2.3",
+        ];
+        assert_eq!(sanitize(refs[0], 80), sanitize(refs[3], 80));
+        let blobs = refs.map(azure_vhd_blob);
+        assert_eq!(
+            blobs[0],
+            "6f44b8dad30d09078be0f1f261ed4929fcdcc28235fd8447fa448407197029fb/azure_disk.vhd"
+        );
+        assert_eq!(
+            blobs.iter().collect::<std::collections::HashSet<_>>().len(),
+            refs.len()
+        );
+        let prefix = "x".repeat(80);
+        assert_ne!(
+            azure_vhd_blob(&prefix),
+            azure_vhd_blob(&format!("{prefix}-debug"))
+        );
     }
 
     #[test]
@@ -267,8 +273,5 @@ mod tests {
         assert_eq!(names.gallery, "atakit_eastus_gallery");
         assert_eq!(names.image_definition, "automata-linux-v0-1-6");
         assert_eq!(names.image_version, "1.0.0");
-        assert!(names.storage_account.starts_with("atakit"));
-        assert!(names.storage_account.ends_with("eastus"));
-        assert!(names.storage_account.len() <= 24);
     }
 }

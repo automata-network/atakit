@@ -81,6 +81,10 @@ pub enum DeployStep {
         resource_group: Option<String>,
     },
     CreateInstance {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        spot: bool,
+        #[serde(default)]
+        boot_disk_performance: Option<crate::disk_profiles::DiskPerformance>,
         instance_name: String,
         machine_type: String,
         zone: String,
@@ -89,6 +93,7 @@ pub enum DeployStep {
         metadata: Vec<(String, String)>,
         disks: Vec<DiskSpec>,
         boot_disk_size_gb: Option<u64>,
+        static_ip: Option<String>,
     },
     WaitForPortal {
         timeout_secs: u64,
@@ -102,18 +107,16 @@ pub enum DeployStep {
         region: String,
     },
     UploadImageAzure {
-        resource_group: String,
-        storage_account: String,
-        gallery_rg: String,
-        gallery: String,
-        image_definition: String,
-        image_version: String,
+        /// Original reference, before gallery name sanitization.
+        image_ref: String,
         source_path: Option<String>,
         certs_dir: Option<String>,
         cc_types: Vec<CcType>,
         force: bool,
     },
     CreateInstanceAzure {
+        #[serde(default)]
+        availability_zone: Option<String>,
         instance_name: String,
         vm_size: String,
         image_id: String,
@@ -125,6 +128,8 @@ pub enum DeployStep {
         metadata: Vec<(String, String)>,
         disks: Vec<DiskSpec>,
         boot_disk_size_gb: Option<u64>,
+        static_ip: Option<String>,
+        static_ip_resource_group: Option<String>,
     },
     // AWS-specific steps.
     UploadImageAws {
@@ -142,6 +147,8 @@ pub enum DeployStep {
         force: bool,
     },
     CreateInstanceAws {
+        #[serde(default)]
+        boot_disk_performance: Option<crate::disk_profiles::DiskPerformance>,
         instance_name: String,
         instance_type: String,
         /// AMI name; the AMI id is resolved by name at execution time.
@@ -150,6 +157,7 @@ pub enum DeployStep {
         metadata: Vec<(String, String)>,
         disks: Vec<DiskSpec>,
         boot_disk_size_gb: Option<u64>,
+        static_ip: Option<String>,
     },
     // QEMU-specific steps.
     /// Provision a local QEMU instance: create the boot-disk qcow2 overlay,
@@ -176,7 +184,10 @@ pub enum DeployStep {
 /// Persistent disk specification.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiskSpec {
-    /// Cloud disk resource name (e.g. `{instance}-{disk_name}`).
+    #[serde(default)]
+    pub performance: Option<crate::disk_profiles::DiskPerformance>,
+    /// Cloud disk resource name (e.g. `{instance}-{disk_name}`, or an
+    /// operator-supplied existing disk name when `existing` is true).
     pub name: String,
     /// Manifest disk name, used as device-name/serial for CVM agent discovery.
     pub device_name: String,
@@ -184,6 +195,10 @@ pub struct DiskSpec {
     pub index: u32,
     pub size_gb: u64,
     pub disk_type: String,
+    /// True when attaching a pre-existing operator-managed disk instead of
+    /// creating a fresh disk for this deployment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub existing: bool,
 }
 
 /// A destroy execution plan.
@@ -213,6 +228,9 @@ pub enum DestroyStep {
         name: String,
     },
     // Azure-specific destroy steps.
+    DeleteAzureResource {
+        resource: crate::provisioning_cleanup::AzureResource,
+    },
     DeleteResourceGroup {
         name: String,
     },
@@ -331,14 +349,14 @@ impl fmt::Display for DeployStep {
                 write!(f, "Create resource group '{name}'")
             }
             DeployStep::UploadImageAzure {
-                image_definition,
+                image_ref,
                 source_path,
                 ..
             } => {
                 if source_path.is_some() {
-                    write!(f, "Upload base image '{image_definition}'")
+                    write!(f, "Upload base image '{image_ref}'")
                 } else {
-                    write!(f, "Verify base image '{image_definition}'")
+                    write!(f, "Verify base image '{image_ref}'")
                 }
             }
             DeployStep::CreateInstanceAzure { instance_name, .. } => {
@@ -381,6 +399,9 @@ impl fmt::Display for DestroyStep {
             DestroyStep::DeleteBucket { name } => write!(f, "Delete GCS bucket '{name}'"),
             DestroyStep::DeleteResourceGroup { name } => {
                 write!(f, "Delete resource group '{name}'")
+            }
+            DestroyStep::DeleteAzureResource { resource } => {
+                write!(f, "Delete Azure resource '{}'", resource.id)
             }
             DestroyStep::DeleteImageVersion {
                 image_definition,

@@ -7,6 +7,8 @@ use crate::types::ImageRef;
 /// Image subcommand.
 #[derive(Subcommand)]
 pub enum ImageCommand {
+    /// Inspect a local image's claimed publisher identity and downloaded platforms (unverified local metadata)
+    Inspect(InspectArgs),
     /// List available CVM base image releases
     #[command(name = "ls")]
     Ls(LsArgs),
@@ -51,11 +53,11 @@ pub struct LsArgs {
 /// Arguments for `image pull`.
 #[derive(Args)]
 pub struct PullArgs {
-    /// Release tag to pull (e.g. "automata-linux:v0.5.0").
+    /// Release tag to pull (e.g. "automata-linux:v0.2.6-debug").
     /// If omitted, the latest release containing disk images is used.
     pub image: Option<ImageRef>,
 
-    /// Comma-separated list of platforms: gcp,aws,azure.
+    /// Comma-separated list of platforms: gcp,aws,azure,qemu.
     /// If omitted, all platforms are pulled.
     pub csps: Option<String>,
 }
@@ -63,14 +65,14 @@ pub struct PullArgs {
 /// Arguments for `image rm`.
 #[derive(Args)]
 pub struct RmArgs {
-    /// Release tag to remove (e.g. "automata-linux:v0.5.0")
+    /// Release tag to remove (e.g. "automata-linux:v0.2.6-debug")
     pub tag: ImageRef,
 }
 
 /// Arguments for `image export`.
 #[derive(Args)]
 pub struct ExportArgs {
-    /// Image reference to export (e.g. "automata-linux:v0.1.6")
+    /// Image reference to export (e.g. "automata-linux:v0.2.6-debug")
     pub image: ImageRef,
 
     /// Output directory (default: current directory)
@@ -91,4 +93,14 @@ pub struct ImportArgs {
     /// Overwrite existing files in the store
     #[arg(long)]
     pub force: bool,
+}
+
+/// Arguments for `image inspect`.
+#[derive(Args)]
+pub struct InspectArgs {
+    /// Local image reference (e.g. "automata-linux:v0.3.0-debug")
+    pub image: ImageRef,
+    /// Print machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
 }

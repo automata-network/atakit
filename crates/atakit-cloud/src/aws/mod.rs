@@ -1,4 +1,5 @@
 pub mod deps;
+pub mod disk;
 pub mod firewall;
 pub mod image;
 pub mod instance;
@@ -42,6 +43,13 @@ impl CloudProvider for AwsProvider {
     }
 
     async fn plan_deploy(&self, opts: &DeployOptions) -> Result<DeployPlan, CloudError> {
+        crate::init::validate_attach_disks_for_platform(
+            crate::PlatformKind::Aws,
+            &opts.attached_disks,
+        )?;
+        if let Some(allocation_id) = &opts.static_ip {
+            instance::validate_static_ip_allocation_id(allocation_id)?;
+        }
         let names = ResourceNames::for_aws(&opts.instance_name, &opts.image_ref);
         let mut steps = vec![DeployStep::CheckDeps];
 
@@ -63,21 +71,39 @@ impl CloudProvider for AwsProvider {
             ports,
         });
 
-        // Disks from the workload manifest. AWS creates EBS data volumes
-        // inline with run-instances (DeleteOnTermination=true), so there is
-        // no separate CreateDisks step.
+        // CreateInstanceAws creates each fresh workload volume separately,
+        // records its returned ID, and attaches it with DeleteOnTermination=true;
+        // pre-existing volumes from --attach-disk are attached with
+        // DeleteOnTermination=false and preserved on destroy.
         let mut disks = Vec::new();
         for (disk_name, index, size_gb) in &opts.workload_disks {
-            disks.push(DiskSpec {
-                name: format!("{}-{disk_name}", names.instance),
-                device_name: disk_name.clone(),
-                index: *index,
-                size_gb: *size_gb,
-                disk_type: "gp3".to_string(),
-            });
+            disk::device_name(*index)?;
+            if let Some(volume_id) = opts.attached_disks.get(disk_name) {
+                disks.push(DiskSpec {
+                    performance: None,
+                    name: volume_id.clone(),
+                    device_name: disk_name.clone(),
+                    index: *index,
+                    size_gb: *size_gb,
+                    disk_type: "existing".to_string(),
+                    existing: true,
+                });
+            } else {
+                let mut spec = DiskSpec {
+                    performance: None,
+                    name: format!("{}-{disk_name}", names.instance),
+                    device_name: disk_name.clone(),
+                    index: *index,
+                    size_gb: *size_gb,
+                    disk_type: "gp3".to_string(),
+                    existing: false,
+                };
+                opts.disk_configuration.apply(&mut spec);
+                disks.push(spec);
+            }
         }
-
         steps.push(DeployStep::CreateInstanceAws {
+            boot_disk_performance: opts.disk_configuration.boot.clone(),
             instance_name: names.instance.clone(),
             instance_type: opts.target.vmtype.clone(),
             image_name: names.image.clone(),
@@ -86,13 +112,21 @@ impl CloudProvider for AwsProvider {
                 .metadata
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
+                .chain(
+                    opts.init_auth
+                        .iter()
+                        .map(|value| ("atakit-init-auth".to_string(), value.clone())),
+                )
                 .collect(),
             disks,
             boot_disk_size_gb: opts.boot_disk_size_gb,
+            static_ip: opts.static_ip.clone(),
         });
 
         if !opts.skip_init {
-            steps.push(DeployStep::WaitForPortal { timeout_secs: 300 });
+            steps.push(DeployStep::WaitForPortal {
+                timeout_secs: crate::init::PORTAL_READINESS_TIMEOUT_SECONDS,
+            });
             steps.push(DeployStep::InitializeWorkload {
                 archive_path: opts.archive_path.clone(),
             });
@@ -192,6 +226,7 @@ impl CloudProvider for AwsProvider {
             }
 
             DeployStep::CreateInstanceAws {
+                boot_disk_performance,
                 instance_name,
                 instance_type,
                 image_name,
@@ -199,18 +234,71 @@ impl CloudProvider for AwsProvider {
                 metadata,
                 disks,
                 boot_disk_size_gb,
+                static_ip,
             } => {
-                let ami_id = image::find_ami(&self.region, image_name, runner)
-                    .await?
-                    .ok_or_else(|| CloudError::InstanceError {
-                        message: format!("AMI '{image_name}' not found"),
-                    })?;
-                let sg_id = firewall::find_security_group(&self.region, security_group, runner)
-                    .await?
-                    .ok_or_else(|| CloudError::InstanceError {
-                        message: format!("security group '{security_group}' not found"),
-                    })?;
-                let subnet = instance::find_subnet(&self.region, runner).await?;
+                let (ami_id, sg_id, subnet) = if let Some(saved) =
+                    runner.recorded_creation("instance").await?
+                {
+                    let crate::provisioning::CreateRequest::Aws { args } = saved.request else {
+                        return Err(crate::provisioning::error("wrong AWS creation record"));
+                    };
+                    let get = |key: &str| {
+                        args.windows(2)
+                            .find(|a| a[0] == key)
+                            .map(|a| a[1].clone())
+                            .ok_or_else(|| {
+                                crate::provisioning::error(format!("saved AWS request lacks {key}"))
+                            })
+                    };
+                    (
+                        get("--image-id")?,
+                        get("--security-group-ids")?,
+                        get("--subnet-id")?,
+                    )
+                } else {
+                    let ami = image::find_ami(&self.region, image_name, runner)
+                        .await?
+                        .ok_or_else(|| crate::provisioning::error("AWS image not found"))?;
+                    let group = firewall::find_security_group(&self.region, security_group, runner)
+                        .await?
+                        .ok_or_else(|| {
+                            crate::provisioning::error("AWS security group not found")
+                        })?;
+                    let mut required_zone: Option<String> = None;
+                    for spec in disks.iter().filter(|d| d.existing) {
+                        let (_, vol_zone) =
+                            disk::validate_existing_volume(&self.region, spec, None, runner)
+                                .await?;
+                        if let Some(ref existing_zone) = required_zone {
+                            if *existing_zone != vol_zone {
+                                return Err(CloudError::DiskError {
+                                    message: format!(
+                                        "existing AWS volumes must be in the same availability zone; '{}' is in '{}' while another attached volume is in '{}'",
+                                        spec.name, vol_zone, existing_zone
+                                    ),
+                                });
+                            }
+                        } else {
+                            required_zone = Some(vol_zone);
+                        }
+                    }
+                    let subnet = match required_zone.as_deref() {
+                        Some(zone) => {
+                            let vpc_id =
+                                firewall::security_group_vpc_id(&self.region, &group, runner)
+                                    .await?;
+                            instance::find_subnet_in_zone(
+                                &self.region,
+                                Some(zone),
+                                Some(&vpc_id),
+                                runner,
+                            )
+                            .await?
+                        }
+                        None => instance::find_subnet(&self.region, runner).await?,
+                    };
+                    (ami, group, subnet)
+                };
 
                 let (instance_id, ip) = instance::create_instance(
                     &self.region,
@@ -220,12 +308,40 @@ impl CloudProvider for AwsProvider {
                     &sg_id,
                     &subnet,
                     metadata,
-                    disks,
+                    &[],
                     *boot_disk_size_gb,
+                    boot_disk_performance.as_ref(),
+                    static_ip.as_deref(),
                     runner,
                 )
                 .await?;
 
+                if !disks.is_empty() {
+                    let zone = disk::subnet_zone(&self.region, &subnet, runner).await?;
+                    for spec in disks {
+                        if spec.existing {
+                            let observed = disk::attach_existing(
+                                &self.region,
+                                &zone,
+                                &instance_id,
+                                spec,
+                                runner,
+                            )
+                            .await?;
+                            runner
+                                .record_attached_disk(&crate::disk_inventory::AttachedDisk {
+                                    name: spec.name.clone(),
+                                    device_name: spec.device_name.clone(),
+                                    id: Some(observed.id),
+                                    index: Some(spec.index),
+                                })
+                                .await?;
+                        } else {
+                            let disk = disk::create(&self.region, &zone, spec, runner).await?;
+                            disk::attach(&self.region, &instance_id, &disk, runner).await?;
+                        }
+                    }
+                }
                 updates.instance = Some(instance_id);
                 updates.external_ip = Some(ip);
             }
@@ -269,8 +385,15 @@ impl CloudProvider for AwsProvider {
         let mut steps = Vec::new();
 
         // Terminate the instance first; EBS data volumes auto-delete with it.
+        // AWS detaches its Elastic IP but keeps the operator-owned allocation.
         if let Some(ref id) = aws.instance {
             steps.push(DestroyStep::DeleteInstance { name: id.clone() });
+        }
+        if !opts.preserve.contains(&"disks".into()) && !aws.disks.is_empty() {
+            steps.push(DestroyStep::DeleteDisks {
+                names: aws.disks.clone(),
+                resource_group: None,
+            });
         }
 
         // Delete the security group (unless preserved).
@@ -302,6 +425,12 @@ impl CloudProvider for AwsProvider {
         _verbose: bool,
     ) -> Result<(), CloudError> {
         match step {
+            DestroyStep::DeleteDisks { names, .. } => {
+                for id in names {
+                    disk::delete(&self.region, id, runner).await?;
+                }
+                Ok(())
+            }
             DestroyStep::DeleteInstance { name } => {
                 instance::terminate_instance(&self.region, name, runner).await
             }
@@ -314,10 +443,10 @@ impl CloudProvider for AwsProvider {
             DestroyStep::DeleteS3Bucket { name } => image::delete_bucket(name, runner).await,
 
             // GCP / Azure / QEMU steps.
-            DestroyStep::DeleteDisks { .. }
-            | DestroyStep::DeleteFirewall { .. }
+            DestroyStep::DeleteFirewall { .. }
             | DestroyStep::DeleteImage { .. }
             | DestroyStep::DeleteBucket { .. }
+            | DestroyStep::DeleteAzureResource { .. }
             | DestroyStep::DeleteResourceGroup { .. }
             | DestroyStep::DeleteImageVersion { .. }
             | DestroyStep::DeleteImageDefinition { .. }
@@ -411,6 +540,11 @@ mod tests {
 
     fn test_target() -> CloudTarget {
         CloudTarget {
+            spot: false,
+            availability_zone: None,
+            boot_disk: Default::default(),
+            disks: Default::default(),
+            runtime: Default::default(),
             provider: "test-aws".to_string(),
             vmtype: "m6a.large".to_string(),
             uefi: None,
@@ -419,16 +553,20 @@ mod tests {
             name: None,
             metadata: BTreeMap::new(),
             boot_disk_size: None,
+            static_ip: None,
+            static_ip_resource_group: None,
             chain: Some("testnet".to_string()),
             registration: None,
             owner_key: Some("owner".to_string()),
             gas_wallet: Some("gas".to_string()),
-            sp1_payer: None,
+            prover_credential: None,
         }
     }
 
     fn test_deploy_opts() -> DeployOptions {
         DeployOptions {
+            disk_configuration: Default::default(),
+            init_auth: None,
             instance_name: "test-instance".to_string(),
             target_name: "test-target".to_string(),
             target: test_target(),
@@ -447,7 +585,10 @@ mod tests {
             workload_ports: Vec::new(),
             portal_ports: Default::default(),
             workload_disks: Vec::new(),
+            attached_disks: BTreeMap::new(),
             boot_disk_size_gb: None,
+            static_ip: None,
+            static_ip_resource_group: None,
         }
     }
 
@@ -499,5 +640,104 @@ mod tests {
         assert!(ports.contains(&"3000/tcp".to_string()));
         assert!(!ports.contains(&"2024/tcp".to_string()));
         assert!(!ports.contains(&"1024/tcp".to_string()));
+    }
+
+    #[tokio::test]
+    async fn plan_deploy_passes_static_ip_allocation_to_instance_creation() {
+        let provider = AwsProvider::new("us-east-1".to_string());
+        let mut opts = test_deploy_opts();
+        opts.static_ip = Some("eipalloc-0123456789abcdef0".to_string());
+
+        let plan = provider.plan_deploy(&opts).await.unwrap();
+        let allocation = plan.steps.iter().find_map(|step| match step {
+            DeployStep::CreateInstanceAws { static_ip, .. } => static_ip.as_deref(),
+            _ => None,
+        });
+        assert_eq!(allocation, opts.static_ip.as_deref());
+    }
+
+    #[tokio::test]
+    async fn plan_deploy_rejects_static_ip_values_that_are_not_allocation_ids() {
+        let provider = AwsProvider::new("us-east-1".into());
+        for invalid in ["", "203.0.113.10", "my-ip", "eipalloc-", "eipalloc-xyz"] {
+            let mut opts = test_deploy_opts();
+            opts.static_ip = Some(invalid.into());
+            let err = provider.plan_deploy(&opts).await.err().expect(invalid);
+            assert!(err.to_string().contains("Elastic IP allocation ID"));
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_deploy_marks_attached_volumes_existing_and_preserves_them_on_destroy() {
+        let provider = AwsProvider::new("us-east-2".into());
+        let mut opts = test_deploy_opts();
+        opts.workload_disks = vec![("models".into(), 0, 80), ("runtime".into(), 1, 20)];
+        opts.attached_disks = BTreeMap::from([("models".into(), "vol-0123456789abcdef0".into())]);
+
+        let plan = provider.plan_deploy(&opts).await.unwrap();
+        let disks = plan
+            .steps
+            .iter()
+            .find_map(|step| match step {
+                DeployStep::CreateInstanceAws { disks, .. } => Some(disks),
+                _ => None,
+            })
+            .expect("plan must contain CreateInstanceAws");
+        assert_eq!(disks.len(), 2);
+        assert!(disks[0].existing);
+        assert_eq!(disks[0].name, "vol-0123456789abcdef0");
+        assert!(!disks[1].existing);
+        assert_eq!(disks[1].device_name, "runtime");
+
+        // Invalid AWS volume ID is rejected during plan_deploy.
+        opts.attached_disks = BTreeMap::from([("models".into(), "not-a-volume".into())]);
+        assert!(provider.plan_deploy(&opts).await.is_err());
+
+        // Destroy plan deletes only owned created disks, never attached_disks.
+        let mut state = DeployState::new(crate::state::NewDeployParams {
+            instance_name: "test-instance".into(),
+            workload_publisher: "0x11".into(),
+            workload_name: "w".into(),
+            workload_version: "v1".into(),
+            target_name: "t".into(),
+            provider_name: "p".into(),
+            platform: crate::PlatformKind::Aws,
+            image_ref: "test-image:v1".into(),
+            base_image_ref: None,
+            archive_path: String::new(),
+            archive_hash: String::new(),
+            init_env: Default::default(),
+            portal_ports: Default::default(),
+            total_steps: 4,
+        });
+        state.cloud_instance_id = Some("i-123".into());
+        state.resources.aws = Some(crate::state::AwsResources {
+            region: "us-east-2".into(),
+            instance: Some("i-123".into()),
+            disks: vec!["vol-created00000001".into()],
+            ..Default::default()
+        });
+        state.attached_disks.insert(
+            "models".into(),
+            crate::disk_inventory::AttachedDisk {
+                name: "vol-0123456789abcdef0".into(),
+                device_name: "models".into(),
+                id: Some("vol-0123456789abcdef0".into()),
+                index: Some(0),
+            },
+        );
+        let destroy = provider
+            .plan_destroy(&state, &DestroyOptions { preserve: vec![] })
+            .unwrap();
+        let deleted: Vec<String> = destroy
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                DestroyStep::DeleteDisks { names, .. } => Some(names.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(deleted, vec!["vol-created00000001".to_string()]);
     }
 }

@@ -231,46 +231,230 @@ fn digest_to_blob_path(digest: &str) -> Option<String> {
 
 // ── tar reading ───────────────────────────────────────────────
 
-/// Read a top-level (root-of-tar) file by name.
-fn read_top_level_file(tar_path: &Path, name: &str) -> Result<Option<String>, WorkloadError> {
-    let file = std::fs::File::open(tar_path).map_err(|e| WorkloadError::ReadFile {
+/// Maximum accepted size for an inner container image metadata JSON entry
+/// (`manifest.json`, `index.json`, or image config blob): 16 MiB.
+const MAX_IMAGE_META_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum accepted size for a single GNU long-name / PAX metadata extension
+/// record inside a container image tar: 64 KiB.
+const MAX_TAR_EXTENSION_BYTES: u64 = 64 * 1024;
+
+/// Parse PAX `path` and `size` records from a bounded PAX extended header blob.
+fn parse_pax_records(
+    bytes: &[u8],
+    path_out: &mut Option<String>,
+    size_out: &mut Option<u64>,
+) -> Result<(), WorkloadError> {
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let rest = &bytes[pos..];
+        let Some(sp) = rest.iter().position(|&b| b == b' ') else {
+            return Err(WorkloadError::Validation(
+                "malformed PAX header record (missing length delimiter)".into(),
+            ));
+        };
+        let len_str = std::str::from_utf8(&rest[..sp])
+            .map_err(|_| WorkloadError::Validation("non-UTF-8 PAX record length".into()))?;
+        let record_len: usize = len_str
+            .parse()
+            .map_err(|_| WorkloadError::Validation("invalid PAX record length".into()))?;
+        if record_len <= sp + 1 || record_len > rest.len() {
+            return Err(WorkloadError::Validation(
+                "out-of-bounds PAX header record length".into(),
+            ));
+        }
+        let body = &rest[sp + 1..record_len];
+        let body = body.strip_suffix(b"\n").unwrap_or(body);
+        if let Some(eq) = body.iter().position(|&b| b == b'=') {
+            let key = &body[..eq];
+            let val = &body[eq + 1..];
+            if key == b"path" {
+                let s = std::str::from_utf8(val)
+                    .map_err(|_| WorkloadError::Validation("non-UTF-8 PAX path".into()))?;
+                *path_out = Some(s.to_string());
+            } else if key == b"size" {
+                let s = std::str::from_utf8(val)
+                    .map_err(|_| WorkloadError::Validation("non-UTF-8 PAX size".into()))?;
+                let parsed: u64 = s
+                    .parse()
+                    .map_err(|_| WorkloadError::Validation("invalid PAX size value".into()))?;
+                *size_out = Some(parsed);
+            }
+        }
+        pos += record_len;
+    }
+    Ok(())
+}
+
+/// Single-pass bounded seek reader over a container image tar.
+///
+/// Enforces entry count (`MAX_EXTRACT_ENTRIES`), GNU/PAX extension size
+/// (`MAX_TAR_EXTENSION_BYTES`), and target metadata entry size
+/// (`MAX_IMAGE_META_BYTES`) directly while honoring PAX `path`/`size` overrides
+/// and GNU long names — without delegating to `tar::Archive::entries()`.
+fn read_bounded_tar_entry(
+    tar_path: &Path,
+    target_path: &str,
+) -> Result<Option<Vec<u8>>, WorkloadError> {
+    use std::io::{Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(tar_path).map_err(|e| WorkloadError::ReadFile {
         path: tar_path.to_path_buf(),
         source: e,
     })?;
-    let mut archive = tar::Archive::new(file);
-    for entry in archive.entries().map_err(WorkloadError::Io)? {
-        let mut entry = entry.map_err(WorkloadError::Io)?;
-        let path = entry.path().map_err(WorkloadError::Io)?;
-        let path_str = path.to_string_lossy();
-        if path_str == name || path_str == format!("./{name}") {
-            let mut content = String::new();
-            entry
-                .read_to_string(&mut content)
-                .map_err(WorkloadError::Io)?;
-            return Ok(Some(content));
+    let file_len = file.metadata().map_err(WorkloadError::Io)?.len();
+    let mut header_buf = [0u8; 512];
+    let mut entries = 0usize;
+    let mut offset = 0u64;
+
+    let mut global_path: Option<String> = None;
+    let mut global_size: Option<u64> = None;
+    let mut next_path: Option<String> = None;
+    let mut next_size: Option<u64> = None;
+
+    while offset + 512 <= file_len {
+        file.read_exact(&mut header_buf)
+            .map_err(WorkloadError::Io)?;
+        offset += 512;
+        if header_buf.iter().all(|&b| b == 0) {
+            break;
         }
+        entries += 1;
+        if entries > crate::archive::MAX_EXTRACT_ENTRIES {
+            return Err(WorkloadError::Validation(format!(
+                "image tar {} exceeds maximum entry count ({})",
+                tar_path.display(),
+                crate::archive::MAX_EXTRACT_ENTRIES
+            )));
+        }
+        let header = tar::Header::from_byte_slice(&header_buf);
+        let raw_size = header.size().map_err(WorkloadError::Io)?;
+        let entry_type = header.entry_type();
+
+        let padded_for = |sz: u64| -> Result<u64, WorkloadError> {
+            sz.checked_add(511).map(|v| (v / 512) * 512).ok_or_else(|| {
+                WorkloadError::Validation(format!(
+                    "image tar {} contains overflowing entry size",
+                    tar_path.display()
+                ))
+            })
+        };
+
+        if matches!(
+            entry_type,
+            tar::EntryType::GNULongName
+                | tar::EntryType::GNULongLink
+                | tar::EntryType::XHeader
+                | tar::EntryType::XGlobalHeader
+        ) {
+            if raw_size > MAX_TAR_EXTENSION_BYTES {
+                return Err(WorkloadError::Validation(format!(
+                    "image tar {} contains oversized tar extension header ({raw_size} bytes; max {MAX_TAR_EXTENSION_BYTES})",
+                    tar_path.display()
+                )));
+            }
+            let mut ext = vec![0u8; raw_size as usize];
+            file.read_exact(&mut ext).map_err(WorkloadError::Io)?;
+            let padded = padded_for(raw_size)?;
+            offset = offset.checked_add(padded).ok_or_else(|| {
+                WorkloadError::Validation(format!(
+                    "image tar {} contains overflowing entry offset",
+                    tar_path.display()
+                ))
+            })?;
+            if offset > file_len {
+                return Err(WorkloadError::Validation(format!(
+                    "image tar {} has truncated extension header",
+                    tar_path.display()
+                )));
+            }
+            file.seek(SeekFrom::Start(offset))
+                .map_err(WorkloadError::Io)?;
+
+            match entry_type {
+                tar::EntryType::GNULongName => {
+                    let trimmed = ext.strip_suffix(&[0]).unwrap_or(&ext);
+                    let name = String::from_utf8_lossy(trimmed).into_owned();
+                    next_path = Some(name);
+                }
+                tar::EntryType::XHeader => {
+                    parse_pax_records(&ext, &mut next_path, &mut next_size)?;
+                }
+                tar::EntryType::XGlobalHeader => {
+                    parse_pax_records(&ext, &mut global_path, &mut global_size)?;
+                }
+                tar::EntryType::GNULongLink => {}
+                _ => {}
+            }
+            continue;
+        }
+
+        let effective_size = next_size.take().or(global_size).unwrap_or(raw_size);
+        let effective_path = if let Some(p) = next_path.take().or_else(|| global_path.clone()) {
+            p
+        } else {
+            let path = header.path().map_err(WorkloadError::Io)?;
+            path.to_string_lossy().into_owned()
+        };
+
+        let padded = padded_for(effective_size)?;
+        let next_offset = offset.checked_add(padded).ok_or_else(|| {
+            WorkloadError::Validation(format!(
+                "image tar {} contains overflowing entry offset",
+                tar_path.display()
+            ))
+        })?;
+
+        if entry_type.is_file()
+            && (effective_path == target_path || effective_path == format!("./{target_path}"))
+        {
+            if effective_size > MAX_IMAGE_META_BYTES {
+                return Err(WorkloadError::Validation(format!(
+                    "image tar {}: entry `{target_path}` exceeds maximum metadata size ({MAX_IMAGE_META_BYTES} bytes)",
+                    tar_path.display()
+                )));
+            }
+            if offset
+                .checked_add(effective_size)
+                .is_none_or(|end| end > file_len)
+            {
+                return Err(WorkloadError::Validation(format!(
+                    "image tar {}: entry `{target_path}` is truncated",
+                    tar_path.display()
+                )));
+            }
+            let mut buf = vec![0u8; effective_size as usize];
+            file.read_exact(&mut buf).map_err(WorkloadError::Io)?;
+            return Ok(Some(buf));
+        }
+
+        offset = next_offset;
+        if offset > file_len {
+            break;
+        }
+        file.seek(SeekFrom::Start(offset))
+            .map_err(WorkloadError::Io)?;
     }
     Ok(None)
 }
 
-/// Read a specific entry from the tar by its archive-relative path.
-fn read_file_in_tar(tar_path: &Path, entry_path: &str) -> Result<Option<Vec<u8>>, WorkloadError> {
-    let file = std::fs::File::open(tar_path).map_err(|e| WorkloadError::ReadFile {
-        path: tar_path.to_path_buf(),
-        source: e,
+/// Read a top-level (root-of-tar) file by name with bounded memory.
+fn read_top_level_file(tar_path: &Path, name: &str) -> Result<Option<String>, WorkloadError> {
+    let Some(raw) = read_bounded_tar_entry(tar_path, name)? else {
+        return Ok(None);
+    };
+    let content = String::from_utf8(raw).map_err(|_| {
+        WorkloadError::Validation(format!(
+            "image tar {}: entry `{name}` is not valid UTF-8",
+            tar_path.display()
+        ))
     })?;
-    let mut archive = tar::Archive::new(file);
-    for entry in archive.entries().map_err(WorkloadError::Io)? {
-        let mut entry = entry.map_err(WorkloadError::Io)?;
-        let path = entry.path().map_err(WorkloadError::Io)?;
-        let path_str = path.to_string_lossy();
-        if path_str == entry_path || path_str == format!("./{entry_path}") {
-            let mut buf = Vec::new();
-            entry.read_to_end(&mut buf).map_err(WorkloadError::Io)?;
-            return Ok(Some(buf));
-        }
-    }
-    Ok(None)
+    Ok(Some(content))
+}
+
+/// Read a specific entry from the tar by its archive-relative path with bounded memory.
+fn read_file_in_tar(tar_path: &Path, entry_path: &str) -> Result<Option<Vec<u8>>, WorkloadError> {
+    read_bounded_tar_entry(tar_path, entry_path)
 }
 
 #[cfg(test)]
